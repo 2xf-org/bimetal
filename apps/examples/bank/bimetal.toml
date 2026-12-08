@@ -18,7 +18,7 @@ backend = "node"                  # a native Node.js addon; "wasm" by default
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "22ea9eedf1c7290bfe13e429c68d4b11"
+source_fingerprint = "30f5f870f818c675baf7a335f8377889"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "03c3f6359946fae102bb8074c93acb5e"

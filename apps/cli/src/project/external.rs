@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bimetal_ir::{CargoPackageId, Namespace};
 
-use crate::cargo::{Metadata as CargoMetadata, Package as CargoPackage, Resolution};
+use crate::cargo::{
+    ConfigFiles, Metadata as CargoMetadata, Package as CargoPackage, Resolution, Toolchain,
+};
 use crate::config::Config;
 use crate::output;
 use crate::paths;
@@ -112,10 +114,48 @@ pub(crate) struct ExternalPython {
     pub(crate) distribution: String,
 }
 
+/// What resolving the applications of one build has found: the
+/// `bimetal.toml` of each application on the way to the one being resolved,
+/// each dependency already resolved and checked, so that an application that
+/// two others depend on is resolved and checked once, and the toolchain of
+/// the application that the build is for.
+#[derive(Debug, Default)]
+pub(super) struct Resolving {
+    stack: Vec<PathBuf>,
+    resolved: BTreeMap<PathBuf, Resolved>,
+    toolchain: Option<Toolchain>,
+}
+
+impl Resolving {
+    /// Return the toolchain of the application in `root`, which Cargo
+    /// configures with `configuration`. A dependency takes that of the
+    /// application that the build is for, as one workspace almost always
+    /// builds with one toolchain, and [`check_current`] asks its own only
+    /// when that one leaves it out of date.
+    pub(super) fn toolchain(
+        &mut self,
+        root: &Path,
+        configuration: &ConfigFiles,
+    ) -> Result<Toolchain> {
+        if let Some(toolchain) = &self.toolchain {
+            return Ok(toolchain.clone());
+        }
+        let toolchain = Toolchain::query(root, configuration)?;
+        self.toolchain = Some(toolchain.clone());
+        Ok(toolchain)
+    }
+}
+
+/// A dependency that is current, with the applications that it depends on.
+#[derive(Debug, Clone)]
+struct Resolved {
+    application: ExternalApplication,
+    dependencies: Vec<ExternalApplication>,
+}
+
 /// Return the applications that `config` depends on, directly or through
 /// one another, each once. `selected` are this application's own Cargo
-/// packages, and `stack` holds the `bimetal.toml` of each application on the
-/// way here, this one's last.
+/// packages.
 ///
 /// # Errors
 ///
@@ -127,9 +167,30 @@ pub(super) fn resolve(
     metadata: &CargoMetadata,
     selected: &[&CargoPackage],
     resolution: Resolution,
-    stack: &mut Vec<PathBuf>,
+    resolving: &mut Resolving,
 ) -> Result<Vec<ExternalApplication>> {
-    let mut applications: BTreeMap<PathBuf, ExternalApplication> = BTreeMap::new();
+    resolving.stack.push(config.path.clone());
+    let applications = resolve_dependencies(config, metadata, resolution, resolving);
+    resolving.stack.pop();
+    let applications = applications?;
+    let own: BTreeSet<&str> = selected
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    check_owners(applications.values(), &own)?;
+    Ok(applications.into_values().collect())
+}
+
+/// Return the applications that `config` depends on, directly or through
+/// one another, by their `bimetal.toml`, while `config` is the last on the
+/// stack of `resolving`.
+fn resolve_dependencies(
+    config: &Config,
+    metadata: &CargoMetadata,
+    resolution: Resolution,
+    resolving: &mut Resolving,
+) -> Result<BTreeMap<PathBuf, ExternalApplication>> {
+    let mut applications = BTreeMap::new();
     for entry in &config.settings.application.dependencies {
         let path = Config::find(Some(&config.root().join(entry)))?;
         let dependency = Config::read(&path).with_context(|| {
@@ -138,8 +199,12 @@ pub(super) fn resolve(
                 config.path.display()
             )
         })?;
-        if let Some(start) = stack.iter().position(|path| *path == dependency.path) {
-            let cycle: Vec<String> = stack[start..]
+        if let Some(start) = resolving
+            .stack
+            .iter()
+            .position(|path| *path == dependency.path)
+        {
+            let cycle: Vec<String> = resolving.stack[start..]
                 .iter()
                 .chain([&dependency.path])
                 .map(|path| path.display().to_string())
@@ -149,21 +214,29 @@ pub(super) fn resolve(
                 cycle.join(" -> ")
             );
         }
-        let project = Project::resolve(dependency, metadata, resolution, stack)?;
-        check_current(&project)?;
-        for transitive in &project.external_apps {
-            applications.insert(transitive.config_path.clone(), transitive.clone());
+        let resolved = match resolving.resolved.get(&dependency.path) {
+            Some(resolved) => resolved.clone(),
+            None => {
+                let path = dependency.path.clone();
+                let mut project = Project::resolve(dependency, metadata, resolution, resolving)?;
+                check_current(&mut project)?;
+                let resolved = Resolved {
+                    application: external_application(&project)?,
+                    dependencies: project.external_apps,
+                };
+                resolving.resolved.insert(path, resolved.clone());
+                resolved
+            }
+        };
+        for application in resolved
+            .dependencies
+            .into_iter()
+            .chain([resolved.application])
+        {
+            applications.insert(application.config_path.clone(), application);
         }
-        let application = external_application(&project)?;
-        applications.insert(application.config_path.clone(), application);
     }
-
-    let own: BTreeSet<&str> = selected
-        .iter()
-        .map(|package| package.name.as_str())
-        .collect();
-    check_owners(applications.values(), &own)?;
-    Ok(applications.into_values().collect())
+    Ok(applications)
 }
 
 /// Reject two applications that generate the declarations of one Cargo
@@ -205,22 +278,40 @@ pub(super) fn is_member(metadata: &CargoMetadata, manifest: &Path) -> bool {
 }
 
 /// Reject a dependency whose generated packages no longer match its
-/// sources, as its `bimetal.toml` would then describe them wrongly.
-fn check_current(project: &Project) -> Result<()> {
+/// sources, as its `bimetal.toml` would then describe them wrongly. When the
+/// toolchain that it took from the build leaves it out of date, it is
+/// checked again with its own.
+fn check_current(project: &mut Project) -> Result<()> {
     let config = &project.config;
-    let state = if config.generated.output_fingerprint.is_none() {
-        "has not been built"
-    } else {
-        let sources = checkout::source_fingerprint(project, config, &config.generated.inputs)?;
-        if output::generated_up_to_date(config, &sources)? {
+    if config.generated.output_fingerprint.is_none() {
+        return stale(project, "has not been built");
+    }
+    if is_current(project)? {
+        return Ok(());
+    }
+    let own = Toolchain::query(project.config.root(), &project.configuration)?;
+    if own.identity() != project.toolchain.identity() {
+        project.toolchain = own;
+        if is_current(project)? {
             return Ok(());
         }
-        "is out of date"
-    };
+    }
+    stale(project, "is out of date")
+}
+
+/// Return whether the generated packages of `project` match its sources.
+fn is_current(project: &Project) -> Result<bool> {
+    let config = &project.config;
+    let sources = checkout::source_fingerprint(project, config, &config.generated.inputs)?;
+    output::generated_up_to_date(config, &sources)
+}
+
+/// Fail because the dependency `project` is in `state`.
+fn stale(project: &Project, state: &str) -> Result<()> {
     bail!(
         "dependency `{}` {state}; run `bimetal build --config {}` first",
         project.package_name,
-        config.path.display()
+        project.config.path.display()
     )
 }
 

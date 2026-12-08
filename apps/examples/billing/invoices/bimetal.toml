@@ -11,7 +11,7 @@ dependencies = ["../money", "../tax"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "fd4c1cad0a3e0d1385e53d5f5989be13"
+source_fingerprint = "8b6e6496e908e2513b3a0d97abeb41db"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "045cf4b021a54af186f8ea59db30fde3"

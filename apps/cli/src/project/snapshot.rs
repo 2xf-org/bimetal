@@ -13,7 +13,7 @@ use crate::paths;
 use crate::python;
 
 use super::compile::CompileKind;
-use super::external::{self, ExternalApplication};
+use super::external::{self, ExternalApplication, Resolving};
 use super::packages::{self, BimetalDependency, LocalPackage, LockPackageKey, SourceRoot};
 use super::validation;
 
@@ -88,18 +88,17 @@ impl Project {
         let config = Config::read(path)?;
         let manifest = cargo_manifest(&config)?;
         let metadata = cargo::metadata(&manifest, config.root(), resolution)?;
-        Self::resolve(config, &metadata, resolution, &mut Vec::new())
+        Self::resolve(config, &metadata, resolution, &mut Resolving::default())
     }
 
     /// Resolve the application of `config`, a package of the workspace that
-    /// `metadata` describes, and the applications that it depends on.
-    /// `stack` holds the `bimetal.toml` of each application that depends on
-    /// this one on the way here.
+    /// `metadata` describes, and the applications that it depends on, with
+    /// what `resolving` has found of the other applications of this build.
     pub(super) fn resolve(
         config: Config,
         metadata: &CargoMetadata,
         resolution: Resolution,
-        stack: &mut Vec<PathBuf>,
+        resolving: &mut Resolving,
     ) -> Result<Self> {
         let requested_manifest = cargo_manifest(&config)?;
         if !external::is_member(metadata, &requested_manifest) {
@@ -115,10 +114,10 @@ impl Project {
             &requested_manifest,
             &settings.application.additional_packages,
         )?;
-        stack.push(config.path.clone());
-        let external_apps = external::resolve(&config, metadata, &selected, resolution, stack);
-        stack.pop();
-        let external_apps = external_apps?;
+        let root = config.root().to_path_buf();
+        let configuration = ConfigFiles::discover(&root, cargo::home(&root).as_deref())?;
+        let toolchain = resolving.toolchain(&root, &configuration)?;
+        let external_apps = external::resolve(&config, metadata, &selected, resolution, resolving)?;
         let primary = selected
             .first()
             .copied()
@@ -139,7 +138,6 @@ impl Project {
             .unwrap_or_else(|| primary.name.clone());
         validation::validate_application_name(&package_name)?;
         let package_version = primary.version.clone();
-        let root = config.root().to_path_buf();
         let target_directory = metadata.target_directory.clone();
         // A host's package defaults to a spelling of the application name.
         let underscored = python::python_package_name(&package_name);
@@ -183,8 +181,6 @@ impl Project {
             .map(|typescript| typescript.backend)
             .unwrap_or_default();
 
-        let configuration = ConfigFiles::discover(&root, cargo::home(&root).as_deref())?;
-        let toolchain = Toolchain::query(&root, &configuration)?;
         let workspace_root = metadata.workspace_root.clone();
         let linked_packages: Vec<LinkedPackage> = selected
             .iter()
