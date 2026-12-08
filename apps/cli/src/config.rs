@@ -160,6 +160,10 @@ pub(crate) struct GeneratedState {
     /// hold, as the segments below the package's root, by package name.
     /// Applications that list this one in `dependencies` import from them.
     pub(crate) namespaces: BTreeMap<String, Vec<String>>,
+    /// A hash of the shape of each model and error that the packages hold,
+    /// by package name and Rust path, against which an application that
+    /// lists this one in `dependencies` checks the declarations it imports.
+    pub(crate) declarations: BTreeMap<String, BTreeMap<String, String>>,
     /// The generated Python files.
     pub(crate) python: Option<HostRecord>,
     /// The generated TypeScript, JavaScript, and Wasm files.
@@ -200,12 +204,21 @@ impl PartialEq for GeneratedState {
         self.source_fingerprint == other.source_fingerprint
             && self.inputs == other.inputs
             && self.namespaces == other.namespaces
+            && self.declarations == other.declarations
             && self.python == other.python
             && self.typescript == other.typescript
     }
 }
 
 impl Eq for GeneratedState {}
+
+/// What a build records for the applications that depend on this one: the
+/// `namespaces` and `declarations` of [`GeneratedState`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Exports {
+    pub(crate) namespaces: BTreeMap<String, Vec<String>>,
+    pub(crate) declarations: BTreeMap<String, BTreeMap<String, String>>,
+}
 
 /// What Bimetal generated for one host, as `[generated.<host>]` records it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -362,12 +375,7 @@ impl Config {
         let mut position = last_position(document.as_table());
         position += 1;
         table.set_position(Some(position));
-        for (_, item) in table.iter_mut() {
-            if let Item::Table(record) = item {
-                position += 1;
-                record.set_position(Some(position));
-            }
-        }
+        number_tables(table, &mut position);
         document["generated"] = tables;
         Ok(document.to_string())
     }
@@ -375,6 +383,18 @@ impl Config {
     /// Render the user-owned tables canonically, for source fingerprinting.
     pub(crate) fn settings_fingerprint_source(&self) -> Result<String> {
         toml::to_string(&self.settings).context("failed to render the settings of bimetal.toml")
+    }
+}
+
+/// Number the tables nested in `table` after `position`, in the order they
+/// appear, so that toml_edit writes them in that order.
+fn number_tables(table: &mut Table, position: &mut isize) {
+    for (_, item) in table.iter_mut() {
+        if let Item::Table(nested) = item {
+            *position += 1;
+            nested.set_position(Some(*position));
+            number_tables(nested, position);
+        }
     }
 }
 
@@ -445,6 +465,30 @@ inputs = {inputs}
             segments.join(", ")
         );
     }
+    if !generated.declarations.is_empty() {
+        tables.push_str(
+            r#"
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+"#,
+        );
+    }
+    for (package, declarations) in &generated.declarations {
+        let _ = writeln!(
+            tables,
+            "[generated.declarations.{}]",
+            literal::quoted(package)
+        );
+        for (path, hash) in declarations {
+            let _ = writeln!(
+                tables,
+                "{} = {}",
+                literal::quoted(path),
+                literal::quoted(hash)
+            );
+        }
+    }
     for (host, record) in generated.records() {
         let _ = write!(
             tables,
@@ -512,6 +556,10 @@ mod tests {
                 ("demo".to_owned(), Vec::new()),
                 ("demo-io".to_owned(), vec!["io".to_owned()]),
             ]),
+            declarations: BTreeMap::from([(
+                "demo".to_owned(),
+                BTreeMap::from([("demo::Point".to_owned(), "0123456789abcdef".to_owned())]),
+            )]),
             python: Some(HostRecord {
                 project: "python".to_owned(),
                 files: vec!["demo/api.py".to_owned()],

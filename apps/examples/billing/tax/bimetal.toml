@@ -12,7 +12,7 @@ backend = "node"
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "8f2853650072d6ff3519eeb54aa649dd"
+source_fingerprint = "cb1343b135efcfb4661d6a2ea48a6541"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "59049c38261a329aa13d0d0fe6a7f0b2"
@@ -74,6 +74,14 @@ inputs = [
 # The namespace of each Cargo package that declares something, as segments
 # below the package root. Applications that depend on this one import there.
 "tax" = []
+
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+[generated.declarations."tax"]
+"tax::Rate" = "031b110e90f75a88"
+"tax::TaxError" = "aa2d32caadac1643"
+"tax::Taxed" = "caddd9d9c4b8380d"
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

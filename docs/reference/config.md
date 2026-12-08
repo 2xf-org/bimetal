@@ -25,6 +25,9 @@ inputs = ["src/ledger.rs", "src/lib.rs"]
 [generated.namespaces]
 "bank" = []
 
+[generated.declarations."bank"]
+"bank::ledger::Entry" = "…"
+
 [generated.python]
 project = "python"
 files = ["bank/api.py", "…"]
@@ -74,6 +77,7 @@ Bimetal writes these tables. Don't edit them, and commit them with the generated
 | `output_fingerprint` | Covers the generated files |
 | `inputs` | The files of the checkout that the WebAssembly build reads, relative to the workspace: the library's Rust sources, the files that `include_str!` and the like embed, and the paths that build scripts watch |
 | `[generated.namespaces]` | The namespace of each Cargo package that declares something, as its segments below the root of the packages, by package name. An application that lists this one in `dependencies` imports that package's declarations from there |
+| `[generated.declarations."<package>"]` | A hash of each model and error of a Cargo package, by Rust path: of its fields or variants, or of its codes. An application that lists this one in `dependencies` stops when a declaration it imports is missing here or hashes differently |
 | `[generated.python]`, `[generated.typescript]` | Each enabled host's `project`, relative to `bimetal.toml`; the `files` that Bimetal owns there, relative to the project; and the `dependencies`, the packages that the generated code imports, which `pyproject.toml` must depend on and `package.json` must list in `peerDependencies`, the packages of the applications in `dependencies` among them |
 
 An application without a WebAssembly module lists in `inputs` what the contract discovery build reads, which compiles for this platform. A file that only code for one operating system reads, such as an `include_str!` under `#[cfg(target_os = "linux")]`, then makes `check` fail on the others.

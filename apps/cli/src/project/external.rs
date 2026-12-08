@@ -31,6 +31,9 @@ pub(crate) struct ExternalApplication {
     /// The namespace of each Cargo package whose declarations its packages
     /// hold, as segments below its root, from `[generated.namespaces]`.
     pub(crate) owners: BTreeMap<CargoPackageId, Vec<String>>,
+    /// The hash of each model and error that it generated, by package name
+    /// and then Rust path, from `[generated.declarations]`.
+    pub(crate) declarations: BTreeMap<String, BTreeMap<String, String>>,
     /// Its Python package, when `[python]` turns it on.
     pub(crate) python: Option<ExternalPython>,
     /// Its npm package's name, when `[typescript]` turns it on.
@@ -94,6 +97,11 @@ impl ExternalApplication {
         let mut source = format!("name:{}\n", self.name);
         for (owner, segments) in &self.owners {
             let _ = writeln!(source, "namespace:{owner}:{}", segments.join("/"));
+        }
+        for (package, declarations) in &self.declarations {
+            for (path, hash) in declarations {
+                let _ = writeln!(source, "declaration:{package}:{path}:{hash}");
+            }
         }
         if let Some(python) = &self.python {
             let _ = writeln!(source, "python:{}:{}", python.package, python.distribution);
@@ -384,6 +392,7 @@ fn external_application(project: &Project) -> Result<ExternalApplication> {
         config_path: config.path.clone(),
         name: project.package_name.clone(),
         owners,
+        declarations: config.generated.declarations.clone(),
         python,
         typescript: project
             .typescript
@@ -494,6 +503,7 @@ mod tests {
                 .iter()
                 .map(|owner| (CargoPackageId::new((*owner).to_owned()), Vec::new()))
                 .collect(),
+            declarations: BTreeMap::new(),
             python: None,
             typescript: None,
         }

@@ -12,7 +12,7 @@ additional_packages = ["showcase-geometry"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "e408c4d822f5af01ddc3d3460047766f"
+source_fingerprint = "3e9b82ff81abd3e184190a6b1948ee58"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "959013e9cd9c318f48360937c0607eec"
@@ -85,6 +85,36 @@ inputs = [
 # below the package root. Applications that depend on this one import there.
 "showcase" = []
 "showcase-geometry" = ["geometry"]
+
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+[generated.declarations."showcase"]
+"showcase::Entry" = "791c2c50b17c924e"
+"showcase::Event" = "e927737e6349a3cd"
+"showcase::Holiday" = "c930d1b7dde74bb8"
+"showcase::LockedError" = "f0426dab5e907005"
+"showcase::Numbers" = "5f93e0c3a072e7ea"
+"showcase::ParseError" = "a38f178f28cec8a1"
+"showcase::Priority" = "1fc954296b4e0096"
+"showcase::Record" = "2adecd96a0ded86c"
+"showcase::RecordId" = "1f2557c99880b588"
+"showcase::Retry" = "3a615923b8bfcfe9"
+"showcase::Score" = "3769c890b1d604d3"
+"showcase::Settings" = "aac4bb6d16295a8d"
+"showcase::Statement" = "1b690108ca28038e"
+"showcase::Stroke" = "0a3e14028c465be7"
+"showcase::columns::ColumnError" = "50d7ba445e202af5"
+"showcase::shelf::ShelfError" = "f00ef94f0a6cd33c"
+"showcase::shelf::ShelfErrorFull" = "37b77199a35554d3"
+"showcase::shelf::ShelfErrorVisitor" = "55e0a231f7b5b3ab"
+"showcase::shelf::Shortage" = "861c10d4b2cdbcea"
+"showcase::shelf::ShortageDetails" = "93ba196b11b3a008"
+"showcase::text::Phrase" = "813643875c588d47"
+"showcase::text::Words" = "7f8b0c5947c322d8"
+[generated.declarations."showcase-geometry"]
+"showcase_geometry::GeometryError" = "2e39a7c7423db7a6"
+"showcase_geometry::Point" = "abb6a4d60cf648fb"
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

@@ -18,7 +18,7 @@ backend = "node"                  # a native Node.js addon; "wasm" by default
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "2e342c3b662247f55bbe25f2aa116663"
+source_fingerprint = "18de6f7e15ab4f114de05ac574f3725e"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "03c3f6359946fae102bb8074c93acb5e"
@@ -84,6 +84,18 @@ inputs = [
 # The namespace of each Cargo package that declares something, as segments
 # below the package root. Applications that depend on this one import there.
 "bank" = []
+
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+[generated.declarations."bank"]
+"bank::AccountError" = "46d6046fd4eeecf6"
+"bank::OpenError" = "3fa8a291b13a1f44"
+"bank::Opening" = "2bb249a8279308be"
+"bank::Receipt" = "98b27302a90d074f"
+"bank::Statement" = "45eda0091e6fd581"
+"bank::Transfer" = "8867184263f3354e"
+"bank::TransferError" = "46de5f4ff9788a02"
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

@@ -104,7 +104,7 @@ With `--json`:
 
 ### What a build checks
 
-Before it compiles, a build stops if an application in `dependencies` has not been built, or no longer matches its sources, and names the command that builds it. It also stops if a package of the application isn't a Rust library: its `[lib] crate-type` may list only `lib` or `rlib`. Remove `cdylib`, because Bimetal builds the native libraries and the WebAssembly module itself.
+Before it compiles, a build stops if an application in `dependencies` has not been built, or no longer matches its sources, and names the command that builds it. After discovery, it stops if a model or error that the application imports from a dependency is missing from what that dependency generated, or differs from it, as when the two applications turn on different Cargo features of its package. It also stops if a package of the application isn't a Rust library: its `[lib] crate-type` may list only `lib` or `rlib`. Remove `cdylib`, because Bimetal builds the native libraries and the WebAssembly module itself.
 
 After the WebAssembly build, it stops if the module lacks a function, resource or method of the contract, or has one the contract lacks, as when `#[cfg(target_arch = "wasm32")]`, or its negation, is on an export. It also stops if the module imports a symbol nothing defines, and names it.
 

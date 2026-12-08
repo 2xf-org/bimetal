@@ -127,6 +127,8 @@ assert.throws(
 
 A dependency builds first. Its build records in `[generated.namespaces]` where its packages hold each Cargo package's declarations, and an application that depends on it imports them from there. `bimetal build` stops, and names the command that rebuilds the dependency, when a dependency has never been built or no longer matches its sources, because then that record could be wrong. It never builds a dependency itself.
 
+Cargo turns on, for each build, the features that any package of that build asks for, so a feature that only the dependent application turns on can add a model to a dependency's package, or a field to a model, that the dependency's own packages don't have. The record holds a hash of each model and error that a dependency generated, under `[generated.declarations]`, and the build stops when one that the application imports is missing there or hashes differently. Turn on the same features of that package in both applications.
+
 Each host's package imports from the same host's package of the dependency, so a dependency whose declarations the application uses needs every host table that the application has. `pyproject.toml` depends on the dependency's distribution, and `package.json` lists its npm package in `peerDependencies`, so that an install holds one copy of it, which every package that imports from it shares. The build says which entries are missing. The example's projects find each other's in the repository: `pyproject.toml` through `[tool.uv.sources]`, and `package.json` through `file:` entries in `devDependencies`.
 
 The rules:

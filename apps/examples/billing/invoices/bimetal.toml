@@ -11,7 +11,7 @@ dependencies = ["../money", "../tax"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "6b5d10ad5eaf52a92d7d36322bb7d965"
+source_fingerprint = "8487bb64f72d22e56291538c088c45ff"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "045cf4b021a54af186f8ea59db30fde3"
@@ -75,6 +75,14 @@ inputs = [
 # The namespace of each Cargo package that declares something, as segments
 # below the package root. Applications that depend on this one import there.
 "invoices" = []
+
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+[generated.declarations."invoices"]
+"invoices::Invoice" = "1afafb6f0ebc9aba"
+"invoices::InvoiceError" = "20ad990ec7c45037"
+"invoices::Line" = "49bd005f00de443e"
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

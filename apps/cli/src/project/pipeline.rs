@@ -1,6 +1,5 @@
 //! The build and `check` steps.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,7 @@ use tempfile::TempDir;
 
 use crate::cargo;
 use crate::cargo::dep_info::Reads;
-use crate::config::{Backend, Config, Host};
+use crate::config::{Backend, Config, Exports, Host};
 use crate::contract::Contract;
 use crate::dependencies::HostDependencies;
 use crate::namespaces::NamespaceRule;
@@ -36,8 +35,8 @@ struct StagedOutput {
     reads: Vec<Reads>,
     /// The packages that the generated code imports.
     dependencies: HostDependencies,
-    /// The namespace of each Cargo package that declares something.
-    namespaces: BTreeMap<String, Vec<String>>,
+    /// What the applications that depend on this one import from it.
+    exports: Exports,
 }
 
 /// Generate, validate, and publish the packages of every enabled host, and
@@ -89,7 +88,7 @@ pub(crate) fn build(project: &Project, force: bool) -> Result<BuildReport<'_>> {
         &project.hosts().collect::<Vec<_>>(),
         &sources,
         &staged.dependencies,
-        &staged.namespaces,
+        &staged.exports,
         &config,
     )?;
     let skipped = LocalInputs::default();
@@ -209,7 +208,7 @@ pub(crate) fn check(project: &Project, rebuild: bool) -> Result<CheckReport<'_>>
             &project.hosts().collect::<Vec<_>>(),
             &sources,
             &staged.dependencies,
-            &staged.namespaces,
+            &staged.exports,
             &config,
         )?;
     }
@@ -395,7 +394,7 @@ fn generate(
         inputs,
         reads: iter::once(discovery_reads).chain(wasm_reads).collect(),
         dependencies,
-        namespaces: contract.package_namespaces(),
+        exports: contract.exports()?,
     })
 }
 

@@ -15,6 +15,7 @@ use bimetal_ir::{
 };
 use serde_json::{Value, json};
 
+use crate::config::Exports;
 use crate::namespaces::NamespaceRule;
 use crate::project::ExternalApplication;
 
@@ -313,6 +314,9 @@ pub(crate) struct ReferencedExternals<'manifest> {
     pub(crate) transitive: BTreeSet<usize>,
     /// External errors returned by any local callable, deduplicated in order.
     pub(crate) errors: Vec<&'manifest ErrorDef>,
+    /// The models of dependency apps that a local declaration reaches,
+    /// directly or through other models and the details of errors.
+    pub(crate) models: Vec<&'manifest TypeDef>,
     /// Local declarations that reference a resource owned by a dependency app.
     pub(crate) resources: Vec<(Item<'manifest>, &'manifest ResourceDef, usize)>,
 }
@@ -456,6 +460,13 @@ impl<'manifest> Contract<'manifest> {
         self.external_owners.contains_key(owner)
     }
 
+    /// Return the index of the dependency Bimetal application that owns
+    /// `owner`, when one does.
+    #[must_use]
+    pub(crate) fn external_index(&self, owner: &CargoPackageId) -> Option<usize> {
+        self.external_owners.get(owner).copied()
+    }
+
     /// Return the dependency Bimetal application at `index`.
     #[must_use]
     pub(crate) fn external_app(&self, index: usize) -> &'manifest ExternalApplication {
@@ -510,16 +521,50 @@ impl<'manifest> Contract<'manifest> {
         self.origins.iter().copied()
     }
 
-    /// Return the namespace of each Cargo package that declares something
-    /// here, as segments below the package root, by package name, which
-    /// `[generated.namespaces]` records for the applications that depend on
-    /// this one.
-    #[must_use]
-    pub(crate) fn package_namespaces(&self) -> BTreeMap<String, Vec<String>> {
-        self.origins
+    /// Return what the applications that depend on this one import: the
+    /// namespace of each Cargo package that declares something here, as
+    /// segments below the package root, and the [`declaration_hash`] of each
+    /// local model and error, both by package name.
+    pub(crate) fn exports(&self) -> Result<Exports> {
+        let namespaces = self
+            .origins
             .iter()
             .map(|(owner, _)| (owner.0.clone(), self.rule.namespace(owner, "").package))
-            .collect()
+            .collect();
+        let mut declarations: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let local = |owner: &CargoPackageId| !self.external_owners.contains_key(owner);
+        for model in self
+            .manifest
+            .types
+            .iter()
+            .filter(|model| local(&model.owner))
+        {
+            declarations
+                .entry(model.owner.0.clone())
+                .or_default()
+                .insert(
+                    model.id.clone(),
+                    declaration_hash(&(&model.id, &model.shape))?,
+                );
+        }
+        for error in self
+            .manifest
+            .errors
+            .iter()
+            .filter(|error| local(&error.owner))
+        {
+            declarations
+                .entry(error.owner.0.clone())
+                .or_default()
+                .insert(
+                    error.id.clone(),
+                    declaration_hash(&(&error.id, &error.codes))?,
+                );
+        }
+        Ok(Exports {
+            namespaces,
+            declarations,
+        })
     }
 
     /// Return a namespace's stable position among all generated namespaces.
@@ -674,6 +719,13 @@ impl<'manifest> Contract<'manifest> {
                         referenced.direct.insert(app);
                         if seen_errors.insert(error_id) {
                             referenced.errors.push(error);
+                            for details in
+                                error.codes.iter().filter_map(|code| code.details.as_ref())
+                            {
+                                if visited_models.insert(details) {
+                                    pending_models.push(self.type_definition(details)?);
+                                }
+                            }
                         }
                     }
                 }
@@ -706,6 +758,12 @@ impl<'manifest> Contract<'manifest> {
                 }
             }
         }
+        for identity in visited_models {
+            let definition = self.type_definition(identity)?;
+            if self.external_owners.contains_key(&definition.owner) {
+                referenced.models.push(definition);
+            }
+        }
         Ok(referenced)
     }
 
@@ -732,6 +790,14 @@ impl<'manifest> Contract<'manifest> {
         }
         Ok(false)
     }
+}
+
+/// Return the hash that `[generated.declarations]` records for one model or
+/// error: of its Rust path with its shape or its codes, which a Cargo feature
+/// can change while the path stays.
+pub(crate) fn declaration_hash(declaration: &impl serde::Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(declaration).context("serialize a declaration")?;
+    Ok(format!("{:016x}", bimetal_ir::hash::fnv1a(&bytes)))
 }
 
 /// Return `reference` and every reference inside it, depth first: the items

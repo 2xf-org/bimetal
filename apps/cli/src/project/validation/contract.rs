@@ -156,8 +156,10 @@ pub(crate) fn validate_contract(project: &Project, contract: &Contract<'_>) -> R
     problems::report(Subject::RustApi, &problems)
 }
 
-/// Report cross-application resource uses and dependency applications missing
-/// a host package that this application's generated code needs to import.
+/// Report cross-application resource uses, dependency applications missing
+/// a host package that this application's generated code needs to import,
+/// and imported models and errors that are not as their dependency
+/// generated them.
 fn validate_external_references(
     contract: &Contract<'_>,
     packages: &Packages<'_>,
@@ -169,6 +171,38 @@ fn validate_external_references(
         problems.push(format!(
             "{item} uses resource `{}` from dependency `{}`; resources hold state inside one native library and cannot cross between Bimetal applications",
             resource.name, dependency.name
+        ));
+    }
+    let models = referenced.models.iter().map(|model| {
+        let hash = contract::declaration_hash(&(&model.id, &model.shape));
+        (Item::Model(model), &model.owner, &model.id, hash)
+    });
+    let errors = referenced.errors.iter().map(|error| {
+        let hash = contract::declaration_hash(&(&error.id, &error.codes));
+        (Item::Error(error), &error.owner, &error.id, hash)
+    });
+    for (item, owner, id, hash) in models.chain(errors) {
+        let Some(app_index) = contract.external_index(owner) else {
+            continue;
+        };
+        let dependency = contract.external_app(app_index);
+        let hash = hash?;
+        let generated = dependency
+            .declarations
+            .get(&owner.0)
+            .and_then(|declarations| declarations.get(id));
+        let problem = match generated {
+            None => {
+                "its last build did not generate it, as when this application turns on a Cargo feature that hides it there"
+            }
+            Some(generated) if *generated != hash => {
+                "its last build generated it differently, as when the two applications turn on different Cargo features"
+            }
+            Some(_) => continue,
+        };
+        problems.push(format!(
+            "{item} comes from dependency `{}`, but {problem}; turn on the same features of `{owner}` in both applications",
+            dependency.name
         ));
     }
     if packages.python.is_some() {
@@ -1193,12 +1227,39 @@ mod tests {
     }
 
     /// The application `acme-core`, which generates the declarations of the
-    /// Cargo package `acme-core` at its root, with or without its hosts.
-    fn dependency(hosts: bool) -> ExternalApplication {
+    /// Cargo package `acme-core` at its root, with or without its hosts, as
+    /// they are in `manifest`.
+    fn dependency(hosts: bool, manifest: &Manifest) -> ExternalApplication {
+        let owner = CargoPackageId::new("acme-core");
+        let models = manifest
+            .types
+            .iter()
+            .filter(|model| model.owner == owner)
+            .map(|model| {
+                (
+                    &model.id,
+                    contract::declaration_hash(&(&model.id, &model.shape)),
+                )
+            });
+        let errors = manifest
+            .errors
+            .iter()
+            .filter(|error| error.owner == owner)
+            .map(|error| {
+                (
+                    &error.id,
+                    contract::declaration_hash(&(&error.id, &error.codes)),
+                )
+            });
+        let declarations = models
+            .chain(errors)
+            .map(|(id, hash)| (id.clone(), hash.unwrap()))
+            .collect();
         ExternalApplication {
             config_path: PathBuf::from("/work/core/bimetal.toml"),
             name: "acme-core".to_owned(),
-            owners: BTreeMap::from([(CargoPackageId::new("acme-core"), Vec::new())]),
+            owners: BTreeMap::from([(owner.clone(), Vec::new())]),
+            declarations: BTreeMap::from([(owner.0, declarations)]),
             python: hosts.then(|| ExternalPython {
                 package: "acme.core".to_owned(),
                 distribution: "acme-core".to_owned(),
@@ -1252,7 +1313,7 @@ mod tests {
         manifest.errors.push(dep_error);
         manifest.functions.push(local_fn);
 
-        let dependencies = [dependency(true)];
+        let dependencies = [dependency(true, &manifest)];
         let rule = NamespaceRule::new(&manifest, None, &owners(&dependencies)).unwrap();
         let contract = Contract::with_externals(&manifest, rule, &dependencies);
 
@@ -1328,7 +1389,7 @@ mod tests {
         manifest.resources.push(dep_resource);
         manifest.functions.push(local_fn);
 
-        let dependencies = [dependency(false)];
+        let dependencies = [dependency(false, &manifest)];
         let rule = NamespaceRule::new(&manifest, None, &owners(&dependencies)).unwrap();
         let contract = Contract::with_externals(&manifest, rule, &dependencies);
 
@@ -1356,5 +1417,82 @@ mod tests {
                 .any(|p| p.contains("dependency `acme-core` turns on no typescript package")),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn imported_declarations_match_what_their_dependency_generated() {
+        use bimetal_ir::ErrorDef;
+
+        let point = fixtures::declared_model("acme-core", "acme_core", "Point");
+        let line = fixtures::declared_model("acme-core", "acme_core", "Line");
+        let error = ErrorDef {
+            owner: CargoPackageId::new("acme-core"),
+            rust_module: "acme_core".to_owned(),
+            id: "acme_core::GeoError".to_owned(),
+            name: "GeoError".to_owned(),
+            docs: None,
+            codes: vec![ErrorCode {
+                code: "out_of_bounds".to_owned(),
+                docs: None,
+                details: Some(point.identity()),
+            }],
+        };
+        let mut locate = fixtures::function(
+            "locate",
+            "locate",
+            vec![fixtures::typed_param(
+                "line",
+                TypeRef::Named {
+                    identity: line.identity(),
+                },
+            )],
+        );
+        locate.callable.error = Some(error.identity());
+        let mut manifest = fixtures::manifest();
+        manifest.types.push(point);
+        manifest.errors.push(error);
+        manifest.functions.push(locate);
+        let packages = Packages {
+            python: None,
+            typescript: None,
+        };
+        let found = |manifest: &Manifest, generated: &Manifest| {
+            let dependencies = [dependency(true, generated)];
+            let rule = NamespaceRule::new(manifest, None, &owners(&dependencies)).unwrap();
+            let contract = Contract::with_externals(manifest, rule, &dependencies);
+            let mut found = Vec::new();
+            validate_external_references(&contract, &packages, &mut found).unwrap();
+            found
+        };
+
+        // The dependency's build left out `Line`, as a Cargo feature that only
+        // this application turns on would.
+        let generated = manifest.clone();
+        manifest.types.push(line);
+        assert_eq!(
+            found(&manifest, &generated),
+            [
+                "model `acme_core::Line` comes from dependency `acme-core`, but its last build did not generate it, as when this application turns on a Cargo feature that hides it there; turn on the same features of `acme-core` in both applications"
+            ]
+        );
+
+        // A feature adds a field to `Point`, which the error's details reach.
+        let generated = manifest.clone();
+        let point = manifest
+            .types
+            .iter_mut()
+            .find(|model| model.name == "Point")
+            .unwrap();
+        let TypeShape::Struct { fields } = &mut point.shape else {
+            panic!("the fixture model is a struct");
+        };
+        fields.push(fixtures::typed_field("z", TypeRef::Float { bits: 64 }));
+        assert_eq!(
+            found(&manifest, &generated),
+            [
+                "model `acme_core::Point` comes from dependency `acme-core`, but its last build generated it differently, as when the two applications turn on different Cargo features; turn on the same features of `acme-core` in both applications"
+            ]
+        );
+        assert!(found(&generated, &generated).is_empty());
     }
 }
