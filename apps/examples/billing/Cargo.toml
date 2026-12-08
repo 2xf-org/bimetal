@@ -1,0 +1,14 @@
+# Three Bimetal applications in one Cargo workspace. `tax` uses the models of
+# `money`, and `invoices` those of both, and each imports them from the
+# packages of the application that declares them.
+[workspace]
+resolver = "3"
+members = ["money", "tax", "invoices"]
+
+[workspace.dependencies]
+bimetal = { path = "../../../packages/runtime" }
+money = { path = "money" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tax = { path = "tax" }
+thiserror = "2.0"

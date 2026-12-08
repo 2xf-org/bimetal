@@ -15,7 +15,9 @@ use bimetal_ir::{
 };
 use serde_json::{Value, json};
 
+use crate::config::Exports;
 use crate::namespaces::NamespaceRule;
+use crate::project::ExternalApplication;
 
 /// The stream of record batches that a contract type crosses as.
 pub(crate) const STREAM: TypeRef = TypeRef::Arrow {
@@ -285,30 +287,91 @@ impl fmt::Display for Item<'_> {
     }
 }
 
+/// Where a declaration's generated module lives: inside this application's
+/// package or inside a dependency Bimetal application's package.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TargetNamespace {
+    /// A namespace emitted inside this application's package.
+    Local(Namespace),
+    /// A namespace owned by a dependency Bimetal application.
+    External {
+        /// Stable index into [`Contract::external_apps`].
+        app: usize,
+        /// The namespace inside that dependency's package.
+        namespace: Namespace,
+    },
+}
+
+/// Declarations in dependency Bimetal applications reached by this
+/// application's local declarations.
+#[derive(Default)]
+pub(crate) struct ReferencedExternals<'manifest> {
+    /// Dependency apps whose models or errors are directly referenced by any
+    /// local declaration.
+    pub(crate) direct: BTreeSet<usize>,
+    /// Dependency apps whose models are transitively reachable from any local
+    /// declaration.
+    pub(crate) transitive: BTreeSet<usize>,
+    /// External errors returned by any local callable, deduplicated in order.
+    pub(crate) errors: Vec<&'manifest ErrorDef>,
+    /// The models of dependency apps that a local declaration reaches,
+    /// directly or through other models and the details of errors.
+    pub(crate) models: Vec<&'manifest TypeDef>,
+    /// Local declarations that reference a resource owned by a dependency app.
+    pub(crate) resources: Vec<(Item<'manifest>, &'manifest ResourceDef, usize)>,
+}
+
 /// A linked contract with its namespace grouping and definition lookups.
 pub(crate) struct Contract<'manifest> {
     /// The linked contract.
     pub(crate) manifest: &'manifest Manifest,
     rule: NamespaceRule,
+    /// Dependency Bimetal applications whose declarations are imported rather
+    /// than emitted here.
+    external_apps: &'manifest [ExternalApplication],
+    /// Maps each Cargo package owned by a dependency app to its index in
+    /// `external_apps`.
+    external_owners: HashMap<CargoPackageId, usize>,
     namespaces: BTreeMap<Namespace, NamespaceItems<'manifest>>,
-    /// The Cargo package and the Rust module of each declaration, once each.
+    /// The Cargo package and the Rust module of each local declaration, once each.
     origins: BTreeSet<(&'manifest CargoPackageId, &'manifest str)>,
-    /// Model definitions by owning package and Rust path.
+    /// Model definitions by owning package and Rust path (local and external).
     types: HashMap<(&'manifest str, &'manifest str), &'manifest TypeDef>,
-    /// Error definitions by owning package and Rust path.
+    /// Error definitions by owning package and Rust path (local and external).
     errors: HashMap<(&'manifest str, &'manifest str), &'manifest ErrorDef>,
-    /// Resource definitions by owning package and Rust path.
+    /// Resource definitions by owning package and Rust path (local and external).
     resources: HashMap<(&'manifest str, &'manifest str), &'manifest ResourceDef>,
 }
 
 impl<'manifest> Contract<'manifest> {
     /// Index every declaration in the namespace that `rule` derives, and
-    /// every namespace above one.
+    /// every namespace above one, with no external dependency applications.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(manifest: &'manifest Manifest, rule: NamespaceRule) -> Self {
+        Self::with_externals(manifest, rule, &[])
+    }
+
+    /// Index every declaration of `manifest`, keeping declarations owned by
+    /// `external_apps` available for definition lookups while emitting
+    /// namespaces only for this application's own declarations.
+    #[must_use]
+    pub(crate) fn with_externals(
+        manifest: &'manifest Manifest,
+        rule: NamespaceRule,
+        external_apps: &'manifest [ExternalApplication],
+    ) -> Self {
+        let mut external_owners = HashMap::new();
+        for (index, app) in external_apps.iter().enumerate() {
+            for owner in app.owners.keys() {
+                external_owners.insert(owner.clone(), index);
+            }
+        }
         let mut contract = Self {
             manifest,
             rule,
+            external_apps,
+            external_owners,
             namespaces: BTreeMap::new(),
             origins: BTreeSet::new(),
             types: manifest
@@ -334,22 +397,37 @@ impl<'manifest> Contract<'manifest> {
             contract.rule.namespace(owner, rust_module)
         };
         for item in &manifest.types {
+            if contract.external_owners.contains_key(&item.owner) {
+                continue;
+            }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().types.push(item);
         }
         for item in &manifest.errors {
+            if contract.external_owners.contains_key(&item.owner) {
+                continue;
+            }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().errors.push(item);
         }
         for item in &manifest.functions {
+            if contract.external_owners.contains_key(&item.owner) {
+                continue;
+            }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().functions.push(item);
         }
         for item in &manifest.resources {
+            if contract.external_owners.contains_key(&item.owner) {
+                continue;
+            }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().resources.push(item);
         }
         for item in &manifest.constants {
+            if contract.external_owners.contains_key(&item.owner) {
+                continue;
+            }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().constants.push(item);
         }
@@ -376,7 +454,45 @@ impl<'manifest> Contract<'manifest> {
         contract
     }
 
-    /// Return the Rust-shaped public namespace for one exported declaration.
+    /// Return whether `owner` belongs to a dependency Bimetal application.
+    #[must_use]
+    pub(crate) fn is_external(&self, owner: &CargoPackageId) -> bool {
+        self.external_owners.contains_key(owner)
+    }
+
+    /// Return the index of the dependency Bimetal application that owns
+    /// `owner`, when one does.
+    #[must_use]
+    pub(crate) fn external_index(&self, owner: &CargoPackageId) -> Option<usize> {
+        self.external_owners.get(owner).copied()
+    }
+
+    /// Return the dependency Bimetal application at `index`.
+    #[must_use]
+    pub(crate) fn external_app(&self, index: usize) -> &'manifest ExternalApplication {
+        &self.external_apps[index]
+    }
+
+    /// Return the target namespace (local or external) of a declaration owned
+    /// by `owner` in `rust_module`.
+    #[must_use]
+    pub(crate) fn target_namespace(
+        &self,
+        owner: &CargoPackageId,
+        rust_module: &str,
+    ) -> TargetNamespace {
+        if let Some(&app) = self.external_owners.get(owner) {
+            TargetNamespace::External {
+                app,
+                namespace: self.external_apps[app].namespace(owner, rust_module),
+            }
+        } else {
+            TargetNamespace::Local(self.rule.namespace(owner, rust_module))
+        }
+    }
+
+    /// Return the Rust-shaped public namespace for one local exported
+    /// declaration.
     #[must_use]
     pub(crate) fn namespace(&self, owner: &CargoPackageId, rust_module: &str) -> Namespace {
         self.rule.namespace(owner, rust_module)
@@ -403,6 +519,52 @@ impl<'manifest> Contract<'manifest> {
         &self,
     ) -> impl Iterator<Item = (&'manifest CargoPackageId, &'manifest str)> {
         self.origins.iter().copied()
+    }
+
+    /// Return what the applications that depend on this one import: the
+    /// namespace of each Cargo package that declares something here, as
+    /// segments below the package root, and the [`declaration_hash`] of each
+    /// local model and error, both by package name.
+    pub(crate) fn exports(&self) -> Result<Exports> {
+        let namespaces = self
+            .origins
+            .iter()
+            .map(|(owner, _)| (owner.0.clone(), self.rule.namespace(owner, "").package))
+            .collect();
+        let mut declarations: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let local = |owner: &CargoPackageId| !self.external_owners.contains_key(owner);
+        for model in self
+            .manifest
+            .types
+            .iter()
+            .filter(|model| local(&model.owner))
+        {
+            declarations
+                .entry(model.owner.0.clone())
+                .or_default()
+                .insert(
+                    model.id.clone(),
+                    declaration_hash(&(&model.id, &model.shape))?,
+                );
+        }
+        for error in self
+            .manifest
+            .errors
+            .iter()
+            .filter(|error| local(&error.owner))
+        {
+            declarations
+                .entry(error.owner.0.clone())
+                .or_default()
+                .insert(
+                    error.id.clone(),
+                    declaration_hash(&(&error.id, &error.codes))?,
+                );
+        }
+        Ok(Exports {
+            namespaces,
+            declarations,
+        })
     }
 
     /// Return a namespace's stable position among all generated namespaces.
@@ -442,23 +604,167 @@ impl<'manifest> Contract<'manifest> {
             .with_context(|| format!("missing resource `{identity}`"))
     }
 
-    /// Return whether the contract passes Arrow values. They appear only at
-    /// the top level of a parameter or return.
+    /// Return whether this application's own declarations pass Arrow values.
+    /// Arrow values appear only at the top level of a parameter or return.
     #[must_use]
     pub(crate) fn uses_arrow(&self) -> bool {
-        self.manifest
-            .type_refs()
+        self.namespaces
+            .values()
+            .flat_map(namespace_refs)
             .any(|reference| matches!(reference, TypeRef::Arrow { .. }))
     }
 
-    /// Return whether the contract passes numeric buffers. The references of
-    /// every model are among the contract's, so no name needs resolving.
-    #[must_use]
-    pub(crate) fn uses_buffer(&self) -> bool {
-        self.manifest
-            .type_refs()
-            .flat_map(nodes)
-            .any(|reference| matches!(reference, TypeRef::Buffer { .. }))
+    /// Return whether this application's own declarations reach numeric
+    /// buffers, directly or inside a model (including a dependency model).
+    pub(crate) fn uses_buffer(&self) -> Result<bool> {
+        for items in self.namespaces.values() {
+            for reference in namespace_refs(items) {
+                if self.reaches(reference, |node| matches!(node, TypeRef::Buffer { .. }))? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Collect all dependency Bimetal applications and external declarations
+    /// referenced by this application's local declarations.
+    pub(crate) fn referenced_externals(&self) -> Result<ReferencedExternals<'manifest>> {
+        let mut referenced = ReferencedExternals::default();
+        if self.external_apps.is_empty() {
+            return Ok(referenced);
+        }
+        let mut seen_errors = BTreeSet::new();
+        let mut pending_models = Vec::new();
+        let mut visited_models = BTreeSet::new();
+
+        let visit_ref = |item: Item<'manifest>,
+                         reference: &'manifest TypeRef,
+                         referenced: &mut ReferencedExternals<'manifest>,
+                         pending_models: &mut Vec<&'manifest TypeDef>,
+                         visited_models: &mut BTreeSet<&'manifest DefinitionId>|
+         -> Result<()> {
+            for node in nodes(reference) {
+                match node {
+                    TypeRef::Named { identity } => {
+                        let definition = self.type_definition(identity)?;
+                        if let Some(&app) = self.external_owners.get(&definition.owner) {
+                            referenced.direct.insert(app);
+                            referenced.transitive.insert(app);
+                        }
+                        if visited_models.insert(identity) {
+                            pending_models.push(definition);
+                        }
+                    }
+                    TypeRef::Resource { identity } => {
+                        let definition = self.resource_definition(identity)?;
+                        if let Some(&app) = self.external_owners.get(&definition.owner) {
+                            referenced.resources.push((item, definition, app));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+
+        for items in self.namespaces.values() {
+            for model in &items.types {
+                for reference in model.type_refs() {
+                    visit_ref(
+                        Item::Model(model),
+                        reference,
+                        &mut referenced,
+                        &mut pending_models,
+                        &mut visited_models,
+                    )?;
+                }
+            }
+            for error in &items.errors {
+                for code in &error.codes {
+                    if let Some(details) = &code.details {
+                        let definition = self.type_definition(details)?;
+                        if let Some(&app) = self.external_owners.get(&definition.owner) {
+                            referenced.direct.insert(app);
+                            referenced.transitive.insert(app);
+                        }
+                        if visited_models.insert(details) {
+                            pending_models.push(definition);
+                        }
+                    }
+                }
+            }
+            for callable in items.callables() {
+                for param in &callable.callable.params {
+                    visit_ref(
+                        callable.item,
+                        &param.ty,
+                        &mut referenced,
+                        &mut pending_models,
+                        &mut visited_models,
+                    )?;
+                }
+                if let Some(returns) = callable.returns {
+                    visit_ref(
+                        callable.item,
+                        returns,
+                        &mut referenced,
+                        &mut pending_models,
+                        &mut visited_models,
+                    )?;
+                }
+                if let Some(error_id) = &callable.callable.error {
+                    let error = self.error_definition(error_id)?;
+                    if let Some(&app) = self.external_owners.get(&error.owner) {
+                        referenced.direct.insert(app);
+                        if seen_errors.insert(error_id) {
+                            referenced.errors.push(error);
+                            for details in
+                                error.codes.iter().filter_map(|code| code.details.as_ref())
+                            {
+                                if visited_models.insert(details) {
+                                    pending_models.push(self.type_definition(details)?);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for constant in &items.constants {
+                visit_ref(
+                    Item::Constant(constant),
+                    &constant.ty,
+                    &mut referenced,
+                    &mut pending_models,
+                    &mut visited_models,
+                )?;
+            }
+        }
+
+        // Walk transitively referenced models so Python's NATIVE_DEPENDENCIES
+        // covers nested models from transitive dependency apps too.
+        while let Some(definition) = pending_models.pop() {
+            for reference in definition.type_refs() {
+                for node in nodes(reference) {
+                    if let TypeRef::Named { identity } = node {
+                        let target = self.type_definition(identity)?;
+                        if let Some(&app) = self.external_owners.get(&target.owner) {
+                            referenced.transitive.insert(app);
+                        }
+                        if visited_models.insert(identity) {
+                            pending_models.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        for identity in visited_models {
+            let definition = self.type_definition(identity)?;
+            if self.external_owners.contains_key(&definition.owner) {
+                referenced.models.push(definition);
+            }
+        }
+        Ok(referenced)
     }
 
     /// Return whether `reference`, or a reference inside it or inside a
@@ -484,6 +790,14 @@ impl<'manifest> Contract<'manifest> {
         }
         Ok(false)
     }
+}
+
+/// Return the hash that `[generated.declarations]` records for one model or
+/// error: of its Rust path with its shape or its codes, which a Cargo feature
+/// can change while the path stays.
+pub(crate) fn declaration_hash(declaration: &impl serde::Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(declaration).context("serialize a declaration")?;
+    Ok(format!("{:016x}", bimetal_ir::hash::fnv1a(&bytes)))
 }
 
 /// Return `reference` and every reference inside it, depth first: the items
@@ -798,7 +1112,10 @@ mod tests {
         )
         .unwrap();
 
-        let contract = Contract::new(&manifest, folders.rule(&manifest).unwrap());
+        let contract = Contract::new(
+            &manifest,
+            folders.rule(&manifest, &BTreeSet::new()).unwrap(),
+        );
 
         assert_eq!(
             python_paths(&contract),

@@ -1,10 +1,11 @@
 //! The resolved inputs of one command: `bimetal.toml` and Cargo metadata.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::cargo::{self, ConfigFiles, Resolution, Toolchain};
+use crate::cargo::{self, ConfigFiles, Metadata as CargoMetadata, Resolution, Toolchain};
 use crate::config::{Backend, Config, Host, HostPackage, Namespaces};
 use crate::namespaces::Folders;
 use crate::output::{self, Platform};
@@ -12,7 +13,8 @@ use crate::paths;
 use crate::python;
 
 use super::compile::CompileKind;
-use super::packages::{self, BimetalDependency, LocalPackage, SourceRoot};
+use super::external::{self, ExternalApplication, Resolving};
+use super::packages::{self, BimetalDependency, LocalPackage, LockPackageKey, SourceRoot};
 use super::validation;
 
 /// Fully resolved inputs for one CLI invocation.
@@ -30,11 +32,17 @@ pub(crate) struct Project {
     pub(crate) target_directory: PathBuf,
     /// Ordered application packages linked into the link crate.
     pub(super) linked_packages: Vec<LinkedPackage>,
+    /// Dependency Bimetal applications whose generated packages this one
+    /// imports instead of emitting again.
+    pub(crate) external_apps: Vec<ExternalApplication>,
     /// The folders that name the application packages, when
     /// `[application] namespaces` is `"folders"`.
     pub(super) folders: Option<Folders>,
     /// Local packages whose sources can affect generated contracts or runtimes.
     pub(crate) source_roots: Vec<SourceRoot>,
+    /// Every Cargo package reachable from the selected packages through
+    /// non-dev dependencies, used to scope `Cargo.lock` fingerprinting.
+    pub(crate) resolved_packages: BTreeSet<LockPackageKey>,
     /// Every local package of the workspace's dependency graph.
     pub(super) local_packages: Vec<LocalPackage>,
     /// The `bimetal` runtime that every linked package uses.
@@ -78,27 +86,50 @@ impl Project {
     /// Resolve configuration and Cargo metadata for the package at `path`.
     pub(crate) fn read(path: &Path, resolution: Resolution) -> Result<Self> {
         let config = Config::read(path)?;
-        let requested_manifest = config.root().join("Cargo.toml");
-        let requested_manifest = paths::canonical(&requested_manifest)
-            .with_context(|| format!("cannot find Cargo.toml beside {}", config.path.display()))?;
-        let metadata = cargo::metadata(&requested_manifest, config.root(), resolution)?;
+        let manifest = cargo_manifest(&config)?;
+        let metadata = cargo::metadata(&manifest, config.root(), resolution)?;
+        Self::resolve(config, &metadata, resolution, &mut Resolving::default())
+    }
+
+    /// Resolve the application of `config`, a package of the workspace that
+    /// `metadata` describes, and the applications that it depends on, with
+    /// what `resolving` has found of the other applications of this build.
+    pub(super) fn resolve(
+        config: Config,
+        metadata: &CargoMetadata,
+        resolution: Resolution,
+        resolving: &mut Resolving,
+    ) -> Result<Self> {
+        let requested_manifest = cargo_manifest(&config)?;
+        if !external::is_member(metadata, &requested_manifest) {
+            bail!(
+                "{} is not a package of the Cargo workspace at {}; an application can depend only on applications of its own workspace",
+                requested_manifest.display(),
+                metadata.workspace_root.display()
+            );
+        }
         let settings = &config.settings;
         let selected = packages::select_application_packages(
-            &metadata,
+            metadata,
             &requested_manifest,
             &settings.application.additional_packages,
         )?;
+        let root = config.root().to_path_buf();
+        let configuration = ConfigFiles::discover(&root, cargo::home(&root).as_deref())?;
+        let toolchain = resolving.toolchain(&root, &configuration)?;
+        let external_apps = external::resolve(&config, metadata, &selected, resolution, resolving)?;
         let primary = selected
             .first()
             .copied()
             .context("a Bimetal application must select a primary Cargo package")?;
-        let bimetal_dependency = packages::resolve_bimetal_dependency(&metadata, &selected)?;
+        let bimetal_dependency = packages::resolve_bimetal_dependency(metadata, &selected)?;
         let folders = match settings.application.namespaces {
             Namespaces::Packages => None,
             Namespaces::Folders => Some(packages::folders(&metadata.workspace_root, &selected)?),
         };
-        let source_roots = packages::resolve_source_roots(&metadata, &selected)?;
-        let local_packages = packages::local_packages(&metadata);
+        let source_roots = packages::resolve_source_roots(metadata, &selected)?;
+        let resolved_packages = packages::resolve_lock_packages(metadata, &selected)?;
+        let local_packages = packages::local_packages(metadata);
 
         let package_name = settings
             .application
@@ -107,7 +138,6 @@ impl Project {
             .unwrap_or_else(|| primary.name.clone());
         validation::validate_application_name(&package_name)?;
         let package_version = primary.version.clone();
-        let root = config.root().to_path_buf();
         let target_directory = metadata.target_directory.clone();
         // A host's package defaults to a spelling of the application name.
         let underscored = python::python_package_name(&package_name);
@@ -151,8 +181,6 @@ impl Project {
             .map(|typescript| typescript.backend)
             .unwrap_or_default();
 
-        let configuration = ConfigFiles::discover(&root, cargo::home(&root).as_deref())?;
-        let toolchain = Toolchain::query(&root, &configuration)?;
         let workspace_root = metadata.workspace_root.clone();
         let linked_packages: Vec<LinkedPackage> = selected
             .iter()
@@ -167,8 +195,10 @@ impl Project {
             workspace_root,
             target_directory,
             linked_packages,
+            external_apps,
             folders,
             source_roots,
+            resolved_packages,
             local_packages,
             bimetal_dependency,
             package_name,
@@ -241,6 +271,12 @@ impl Project {
             .map(|typescript| artifact(typescript, CompileKind::Native, &self.package_name));
         python.into_iter().chain(addon).collect()
     }
+}
+
+/// Return the canonical `Cargo.toml` beside the `bimetal.toml` of `config`.
+pub(super) fn cargo_manifest(config: &Config) -> Result<PathBuf> {
+    paths::canonical(&config.root().join("Cargo.toml"))
+        .with_context(|| format!("cannot find Cargo.toml beside {}", config.path.display()))
 }
 
 /// Return the package of `host`, after checking its name, in the project

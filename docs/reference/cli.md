@@ -104,7 +104,7 @@ With `--json`:
 
 ### What a build checks
 
-Before it compiles, a build stops if a package of the application isn't a Rust library: its `[lib] crate-type` may list only `lib` or `rlib`. Remove `cdylib`, because Bimetal builds the native libraries and the WebAssembly module itself.
+Before it compiles, a build stops if an application in `dependencies` has not been built, or no longer matches its sources, and names the command that builds it. After discovery, it stops if a model or error that the application imports from a dependency is missing from what that dependency generated, or differs from it, as when the two applications turn on different Cargo features of its package. It also stops if a package of the application isn't a Rust library: its `[lib] crate-type` may list only `lib` or `rlib`. Remove `cdylib`, because Bimetal builds the native libraries and the WebAssembly module itself.
 
 After the WebAssembly build, it stops if the module lacks a function, resource or method of the contract, or has one the contract lacks, as when `#[cfg(target_arch = "wasm32")]`, or its negation, is on an export. It also stops if the module imports a symbol nothing defines, and names it.
 
@@ -114,6 +114,7 @@ Every build checks the files you own, even one that compiles nothing, and report
 - `package.json` declares a `name`, the npm package name, and `"type": "module"`. Its root export points into `<name>/`, and `files`, if present, includes `<name>`, so `npm pack` contains the generated package.
 - `pyproject.toml` depends on `pydantic` 2.7 or later, also on `numpy` 2 or later if the contract uses buffers, and on `pyarrow` 16 or later if it uses Arrow values, and allows no older version. With `pdm-backend`, `[tool.pdm.build]` sets `is-purelib = false`, and its `includes` cover the Python package, so wheels are platform-specific and contain it.
 - `package.json` lists `apache-arrow` 21.2 or later in `peerDependencies` if the contract uses Arrow values, and allows no older version.
+- For each application in `dependencies` whose declarations the contract uses, `pyproject.toml` depends on its distribution, and `package.json` lists its npm package in `peerDependencies`.
 
 ## `bimetal check`
 

@@ -55,13 +55,14 @@ Before you hand off, run all four:
 
 ## The examples
 
-`mise run example` builds each example, and takes its hosts and their projects from `bimetal check --json`, so a project may lie anywhere. For each example, it runs:
+`mise run example` builds each example, and takes its hosts and their projects from `bimetal check --json`, so a project may lie anywhere. An example may hold several applications, as `apps/examples/billing` does, and each builds after those that its `dependencies` names. For each application, it runs:
 
 - the Python tests, then `mypy --strict` and strict pyright on the generated package;
-- the TypeScript tests, which also type-check against the generated declarations;
-- `apps/examples/check-packages.py`, which checks that the wheel and the npm tarball hold every file of their package, this platform's native artifacts among them, and installs each into a new project outside the repository, which imports it.
+- the TypeScript tests, which also type-check against the generated declarations.
 
-Then it runs the showcase's TypeScript suite again on the Node.js backend, from the copy `apps/examples/showcase_node.py` builds in `target/examples/showcase-node`, at the showcase's depth in the checkout. Every test file runs there unless `apps/examples/run` lists it as Wasm-only, so a new file can't go untested on the addon. Last, `bimetal new` scaffolds an application outside the repository, so that the repository's `rust-toolchain.toml` and `.gitignore` don't apply, builds it, and calls it from Python and from TypeScript.
+Then, for the whole example, `apps/examples/check-packages.py` checks that each wheel and npm tarball holds every file of its package, this platform's native artifacts among them, and installs each host's packages together into a new project outside the repository, which imports every one, so a package finds the packages it imports from.
+
+After the examples, it runs the showcase's TypeScript suite again on the Node.js backend, from the copy `apps/examples/showcase_node.py` builds in `target/examples/showcase-node`, at the showcase's depth in the checkout. Every test file runs there unless `apps/examples/run` lists it as Wasm-only, so a new file can't go untested on the addon. Last, `bimetal new` scaffolds an application outside the repository, so that the repository's `rust-toolchain.toml` and `.gitignore` don't apply, builds it, and calls it from Python and from TypeScript.
 
 The tutorial and the guides' samples are in those tests, in `test_tutorial.py`, `tutorial.test.ts`, `test_guides.py` and `guides.test.ts`.
 
@@ -134,6 +135,10 @@ The Python boundary tests need the `python` feature, and the test binary must fi
 | A trap inside a host callback is still a trap | `apps/examples/showcase/typescript/tests/callback-trap.test.ts` |
 | A package works in a browser, through a loader, and through Vite | `browser.test.ts`, `vite.test.ts` |
 | Each host holds up under load | `apps/examples/bank` |
+| An application's packages import the models and errors of the applications it depends on, whose classes stay the same, on both TypeScript backends | `apps/examples/billing` |
+| A build stops on a dependency that has not been built, is out of date, is in a cycle or lies outside the workspace, and on a Cargo package that two applications link, and a dependency shares the build's Cargo context only when its folder adds nothing to it | the tests of `project/external.rs` |
+| A build stops on a model or error that it imports from a dependency when the dependency's build left it out or generated it differently, as different Cargo features would | `imported_declarations_match_what_their_dependency_generated` |
+| A change elsewhere in the workspace leaves an application's fingerprint alone | `the_rest_of_the_workspace_leaves_the_fingerprint_alone` |
 
 ## What's not tested
 

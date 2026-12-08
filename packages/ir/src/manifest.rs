@@ -36,13 +36,32 @@ impl Manifest {
     /// reuse it rather than recomputing it per declaration.
     #[must_use]
     pub fn namespace_rule(&self) -> NamespaceRule {
+        self.namespace_rule_of(|_| true)
+    }
+
+    /// Return the rule of [`Self::namespace_rule`] for the declaring packages
+    /// that `local` keeps. The others belong to applications that generate
+    /// their declarations themselves.
+    #[must_use]
+    pub fn namespace_rule_of(&self, local: impl Fn(&CargoPackageId) -> bool) -> NamespaceRule {
         let mut packages = BTreeSet::from([self.package_name.as_str()]);
-        packages.extend(self.types.iter().map(|item| item.owner.0.as_str()));
-        packages.extend(self.errors.iter().map(|item| item.owner.0.as_str()));
-        packages.extend(self.functions.iter().map(|item| item.owner.0.as_str()));
-        packages.extend(self.resources.iter().map(|item| item.owner.0.as_str()));
-        packages.extend(self.constants.iter().map(|item| item.owner.0.as_str()));
+        packages.extend(
+            self.owners()
+                .filter(|owner| local(owner))
+                .map(|owner| owner.0.as_str()),
+        );
         NamespaceRule::from_packages(packages)
+    }
+
+    /// Return the Cargo package of every declaration, with repeats.
+    pub fn owners(&self) -> impl Iterator<Item = &CargoPackageId> {
+        self.types
+            .iter()
+            .map(|item| &item.owner)
+            .chain(self.errors.iter().map(|item| &item.owner))
+            .chain(self.functions.iter().map(|item| &item.owner))
+            .chain(self.resources.iter().map(|item| &item.owner))
+            .chain(self.constants.iter().map(|item| &item.owner))
     }
 
     /// Return every type reference that a declaration uses directly: the

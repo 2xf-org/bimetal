@@ -270,15 +270,11 @@ pub(crate) enum NamedPlan {
 
 impl NamedPlan {
     fn build(py: Python<'_>, key: &str, definition: &TypeDef) -> PyResult<Self> {
-        let registered = classes(py)
-            .ok_or_else(|| PyRuntimeError::new_err("the package registers no model classes"))?
-            .bind(py)
-            .get_item(key)?
-            .ok_or_else(|| {
-                PyRuntimeError::new_err(format!(
-                    "the generated package registers no class for `{key}`; run `bimetal build`"
-                ))
-            })?;
+        let registered = find_class(py, key)?.ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "the generated package registers no class for `{key}`; run `bimetal build`"
+            ))
+        })?;
         Ok(match &definition.shape {
             TypeShape::Struct { fields } => {
                 Self::Model(ModelPlan::build(registered.cast_into::<PyType>()?, fields)?)
@@ -562,6 +558,52 @@ pub(crate) fn classes(py: Python<'_>) -> Option<&Py<PyDict>> {
     CLASSES
         .get_or_init(py, || runtime_table(py, intern!(py, "NATIVE_CLASSES")))
         .as_ref()
+}
+
+/// Return the class, or the table of variant classes, that `key` names in
+/// the package's `NATIVE_CLASSES`, or in that of a package that its
+/// `NATIVE_DEPENDENCIES` names, whose models the package imports.
+fn find_class<'py>(py: Python<'py>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let local = classes(py)
+        .ok_or_else(|| PyRuntimeError::new_err("the package registers no model classes"))?;
+    if let Some(found) = local.bind(py).get_item(key)? {
+        return Ok(Some(found));
+    }
+    for dependency in dependency_classes(py)? {
+        if let Some(found) = dependency.bind(py).get_item(key)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// The `NATIVE_CLASSES` of each package that the generated package's
+/// `NATIVE_DEPENDENCIES` names, found once.
+fn dependency_classes(py: Python<'_>) -> PyResult<&[Py<PyDict>]> {
+    static DEPENDENCIES: PyOnceLock<Vec<Py<PyDict>>> = PyOnceLock::new();
+    let runtime = |package: &str| {
+        py.import(format!(
+            "{package}.{}",
+            crate::ir::python_names::RUNTIME_MODULE
+        ))
+    };
+    DEPENDENCIES
+        .get_or_try_init(py, || {
+            let Some(package) = PACKAGE.get() else {
+                return Ok(Vec::new());
+            };
+            let packages: Vec<String> = runtime(package)?
+                .getattr(intern!(py, "NATIVE_DEPENDENCIES"))?
+                .extract()?;
+            packages
+                .iter()
+                .map(|dependency| {
+                    let table = runtime(dependency)?.getattr(intern!(py, "NATIVE_CLASSES"))?;
+                    Ok(table.cast_into::<PyDict>()?.unbind())
+                })
+                .collect()
+        })
+        .map(Vec::as_slice)
 }
 
 /// The exception class of the contract error `E`, from the module that the

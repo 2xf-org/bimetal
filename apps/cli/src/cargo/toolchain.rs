@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{panic, thread};
 
 use anyhow::{Context, Result, bail};
 
@@ -35,7 +36,16 @@ impl Toolchain {
         let executable = config
             .tool(directory, "rustc")
             .map_or_else(|| OsString::from("rustc"), PathBuf::into_os_string);
-        let version = run(&executable, directory, &["-vV"])?;
+        // Each run starts rustup and rustc, so the two run at once.
+        let (version, sysroot) = thread::scope(|scope| {
+            let sysroot = scope.spawn(|| run(&executable, directory, &["--print", "sysroot"]));
+            let version = run(&executable, directory, &["-vV"]);
+            let sysroot = sysroot
+                .join()
+                .unwrap_or_else(|panic| panic::resume_unwind(panic));
+            (version, sysroot)
+        });
+        let version = version?;
         let field = |name: &str| {
             version
                 .lines()
@@ -50,13 +60,25 @@ impl Toolchain {
             .lines()
             .filter(|line| !line.starts_with("host:"))
             .collect();
-        let sysroot = PathBuf::from(run(&executable, directory, &["--print", "sysroot"])?.trim());
+        let sysroot = PathBuf::from(sysroot?.trim());
         Ok(Self {
             host,
             identity: identity.join("\n"),
             commit_hash,
             release,
             sysroot,
+        })
+    }
+
+    /// Return the nearest `rust-toolchain.toml` or `rust-toolchain` file in
+    /// `directory` or above it, through which rustup chooses a toolchain.
+    #[must_use]
+    pub(crate) fn file(directory: &Path) -> Option<PathBuf> {
+        directory.ancestors().find_map(|folder| {
+            ["rust-toolchain.toml", "rust-toolchain"]
+                .into_iter()
+                .map(|name| folder.join(name))
+                .find(|path| path.is_file())
         })
     }
 

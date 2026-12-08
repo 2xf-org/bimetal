@@ -179,6 +179,28 @@ impl<'emit> PythonContext<'emit> {
         alias
     }
 
+    /// Spell the module `leaf` of a dependency Bimetal application's
+    /// namespace, imported under a deterministic `bimetal_ext_` alias.
+    pub(super) fn external_namespace_module(
+        &self,
+        app: usize,
+        namespace: &Namespace,
+        leaf: &str,
+    ) -> anyhow::Result<String> {
+        let package = self.contract.external_app(app).python_package()?;
+        let module = format!(
+            "{}.{leaf}",
+            render::python_namespace_module(package, namespace)
+        );
+        let digest = bimetal_ir::hash::fnv1a(module.as_bytes());
+        let alias = format!("bimetal_ext_{leaf}_{:08x}", digest as u32);
+        self.imports
+            .borrow_mut()
+            .namespaces
+            .insert(format!("import {module} as {alias}"));
+        Ok(alias)
+    }
+
     /// Spell `name`, a member of the runtime, and import the runtime.
     pub(super) fn runtime(&self, name: &str) -> String {
         self.imports.borrow_mut().runtime = true;

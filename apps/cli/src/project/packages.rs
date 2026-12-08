@@ -238,6 +238,59 @@ pub(super) fn resolve_source_roots(
     Ok(roots)
 }
 
+/// A package as `Cargo.lock` names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LockPackageKey {
+    pub(crate) name: String,
+    pub(crate) version: String,
+}
+
+/// Return every package that the build of `selected` can reach through
+/// dependencies other than dev-dependencies, for any target, local or not.
+pub(super) fn resolve_lock_packages(
+    metadata: &CargoMetadata,
+    selected: &[&CargoPackage],
+) -> Result<BTreeSet<LockPackageKey>> {
+    let packages: BTreeMap<&str, &CargoPackage> = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.as_str(), package))
+        .collect();
+    let nodes: BTreeMap<&str, _> = metadata
+        .resolve
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut pending: VecDeque<&str> = selected.iter().map(|package| package.id.as_str()).collect();
+    let mut visited = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    while let Some(id) = pending.pop_front() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let package = packages
+            .get(id)
+            .with_context(|| format!("Cargo metadata omitted resolved package `{id}`"))?;
+        keys.insert(LockPackageKey {
+            name: package.name.clone(),
+            version: package.version.clone(),
+        });
+        if let Some(node) = nodes.get(id) {
+            for dependency in &node.dependencies {
+                let participates_in_build = dependency
+                    .kinds
+                    .iter()
+                    .any(|kind| !matches!(kind.kind.as_deref(), Some("dev")));
+                if participates_in_build {
+                    pending.push_back(dependency.package.as_str());
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
 /// Return every local package of the workspace's dependency graph, sorted.
 ///
 /// Decisions based on them are the same for every application of a

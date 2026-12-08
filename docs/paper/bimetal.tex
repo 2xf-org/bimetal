@@ -172,6 +172,10 @@ A signature means the same thing on every host, but its names have to follow eac
 
 The command refuses a name that it cannot make safe, and it reports all such names in one error. It refuses an export named \ttt{then}, for example, because that export would make a TypeScript module a thenable, and \ttt{await import(...)} would then call the export. It also refuses names that the generated package defines itself, and names that collide after renaming. The checks of a language apply only when that language's host is enabled.
 
+\subsection{Declarations of Another Application}
+
+An application can use the models and errors of another application of the same Cargo workspace, and its packages then import them from that application's packages instead of declaring them again. A second declaration would be a second class in each host, so a value that one package returns would fail an \ttt{isinstance} check, a type check or an \ttt{except} clause that names the class of the other package. The application names the other one in the \ttt{dependencies} setting of \ttt{bimetal.toml}. The command does not build that application, but reads its \ttt{bimetal.toml}, because its last build recorded there where its packages hold the declarations of each Cargo package. This record is correct only while those packages match their sources, so the command stops when they do not, and it names the command that builds them. Matching sources are not enough, because Cargo turns on, for each build, every feature that a package of that build asks for, so a feature that only the importing application turns on can add a model or a field that the other application's packages lack. The record therefore also holds a hash of the fields or variants of each model and of the codes of each error, and the command stops when a declaration that the application imports is missing from the record or hashes differently. The npm package lists the other application's package as a peer dependency, so that an installation holds one copy of it, which every package that imports from it shares. Each Cargo package belongs to one application, and the command stops when two applications would declare the same package. A resource cannot cross between applications, because its value lives in one native library while each application builds its own, which also contains the Rust code of the applications that it depends on.
+
 \section{One Wrapper Plan}
 \label{sec:wrappers}
 
@@ -388,6 +392,8 @@ To avoid compiling when nothing changed, the command records a fingerprint of a 
 
 The generator itself is one of the inputs in the first group. The command's build script hashes the generator's own sources into the source fingerprint, so a change to the generator rebuilds applications even when the version number stays the same. If an application has no module, the command records what the discovery build read instead. That list is the same on every machine only while no code compiled for one operating system alone reads a file. A1 applies here too, because the command cannot detect what a build script reads without telling Cargo.
 
+The source fingerprint covers only what the application builds, because one workspace can hold several applications, and a change that only one of them uses should not rebuild the others. It includes the manifests of the local packages that the application compiles, the settings of the workspace manifest that apply to every build, and the entries of that manifest and of the lockfile that these packages use. For each application that this one depends on, it includes the names and the record of namespaces that the generated code imports, while that application's Rust code enters through the files that the build read.
+
 \subsection{Ownership of Files}
 
 A generator that writes into a project must not destroy an author's work. The command therefore records every file that it writes, and it writes only inside the package folder. Before it changes anything, it stops if a new path would overwrite a file that it does not own. It then copies each changed file through a temporary file beside the destination, deletes its own stale files, and updates \ttt{bimetal.toml} last. If a build stops midway, the project contains only the command's files beside the author's, and the next build adopts them. A file whose bytes did not change keeps its modification time, so a file watcher does not run again.
@@ -452,6 +458,8 @@ Build time is the third cost. A first build compiles every dependency once for e
 \emph{The contract has gaps.} The command does not enforce A3 inside an export. Bimetal does not support untagged or adjacently tagged enums, tuple variants that hold other than one value, \ttt{\#[serde(flatten)]}, generic types, \ttt{u128}, maps with keys other than strings, bytes inside a model, keyword-only arguments or asynchronous callbacks. In TypeScript, only an asynchronous export can take a stream of record batches.
 
 \emph{Each host costs its own build.} When a project is large, a first build takes minutes and gigabytes, because every dependency compiles once for each host.
+
+\emph{Applications share declarations, not code.} An application that depends on another compiles the other's Rust code into its own native library, so a process that loads both holds two copies of that code, and a resource of one cannot reach the other.
 
 \section{Related Work}
 \label{sec:related}

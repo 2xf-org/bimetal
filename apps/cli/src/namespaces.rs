@@ -24,16 +24,26 @@ pub(crate) enum NamespaceRule {
 impl NamespaceRule {
     /// Return the rule that names the declarations of `manifest`: after
     /// `folders`, which `namespaces = "folders"` gives, or else after the
-    /// names of the Cargo packages.
+    /// names of the Cargo packages. It leaves out `external_owners`, the
+    /// packages whose declarations the applications in `dependencies` name.
     ///
     /// # Errors
     ///
     /// Returns an error when the folders name the packages and one that
-    /// declares something is not a package of the application.
-    pub(crate) fn new(manifest: &Manifest, folders: Option<&Folders>) -> Result<Self> {
+    /// declares something is neither a package of the application nor one
+    /// of `external_owners`.
+    pub(crate) fn new(
+        manifest: &Manifest,
+        folders: Option<&Folders>,
+        external_owners: &BTreeSet<CargoPackageId>,
+    ) -> Result<Self> {
         match folders {
-            Some(folders) => folders.rule(manifest),
-            None => Ok(Self::Packages(manifest.namespace_rule())),
+            Some(folders) => folders.rule(manifest, external_owners),
+            None => {
+                Ok(Self::Packages(manifest.namespace_rule_of(|owner| {
+                    !external_owners.contains(owner)
+                })))
+            }
         }
     }
 
@@ -124,29 +134,30 @@ impl Folders {
     }
 
     /// Return the rule that names the declarations of `manifest` after these
-    /// folders.
+    /// folders, leaving out `external_owners`, whose declarations the
+    /// applications in `dependencies` name.
     ///
     /// # Errors
     ///
     /// Returns an error that lists every package that declares something but
-    /// is not a package of the application, which has no folder here.
-    pub(crate) fn rule(&self, manifest: &Manifest) -> Result<NamespaceRule> {
-        let owners = manifest
-            .types
-            .iter()
-            .map(|item| &item.owner)
-            .chain(manifest.errors.iter().map(|item| &item.owner))
-            .chain(manifest.functions.iter().map(|item| &item.owner))
-            .chain(manifest.resources.iter().map(|item| &item.owner))
-            .chain(manifest.constants.iter().map(|item| &item.owner));
-        let unknown: BTreeSet<&CargoPackageId> = owners
-            .filter(|owner| !self.packages.contains_key(*owner))
+    /// is neither a package of this application nor one of
+    /// `external_owners`.
+    pub(crate) fn rule(
+        &self,
+        manifest: &Manifest,
+        external_owners: &BTreeSet<CargoPackageId>,
+    ) -> Result<NamespaceRule> {
+        let unknown: BTreeSet<&CargoPackageId> = manifest
+            .owners()
+            .filter(|owner| {
+                !self.packages.contains_key(*owner) && !external_owners.contains(*owner)
+            })
             .collect();
         let problems: Vec<String> = unknown
             .into_iter()
             .map(|owner| {
                 format!(
-                    "Cargo package `{owner}` declares exports, but `namespaces = \"folders\"` can name only the application package and those of `additional_packages`, which must be members of this Cargo workspace; add `{owner}` to `additional_packages`, or set `namespaces = \"packages\"` in bimetal.toml"
+                    "Cargo package `{owner}` declares exports, but `namespaces = \"folders\"` can name only the application package and those of `additional_packages`, which must be members of this Cargo workspace; add `{owner}` to `additional_packages`, add its Bimetal application to `dependencies`, or set `namespaces = \"packages\"` in bimetal.toml"
                 )
             })
             .collect();
@@ -381,17 +392,18 @@ mod tests {
     #[test]
     fn every_package_that_declares_something_needs_a_folder() {
         let folders = workspace();
+        let none = BTreeSet::new();
         let mut manifest = fixtures::manifest();
         manifest
             .functions
             .push(fixtures::declared("xf-core", "xf_core", "price"));
-        assert!(folders.rule(&manifest).is_ok());
+        assert!(folders.rule(&manifest, &none).is_ok());
 
         manifest.types.push(fixtures::model("Point", Vec::new()));
-        let error = folders.rule(&manifest).unwrap_err().to_string();
+        let error = folders.rule(&manifest, &none).unwrap_err().to_string();
         assert_eq!(
             error,
-            "Cargo package `test` declares exports, but `namespaces = \"folders\"` can name only the application package and those of `additional_packages`, which must be members of this Cargo workspace; add `test` to `additional_packages`, or set `namespaces = \"packages\"` in bimetal.toml"
+            "Cargo package `test` declares exports, but `namespaces = \"folders\"` can name only the application package and those of `additional_packages`, which must be members of this Cargo workspace; add `test` to `additional_packages`, add its Bimetal application to `dependencies`, or set `namespaces = \"packages\"` in bimetal.toml"
         );
     }
 
@@ -404,8 +416,9 @@ mod tests {
             fixtures::declared("xf-sports", "xf_sports", "score"),
         ]);
         let folders = workspace();
+        let none = BTreeSet::new();
         let namespace = |folders: Option<&Folders>, owner: &str, rust_module: &str| {
-            NamespaceRule::new(&manifest, folders)
+            NamespaceRule::new(&manifest, folders, &none)
                 .unwrap()
                 .namespace(&CargoPackageId::new(owner), rust_module)
                 .python_segments()

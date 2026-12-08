@@ -11,7 +11,7 @@ use bimetal_ir::Namespace;
 use bimetal_ir::discovery;
 use bimetal_ir::python_names::{NATIVE_MODULE, PANIC_EXCEPTION, RUNTIME_MODULE};
 
-use crate::contract::{Contract, NamespaceItems, SchemaTable};
+use crate::contract::{Contract, NamespaceItems, SchemaTable, TargetNamespace};
 use crate::literal;
 use crate::output;
 
@@ -33,6 +33,7 @@ const RUNTIME_SOURCE: &str = include_str!("runtime.py");
 const CONTRACT_DECLARATION: &str = "CONTRACT: str\n";
 const SCHEMAS_DECLARATION: &str = "NATIVE_SCHEMAS: list[typing.Any]";
 const ERRORS_DECLARATION: &str = "NATIVE_ERRORS: dict[str, tuple[str, str]]";
+const DEPENDENCIES_DECLARATION: &str = "NATIVE_DEPENDENCIES: tuple[str, ...]";
 
 /// The extension's stub. Its exports are wrapper targets whose names are
 /// hashes, which the generated API reaches with `getattr` and types itself, so
@@ -121,44 +122,75 @@ pub(crate) fn emit(
             python_package,
             contract_hash,
             &schemas.borrow(),
-        )),
+        )?),
     )?;
     Ok(())
 }
 
 /// Render the runtime: [`RUNTIME_SOURCE`] with the hash of the contract that
-/// the extension must match, the schemas that `restore_host` uses, and the
-/// module and class of each error, inside `python_package`.
-#[must_use]
+/// the extension must match, the schemas that `restore_host` uses, the
+/// module and class of each error, and the dependency packages whose
+/// `NATIVE_CLASSES` hold imported models.
 fn python_runtime(
     contract: &Contract<'_>,
     python_package: &str,
     contract_hash: &str,
     schemas: &SchemaTable,
-) -> String {
+) -> Result<String> {
     let schema_entries: Vec<String> = schemas
         .entries()
         .iter()
         .map(|schema| render::python_json_lines("    ", schema, "", "    "))
         .collect();
-    let errors: Vec<String> = contract
+    let referenced = contract.referenced_externals()?;
+    let local_errors = contract
         .manifest
         .errors
         .iter()
-        .map(|error| {
-            let namespace = contract.namespace(&error.owner, &error.rust_module);
-            let module = format!(
+        .filter(|error| !contract.is_external(&error.owner));
+    let mut errors = Vec::new();
+    for error in local_errors.chain(referenced.errors.iter().copied()) {
+        let module = match contract.target_namespace(&error.owner, &error.rust_module) {
+            TargetNamespace::Local(namespace) => format!(
                 "{}.{API_MODULE}",
                 render::python_namespace_module(python_package, &namespace)
-            );
-            format!(
-                "    {}: ({}, {})",
-                literal::quoted(&error.identity().to_string()),
-                literal::quoted(&module),
-                literal::quoted(&error.name)
-            )
+            ),
+            TargetNamespace::External { app, namespace } => {
+                let package = contract.external_app(app).python_package()?;
+                format!(
+                    "{}.{API_MODULE}",
+                    render::python_namespace_module(package, &namespace)
+                )
+            }
+        };
+        errors.push(format!(
+            "    {}: ({}, {})",
+            literal::quoted(&error.identity().to_string()),
+            literal::quoted(&module),
+            literal::quoted(&error.name)
+        ));
+    }
+    let dependency_packages: BTreeSet<&str> = referenced
+        .direct
+        .iter()
+        .chain(&referenced.transitive)
+        .filter_map(|index| {
+            contract
+                .external_app(*index)
+                .python
+                .as_ref()
+                .map(|python| python.package.as_str())
         })
         .collect();
+    let dependencies_value = if dependency_packages.is_empty() {
+        format!("{DEPENDENCIES_DECLARATION} = ()")
+    } else {
+        let items: Vec<String> = dependency_packages
+            .into_iter()
+            .map(literal::quoted)
+            .collect();
+        format!("{DEPENDENCIES_DECLARATION} = ({},)", items.join(", "))
+    };
     let list_table = |declaration: &str, entries: &[String]| {
         if entries.is_empty() {
             return format!("{declaration} = []");
@@ -185,13 +217,14 @@ fn python_runtime(
         CONTRACT_DECLARATION,
         SCHEMAS_DECLARATION,
         ERRORS_DECLARATION,
+        DEPENDENCIES_DECLARATION,
     ] {
         debug_assert!(
             RUNTIME_SOURCE.matches(declaration).count() == 1,
             "runtime.py declares `{declaration}` once"
         );
     }
-    RUNTIME_SOURCE
+    Ok(RUNTIME_SOURCE
         .replacen(
             CONTRACT_DECLARATION,
             &format!("CONTRACT = {}\n", literal::quoted(contract_hash)),
@@ -207,6 +240,7 @@ fn python_runtime(
             &dict_table(ERRORS_DECLARATION, &errors),
             1,
         )
+        .replacen(DEPENDENCIES_DECLARATION, &dependencies_value, 1))
 }
 
 /// Prefix generated Python source with the ownership warning.
@@ -366,6 +400,7 @@ mod tests {
             CONTRACT_DECLARATION,
             SCHEMAS_DECLARATION,
             ERRORS_DECLARATION,
+            DEPENDENCIES_DECLARATION,
         ] {
             assert_eq!(
                 RUNTIME_SOURCE.matches(declaration).count(),
@@ -449,7 +484,7 @@ mod tests {
         manifest.types = vec![plain, wave];
         let contract = fixtures::contract(&manifest);
         let empty = SchemaTable::default();
-        let runtime_empty = python_runtime(&contract, "acme", "deadbeef", &empty);
+        let runtime_empty = python_runtime(&contract, "acme", "deadbeef", &empty).unwrap();
         assert!(
             runtime_empty.contains("NATIVE_SCHEMAS: list[typing.Any] = []"),
             "{runtime_empty}"
@@ -458,7 +493,7 @@ mod tests {
         let mut recorded = SchemaTable::default();
         let spec = recorded.spec(&TypeRef::Named { identity: wave_id }, &contract);
         assert_eq!(spec, serde_json::json!(["named", 0]));
-        let runtime_with_wave = python_runtime(&contract, "acme", "deadbeef", &recorded);
+        let runtime_with_wave = python_runtime(&contract, "acme", "deadbeef", &recorded).unwrap();
         assert!(
             runtime_with_wave.contains(
                 "NATIVE_SCHEMAS: list[typing.Any] = [\n    [\"struct\", {\"samples\": [\"buffer\", \"float32\"]}],\n]"

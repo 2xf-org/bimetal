@@ -1,0 +1,27 @@
+{
+  "name": "money",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": true,
+  "scripts": {
+    "test": "tsc --noEmit && node --test tests/*.test.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./money/index.d.ts",
+      "default": "./money/index.js"
+    },
+    "./*": {
+      "types": "./money/*/index.d.ts",
+      "default": "./money/*/index.js"
+    }
+  },
+  "files": [
+    "money"
+  ],
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "7.0.2"
+  }
+}

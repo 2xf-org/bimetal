@@ -1,0 +1,122 @@
+# Bimetal configuration. Edit the tables above [generated]; `bimetal build`
+# maintains [generated].
+
+[python]
+
+[typescript]
+
+[generated]
+# Fingerprint of the Rust/Cargo sources and the tables above.
+source_fingerprint = "9f6c091f6c6bfb60b83428e0255fffde"
+
+# Fingerprint of the published files; lets build and check no-op when current.
+output_fingerprint = "2995dee8f5114ad40e8e5a6ea095be8d"
+
+# Files that the WebAssembly build, or contract discovery without one, reads,
+# such as Rust sources and include_str! files, relative to the Cargo workspace.
+# source_fingerprint covers them.
+inputs = [
+    "../../../packages/ir/src/disambiguate.rs",
+    "../../../packages/ir/src/discovery.rs",
+    "../../../packages/ir/src/hash.rs",
+    "../../../packages/ir/src/lib.rs",
+    "../../../packages/ir/src/manifest.rs",
+    "../../../packages/ir/src/namespace.rs",
+    "../../../packages/ir/src/python_names.rs",
+    "../../../packages/ir/src/typescript_names.rs",
+    "../../../packages/macros/src/application.rs",
+    "../../../packages/macros/src/attributes.rs",
+    "../../../packages/macros/src/error.rs",
+    "../../../packages/macros/src/export/boundary.rs",
+    "../../../packages/macros/src/export/constant.rs",
+    "../../../packages/macros/src/export/function.rs",
+    "../../../packages/macros/src/export/host_backend.rs",
+    "../../../packages/macros/src/export/mod.rs",
+    "../../../packages/macros/src/export/node.rs",
+    "../../../packages/macros/src/export/python.rs",
+    "../../../packages/macros/src/export/resource.rs",
+    "../../../packages/macros/src/export/wasm.rs",
+    "../../../packages/macros/src/export/wrapper.rs",
+    "../../../packages/macros/src/lib.rs",
+    "../../../packages/macros/src/model.rs",
+    "../../../packages/macros/src/registration.rs",
+    "../../../packages/macros/src/types/callable.rs",
+    "../../../packages/macros/src/types/direct.rs",
+    "../../../packages/macros/src/types/field.rs",
+    "../../../packages/macros/src/types/field_options.rs",
+    "../../../packages/macros/src/types/mod.rs",
+    "../../../packages/macros/src/types/native_name.rs",
+    "../../../packages/macros/src/types/result_types.rs",
+    "../../../packages/macros/src/types/type_ref.rs",
+    "../../../packages/macros/src/types/validation.rs",
+    "../../../packages/runtime/src/contract_type.rs",
+    "../../../packages/runtime/src/convert.rs",
+    "../../../packages/runtime/src/convert/parameter.rs",
+    "../../../packages/runtime/src/convert/wasm.rs",
+    "../../../packages/runtime/src/lib.rs",
+    "../../../packages/runtime/src/owned.rs",
+    "../../../packages/runtime/src/runtime.rs",
+    "../../../packages/runtime/src/runtime/callback.rs",
+    "../../../packages/runtime/src/runtime/contract_error.rs",
+    "../../../packages/runtime/src/runtime/local_lock.rs",
+    "../../../packages/runtime/src/runtime/resource.rs",
+    "../../../packages/runtime/src/runtime/rules.rs",
+    "../../../packages/runtime/src/runtime/value_error.rs",
+    "money/src/lib.rs",
+]
+
+[generated.namespaces]
+# The namespace of each Cargo package that declares something, as segments
+# below the package root. Applications that depend on this one import there.
+"money" = []
+
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+[generated.declarations."money"]
+"money::Adjustment" = "223a277234e2ff93"
+"money::Currency" = "02cb15422f81daae"
+"money::Money" = "299a4542906f8e8a"
+"money::MoneyError" = "9b70263c9034e239"
+
+[generated.python]
+# The project that Bimetal generated the files in, relative to bimetal.toml.
+project = "python"
+
+# Files owned by Bimetal and safe to overwrite or remove, relative to the project.
+files = [
+    "money/__init__.py",
+    "money/api.py",
+    "money/bimetal.py",
+    "money/models.py",
+    "money/native.pyi",
+    "money/py.typed",
+]
+
+# Packages that the generated code imports; pyproject.toml must depend on them.
+dependencies = [
+    "pydantic",
+]
+
+[generated.typescript]
+# The project that Bimetal generated the files in, relative to bimetal.toml.
+project = "typescript"
+
+# Files owned by Bimetal and safe to overwrite or remove, relative to the project.
+files = [
+    "money/api.d.ts",
+    "money/api.js",
+    "money/index.d.ts",
+    "money/index.js",
+    "money/models.d.ts",
+    "money/models.js",
+    "money/native/native.d.ts",
+    "money/native/native.js",
+    "money/native/native_bg.wasm",
+    "money/runtime.d.ts",
+    "money/runtime.js",
+]
+
+# Packages that the generated code imports; package.json must list them in
+# peerDependencies.
+dependencies = []

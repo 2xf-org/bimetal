@@ -4,7 +4,7 @@ This page goes through `bimetal build` in order, in `apps/cli/src/project/`. [`p
 
 ## 1. Read the project
 
-Bimetal reads `bimetal.toml` and `cargo metadata`, and selects the package beside `bimetal.toml` and the `additional_packages`. Each must be a library that the link crate can link, and must depend directly on the same `bimetal` package, at the version of the CLI, from a path or a git source. It resolves the package and project of each host a table turns on, asks the toolchain for its version, and refuses a `[generated]` record whose project no host could have, or whose files leave it.
+Bimetal reads `bimetal.toml` and `cargo metadata`, and selects the package beside `bimetal.toml` and the `additional_packages`. Each must be a library that the link crate can link, and must depend directly on the same `bimetal` package, at the version of the CLI, from a path or a git source. It resolves the package and project of each host a table turns on, asks the toolchain for its version, and refuses a `[generated]` record whose project no host could have, or whose files leave it. It reads each application that `dependencies` names, and the dependencies of those, from the same `cargo metadata`, and stops if one lies outside the workspace, if they form a cycle, or if one's generated packages no longer match its sources. Their `[generated.namespaces]` say where to import each of their Cargo packages' declarations from, and their `[generated.declarations]` hash each model and error that they generated, which step 6 compares with each one that this application imports. Each is resolved and checked once, however many applications depend on it. One whose folder adds no Cargo configuration file or `rust-toolchain` file shares the `cargo metadata` and the toolchain of the application being built, and any other reads its own. A dependency also asks for its own toolchain when the shared one leaves it out of date, as a directory override of rustup can give it another.
 
 ## 2. Compare fingerprints
 
@@ -39,7 +39,7 @@ The CLI loads the discovery library with `libloading` and calls `bimetal_discove
 
 ## 6. Validate
 
-The CLI checks the contract for host-name collisions, reserved names and unsupported shapes, and it checks the Python and npm project manifests. It reports every problem in one error, a validation error from discovery included.
+The CLI checks the contract for host-name collisions, reserved names and unsupported shapes, and each model and error imported from a dependency against that dependency's `[generated.declarations]`, and it checks the Python and npm project manifests. It reports every problem in one error, a validation error from discovery included.
 
 The extension is built for the same platform as discovery, with the same configuration, so its exports are the contract's. The Wasm module is built for `wasm32`, so after its build `project::exports` compares the module's export section with the contract, and lists unresolved `env` imports.
 

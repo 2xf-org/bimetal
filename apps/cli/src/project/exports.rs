@@ -16,9 +16,9 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use bimetal_ir::{ExportKind, Manifest, ResourceDef};
+use bimetal_ir::{ExportKind, ResourceDef};
 
-use crate::contract::Item;
+use crate::contract::{Contract, Item};
 use crate::problems;
 
 /// The id of the import section in the WebAssembly binary format.
@@ -31,9 +31,10 @@ const UNRESOLVED_MODULE: &str = "env";
 const LISTED_SYMBOLS: usize = 8;
 
 /// Check that the Wasm module exports every function, resource, and resource
-/// member of the contract, and no other function or resource, and that every
-/// symbol it needs is defined.
-pub(super) fn check_wasm_exports(manifest: &Manifest, module: &Path) -> Result<()> {
+/// member of this application's contract, and no unexpected function or
+/// resource, and that every symbol it needs is defined.
+pub(super) fn check_wasm_exports(contract: &Contract<'_>, module: &Path) -> Result<()> {
+    let manifest = contract.manifest;
     let bytes = fs::read(module).with_context(|| format!("failed to read {}", module.display()))?;
     let unresolved = unresolved_symbols(&bytes)
         .with_context(|| format!("failed to read the imports of {}", module.display()))?;
@@ -53,34 +54,41 @@ pub(super) fn check_wasm_exports(manifest: &Manifest, module: &Path) -> Result<(
         .with_context(|| format!("failed to read the exports of {}", module.display()))?;
     let mut expected = BTreeSet::new();
     let mut missing = Vec::new();
-    let mut require = |name: String, item: Item<'_>| {
-        if !exports.contains(&name) {
+    let mut record = |name: String, item: Item<'_>, external: bool| {
+        if !external && !exports.contains(&name) {
             missing.push(item.to_string());
         }
         expected.insert(name);
     };
     for function in &manifest.functions {
-        require(function.native_name.clone(), Item::Function(function));
+        let external = contract.is_external(&function.owner);
+        record(
+            function.native_name.clone(),
+            Item::Function(function),
+            external,
+        );
     }
     for resource in &manifest.resources {
+        let external = contract.is_external(&resource.owner);
         // wasm-bindgen exports the members of a class as `<class>_<member>`,
         // with the class's name in lower case. Every resource has `close`.
         let class = resource.native_name.to_lowercase();
-        require(
+        record(
             format!("{class}_{}", ResourceDef::CLOSE),
             Item::Resource(resource),
+            external,
         );
         for factory in &resource.factories {
             let item = Item::Constructor {
                 resource,
                 constructor: factory,
             };
-            require(format!("{class}_{}", factory.host_name), item);
+            record(format!("{class}_{}", factory.host_name), item, external);
         }
         for method in &resource.methods {
             let method = &method.callable;
             let item = Item::Method { resource, method };
-            require(format!("{class}_{}", method.host_name), item);
+            record(format!("{class}_{}", method.host_name), item, external);
         }
     }
     // A function, or a class through its `close`, that the contract lacks.
@@ -246,7 +254,7 @@ impl<'module> Reader<'module> {
 
 #[cfg(test)]
 mod tests {
-    use bimetal_ir::FunctionDef;
+    use bimetal_ir::{FunctionDef, Manifest};
 
     use super::*;
     use crate::fixtures;
@@ -295,7 +303,8 @@ mod tests {
         let path = directory.path().join("module.wasm");
         fs::write(&path, module_importing("ZSTD_compress")).expect("write the module");
 
-        let error = check_wasm_exports(&fixtures::manifest(), &path)
+        let manifest = fixtures::manifest();
+        let error = check_wasm_exports(&fixtures::contract(&manifest), &path)
             .expect_err("nothing defines the symbol")
             .to_string();
 
@@ -353,7 +362,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("module.wasm");
         fs::write(&path, module(names)).expect("write the module");
-        check_wasm_exports(&manifest(), &path)
+        let manifest = manifest();
+        check_wasm_exports(&fixtures::contract(&manifest), &path)
     }
 
     #[test]

@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use crate::cargo;
 use crate::cargo::dep_info::Reads;
-use crate::config::{Backend, Config, Host};
+use crate::config::{Backend, Config, Exports, Host};
 use crate::contract::Contract;
 use crate::dependencies::HostDependencies;
 use crate::namespaces::NamespaceRule;
@@ -35,6 +35,8 @@ struct StagedOutput {
     reads: Vec<Reads>,
     /// The packages that the generated code imports.
     dependencies: HostDependencies,
+    /// What the applications that depend on this one import from it.
+    exports: Exports,
 }
 
 /// Generate, validate, and publish the packages of every enabled host, and
@@ -86,6 +88,7 @@ pub(crate) fn build(project: &Project, force: bool) -> Result<BuildReport<'_>> {
         &project.hosts().collect::<Vec<_>>(),
         &sources,
         &staged.dependencies,
+        &staged.exports,
         &config,
     )?;
     let skipped = LocalInputs::default();
@@ -205,6 +208,7 @@ pub(crate) fn check(project: &Project, rebuild: bool) -> Result<CheckReport<'_>>
             &project.hosts().collect::<Vec<_>>(),
             &sources,
             &staged.dependencies,
+            &staged.exports,
             &config,
         )?;
     }
@@ -224,7 +228,7 @@ fn up_to_date(project: &Project, config: &Config, sources: &Sources) -> Result<b
     }
     // A list that names a package that no generated code imports, as after
     // a hand edit, takes a full build, which records the list again.
-    let Some(dependencies) = recorded_dependencies(config) else {
+    let Some(dependencies) = recorded_dependencies(project, config) else {
         return Ok(false);
     };
     report(manifest_problems(project, &dependencies))?;
@@ -234,14 +238,18 @@ fn up_to_date(project: &Project, config: &Config, sources: &Sources) -> Result<b
 /// Return the packages that the last build recorded that the generated code
 /// imports, or `None` when `bimetal.toml` names one that it cannot import.
 #[must_use]
-fn recorded_dependencies(config: &Config) -> Option<HostDependencies> {
+fn recorded_dependencies(project: &Project, config: &Config) -> Option<HostDependencies> {
     let dependencies = |host| {
         config
             .generated
             .record(host)
             .map_or(&[][..], |record| record.dependencies.as_slice())
     };
-    HostDependencies::named(dependencies(Host::Python), dependencies(Host::TypeScript))
+    HostDependencies::named(
+        dependencies(Host::Python),
+        dependencies(Host::TypeScript),
+        &project.external_apps,
+    )
 }
 
 /// Reject Rust source changes made while the command generated outputs, so a
@@ -334,21 +342,30 @@ fn generate(
         Ok(discovered) => discovered,
         // The manifests are checked against what the last build needed.
         Err(error) => {
-            let recorded = recorded_dependencies(config).unwrap_or_default();
+            let recorded = recorded_dependencies(project, config).unwrap_or_default();
             return Err(combined(error, manifest_problems(project, &recorded)));
         }
     };
+    let external_owners = project
+        .external_apps
+        .iter()
+        .flat_map(|app| app.owners.keys().cloned())
+        .collect();
     // Without a namespace for each declaration there is no contract to
     // check, so the manifests are checked as after a failed discovery.
-    let rule = match NamespaceRule::new(&discovered.manifest, project.folders.as_ref()) {
+    let rule = match NamespaceRule::new(
+        &discovered.manifest,
+        project.folders.as_ref(),
+        &external_owners,
+    ) {
         Ok(rule) => rule,
         Err(error) => {
-            let recorded = recorded_dependencies(config).unwrap_or_default();
+            let recorded = recorded_dependencies(project, config).unwrap_or_default();
             return Err(combined(error, manifest_problems(project, &recorded)));
         }
     };
-    let contract = Contract::new(&discovered.manifest, rule);
-    let dependencies = HostDependencies::new(&contract);
+    let contract = Contract::with_externals(&discovered.manifest, rule, &project.external_apps);
+    let dependencies = HostDependencies::new(&contract)?;
     let contract_problem = validation::validate_contract(project, &contract).err();
     report(
         contract_problem
@@ -357,7 +374,7 @@ fn generate(
     )?;
     let wasm = wasm_build.map(|build| build.finish(warnings)).transpose()?;
     if let Some(wasm) = &wasm {
-        exports::check_wasm_exports(&discovered.manifest, &wasm.library)?;
+        exports::check_wasm_exports(&contract, &wasm.library)?;
     }
     // The Wasm build reads the same files on every host, so its reads are
     // the inputs that bimetal.toml records; without one, discovery's are.
@@ -377,6 +394,7 @@ fn generate(
         inputs,
         reads: iter::once(discovery_reads).chain(wasm_reads).collect(),
         dependencies,
+        exports: contract.exports()?,
     })
 }
 

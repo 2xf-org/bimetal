@@ -9,10 +9,10 @@
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "e10ed02335e33fceed79ed84c9178b55"
+source_fingerprint = "7e35c5c6a40e04ffb42c6cd91b9242d5"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "98fc6d763b3e3c2b8887b84c5dbdafd2"
+output_fingerprint = "2fb91c9d736de1cfe3bab8e982f37c3f"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.
@@ -69,6 +69,17 @@ inputs = [
     "../../../packages/runtime/src/runtime/value_error.rs",
     "src/lib.rs",
 ]
+
+[generated.namespaces]
+# The namespace of each Cargo package that declares something, as segments
+# below the package root. Applications that depend on this one import there.
+"streams" = []
+
+# A hash of the fields or variants of each model, and of the codes of each
+# error, by Cargo package and Rust path. An application that depends on this
+# one checks the declarations that it imports against them.
+[generated.declarations."streams"]
+"streams::StreamError" = "b02488b8dd7898b8"
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

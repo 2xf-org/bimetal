@@ -1,13 +1,14 @@
 """
-Check the packages that one example would publish, and install each one into a new project, where it must load.
+Check the packages that one example would publish, and install them together into a new project, where each must load.
 
-Usage: check-packages.py <report> <directory>
+Usage: check-packages.py <directory> <report>...
 
-<report> holds what `bimetal check --json` printed for the example: its
-hosts, with their packages, projects, and files. <directory> is an empty
-directory outside the repository, so that no setting of the repository
-applies to the new projects. docs/internals/testing.md#the-examples says what
-each host's check covers.
+<directory> is an empty directory outside the repository, so that no setting
+of the repository applies to the new projects. Each <report> holds what
+`bimetal check --json` printed for one application of the example: its hosts,
+with their packages, projects, and files. An application may import from
+another one of the example, so each host's packages install together.
+docs/internals/testing.md#the-examples says what each host's check covers.
 """
 
 import json
@@ -16,7 +17,18 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import typing
 import zipfile
+
+
+class Package(typing.NamedTuple):
+    """
+    A host package of one application, as its report lists it.
+    """
+
+    project: pathlib.Path
+    name: str
+    files: list[str]
 
 
 def fail(message: str) -> None:
@@ -47,75 +59,79 @@ def run(command: list[str], cwd: pathlib.Path) -> str:
     return subprocess.run([executable, *command[1:]], check=True, stdout=subprocess.PIPE, cwd=cwd, text=True).stdout
 
 
-def check_python(project: pathlib.Path, package: str, files: list[str], directory: pathlib.Path) -> str:
+def check_python(packages: list[Package], directory: pathlib.Path) -> list[str]:
     """
-    Build and check the wheel, and import it from a new environment.
+    Build and check each wheel, and import every package from one new environment.
 
     Args:
-        project: The Python project.
-        package: The import name of its package.
-        files: The files that the wheel must hold.
-        directory: An empty directory for the wheel and the environment.
+        packages: The Python packages of the example.
+        directory: An empty directory for the wheels and the environment.
 
     Returns:
-        The wheel's file name.
+        The wheels' file names.
     """
-    dist = directory / "dist"
-    run(["uv", "build", "--quiet", "--wheel", "--out-dir", str(dist)], project)
-    wheels = list(dist.glob("*.whl"))
-    if len(wheels) != 1:
-        fail(f"expected one wheel, found {wheels}")
-    wheel = wheels[0]
-    # The extension uses CPython's stable ABI from 3.11, so one wheel per
-    # platform must serve every later Python.
-    if "-cp311-abi3-" not in wheel.name:
-        fail(f"{wheel.name} is not tagged for the stable ABI")
-    contents = set(zipfile.ZipFile(wheel).namelist())
-    for required in files:
-        if required not in contents:
-            fail(f"{wheel.name} lacks {required}")
+    wheels = []
+    for package in packages:
+        dist = directory / "dist" / package.name
+        run(["uv", "build", "--quiet", "--wheel", "--out-dir", str(dist)], package.project)
+        built = list(dist.glob("*.whl"))
+        if len(built) != 1:
+            fail(f"expected one wheel, found {built}")
+        wheel = built[0]
+        # The extension uses CPython's stable ABI from 3.11, so one wheel per
+        # platform must serve every later Python.
+        if "-cp311-abi3-" not in wheel.name:
+            fail(f"{wheel.name} is not tagged for the stable ABI")
+        contents = set(zipfile.ZipFile(wheel).namelist())
+        for required in package.files:
+            if required not in contents:
+                fail(f"{wheel.name} lacks {required}")
+        wheels.append(wheel)
 
     environment = directory / "environment"
     run(["uv", "venv", "--quiet", str(environment)], directory)
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    run(["uv", "pip", "install", "--quiet", "--python", str(python), str(wheel)], directory)
-    # The environment's directory holds no source tree, so the import finds the
-    # installed package.
-    imported = run([str(python), "-c", f"import {package}; print({package}.__file__)"], environment).strip()
-    if not pathlib.Path(imported).resolve().is_relative_to(environment.resolve()):
-        fail(f"{package} was imported from {imported}, not from the installed wheel")
-    return wheel.name
+    run(["uv", "pip", "install", "--quiet", "--python", str(python), *map(str, wheels)], directory)
+    for package in packages:
+        # The environment's directory holds no source tree, so the import
+        # finds the installed package.
+        imported = run([str(python), "-c", f"import {package.name}; print({package.name}.__file__)"], environment)
+        if not pathlib.Path(imported.strip()).resolve().is_relative_to(environment.resolve()):
+            fail(f"{package.name} was imported from {imported.strip()}, not from the installed wheel")
+    return [wheel.name for wheel in wheels]
 
 
-def check_typescript(project: pathlib.Path, package: str, files: list[str], directory: pathlib.Path) -> str:
+def check_typescript(packages: list[Package], directory: pathlib.Path) -> list[str]:
     """
-    Pack and check the tarball, and import it from a new npm project.
+    Pack and check each tarball, and import every package from one new npm project.
 
     Args:
-        project: The npm project.
-        package: The npm package's name.
-        files: The files that the tarball must hold.
-        directory: An empty directory for the tarball and the project.
+        packages: The npm packages of the example.
+        directory: An empty directory for the tarballs and the project.
 
     Returns:
-        The tarball's file name.
+        The tarballs' file names.
     """
-    [pack] = json.loads(
-        run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", str(directory)], project),
-    )
-    contents = {entry["path"] for entry in pack["files"]}
-    for required in ["package.json", *files]:
-        if required not in contents:
-            fail(f"the npm tarball lacks {required}")
-    stray = sorted(path for path in contents if path.startswith(("tests/", "node_modules/")))
-    if stray:
-        fail(f"the npm tarball ships {stray}")
+    tarballs = []
+    for package in packages:
+        [pack] = json.loads(
+            run(["npm", "pack", "--json", "--ignore-scripts", "--pack-destination", str(directory)], package.project),
+        )
+        contents = {entry["path"] for entry in pack["files"]}
+        for required in ["package.json", *package.files]:
+            if required not in contents:
+                fail(f"the npm tarball of {package.name} lacks {required}")
+        stray = sorted(path for path in contents if path.startswith(("tests/", "node_modules/")))
+        if stray:
+            fail(f"the npm tarball of {package.name} ships {stray}")
+        tarballs.append(pack["filename"])
 
     consumer = directory / "project"
     consumer.mkdir()
     (consumer / "package.json").write_text('{"private": true, "type": "module"}\n')
-    # npm also installs the package's peer dependencies, such as apache-arrow.
-    run(["npm", "install", "--no-audit", "--no-fund", str(directory / pack["filename"])], consumer)
+    # npm also installs the packages' peer dependencies, such as apache-arrow,
+    # and takes those of another application from the tarballs beside them.
+    run(["npm", "install", "--no-audit", "--no-fund", *(str(directory / tarball) for tarball in tarballs)], consumer)
     script = (
         "const [, name] = process.argv;"
         "const { fileURLToPath } = await import('node:url');"
@@ -123,25 +139,29 @@ def check_typescript(project: pathlib.Path, package: str, files: list[str], dire
         "await loaded.nativeReady;"
         "console.log(fileURLToPath(import.meta.resolve(name)));"
     )
-    imported = run(["node", "--input-type=module", "-e", script, package], consumer).strip()
-    if not pathlib.Path(imported).resolve().is_relative_to(consumer.resolve()):
-        fail(f"{package} was imported from {imported}, not from the installed tarball")
-    return pack["filename"]
+    for package in packages:
+        imported = run(["node", "--input-type=module", "-e", script, package.name], consumer).strip()
+        if not pathlib.Path(imported).resolve().is_relative_to(consumer.resolve()):
+            fail(f"{package.name} was imported from {imported}, not from the installed tarball")
+    return tarballs
 
 
 def main() -> None:
     """
-    Check every host's package in the report.
+    Check every host's packages in the reports.
     """
-    report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-    directory = pathlib.Path(sys.argv[2])
+    directory = pathlib.Path(sys.argv[1])
+    packages: dict[str, list[Package]] = {"python": [], "typescript": []}
+    for report in sys.argv[2:]:
+        for host in json.loads(pathlib.Path(report).read_text(encoding="utf-8"))["hosts"]:
+            packages[host["host"]].append(Package(pathlib.Path(host["directory"]), host["package"], host["files"]))
+    checks = {"python": check_python, "typescript": check_typescript}
     checked = []
-    for host in report["hosts"]:
-        project = pathlib.Path(host["directory"])
-        destination = directory / host["host"]
-        destination.mkdir(parents=True)
-        check = {"python": check_python, "typescript": check_typescript}[host["host"]]
-        checked.append(check(project, host["package"], host["files"], destination))
+    for host, listed in packages.items():
+        if listed:
+            destination = directory / host
+            destination.mkdir(parents=True)
+            checked.extend(checks[host](listed, destination))
     print(f"checked and installed {', '.join(checked)}")
 
 

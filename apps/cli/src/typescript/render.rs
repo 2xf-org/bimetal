@@ -110,23 +110,29 @@ pub(super) fn return_type_ref(
     type_ref(reference, context)
 }
 
-/// Render a local or namespace-qualified named model reference.
+/// Render a local, cross-namespace, or external-dependency named model reference.
 pub(super) fn typescript_named_ref(
     identity: &DefinitionId,
     context: &TypeScriptContext<'_>,
 ) -> Result<String> {
     let definition = context.contract.type_definition(identity)?;
-    let namespace = context
+    match context
         .contract
-        .namespace(&definition.owner, &definition.rust_module);
-    if namespace == *context.namespace {
-        Ok(context.model(&definition.name))
-    } else {
-        Ok(format!(
+        .target_namespace(&definition.owner, &definition.rust_module)
+    {
+        contract::TargetNamespace::Local(namespace) if namespace == *context.namespace => {
+            Ok(context.model(&definition.name))
+        }
+        contract::TargetNamespace::Local(namespace) => Ok(format!(
             "{}.{}",
             context.models_namespace(&namespace),
             definition.name
-        ))
+        )),
+        contract::TargetNamespace::External { app, namespace } => Ok(format!(
+            "{}.{}",
+            context.external_models_namespace(app, &namespace)?,
+            definition.name
+        )),
     }
 }
 
@@ -150,23 +156,29 @@ pub(super) fn typescript_resource_ref(
     }
 }
 
-/// Render a local or namespace-qualified generated error reference.
+/// Render a local, cross-namespace, or external-dependency generated error reference.
 pub(super) fn typescript_error_ref(
     identity: &DefinitionId,
     context: &TypeScriptContext<'_>,
 ) -> Result<String> {
     let definition = context.contract.error_definition(identity)?;
-    let namespace = context
+    match context
         .contract
-        .namespace(&definition.owner, &definition.rust_module);
-    if namespace == *context.namespace {
-        Ok(definition.name.clone())
-    } else {
-        Ok(format!(
+        .target_namespace(&definition.owner, &definition.rust_module)
+    {
+        contract::TargetNamespace::Local(namespace) if namespace == *context.namespace => {
+            Ok(definition.name.clone())
+        }
+        contract::TargetNamespace::Local(namespace) => Ok(format!(
             "{}.{}",
             context.errors_namespace(&namespace),
             definition.name
-        ))
+        )),
+        contract::TargetNamespace::External { app, namespace } => Ok(format!(
+            "{}.{}",
+            context.external_errors_namespace(app, &namespace)?,
+            definition.name
+        )),
     }
 }
 

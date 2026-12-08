@@ -228,13 +228,18 @@ pub(super) fn validate_model_namespace_cycles(
 ) -> Result<()> {
     let mut graph: BTreeMap<Namespace, BTreeSet<Namespace>> = BTreeMap::new();
     for definition in &contract.manifest.types {
+        if contract.is_external(&definition.owner) {
+            continue;
+        }
         let source = contract.namespace(&definition.owner, &definition.rust_module);
         graph.entry(source.clone()).or_default();
         for node in definition.type_refs().flat_map(contract::nodes) {
             if let TypeRef::Named { identity } = node {
                 let target = contract.type_definition(identity)?;
-                let target = contract.namespace(&target.owner, &target.rust_module);
-                if target != source {
+                if let contract::TargetNamespace::Local(target) =
+                    contract.target_namespace(&target.owner, &target.rust_module)
+                    && target != source
+                {
                     graph.entry(source.clone()).or_default().insert(target);
                 }
             }

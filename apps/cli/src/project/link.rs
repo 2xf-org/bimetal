@@ -106,7 +106,8 @@ pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
     })
 }
 
-fn read_workspace_manifest(workspace_root: &Path) -> Result<toml::Table> {
+/// Parse the `Cargo.toml` at the root of the workspace.
+pub(super) fn read_workspace_manifest(workspace_root: &Path) -> Result<toml::Table> {
     let path = workspace_root.join("Cargo.toml");
     let source =
         fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
@@ -163,7 +164,7 @@ fn render_manifest(
 /// Return the dependency resolver of a workspace manifest: the configured
 /// one, or the default that Cargo derives from the root package's edition.
 #[must_use]
-fn resolver(workspace: &toml::Table) -> String {
+pub(super) fn resolver(workspace: &toml::Table) -> String {
     let configured = workspace
         .get("workspace")
         .and_then(|table| table.get("resolver"))

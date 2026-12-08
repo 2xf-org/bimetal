@@ -29,7 +29,8 @@ except ImportError as error:
 # `bimetal build` assigns these from the contract: the hash of the contract,
 # which the extension must match, the schema of each model by its key, and the
 # module and name of each error's class by the error's key, which the extension
-# raises a typed error as.
+# raises a typed error as, and the packages of the applications that this one
+# imports from, whose classes the extension makes too.
 CONTRACT = "e7977b9d956d22fd"
 NATIVE_SCHEMAS: list[typing.Any] = []
 NATIVE_ERRORS: dict[str, tuple[str, str]] = {
@@ -40,13 +41,27 @@ NATIVE_ERRORS: dict[str, tuple[str, str]] = {
     "showcase::showcase::shelf::Shortage": ("showcase.shelf.api", "Shortage"),
     "showcase-geometry::showcase_geometry::GeometryError": ("showcase.geometry.api", "GeometryError"),
 }
+NATIVE_DEPENDENCIES: tuple[str, ...] = ()
 
 # The classes that each models module registers by key, whose instances the
 # extension makes as Pydantic would validate them.
 NATIVE_CLASSES: dict[str, typing.Any] = {}
 
-# The context of a dump that crosses into Rust, which `JsonValue` reads.
-CROSSING: typing.Any = object()
+
+class Crossing:
+    """
+    The context of a dump that crosses into Rust, which `JsonValue` reads.
+
+    Notes:
+        Every package has its own runtime, and a dump crosses with the context of the package whose function it calls,
+        while the models of a package that it imports from read their own runtime's. So `JsonValue` checks for the
+        marker attribute, which each runtime's class has, rather than for this runtime's instance.
+    """
+
+    __bimetal_crossing__: typing.ClassVar[bool] = True
+
+
+CROSSING = Crossing()
 
 # What the extension reads as it is, inside a JSON value.
 PLAIN = frozenset({str, int, float, bool, type(None)})
@@ -160,7 +175,7 @@ def write_json_value(value: typing.Any, info: pydantic.SerializationInfo) -> typ
     """
     Write a JSON value by the rules of `json_into_rust` in a dump that crosses into Rust, and as it is otherwise.
     """
-    return json_into_rust(value) if info.context is CROSSING else value
+    return json_into_rust(value) if getattr(info.context, "__bimetal_crossing__", False) else value
 
 
 # A `serde_json::Value`, which is any JSON, so Python takes any value for it.
