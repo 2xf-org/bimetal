@@ -238,14 +238,11 @@ pub(super) fn resolve_source_roots(
     Ok(roots)
 }
 
-/// A package as `Cargo.lock` identifies it.
+/// A package as `Cargo.lock` names it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LockPackageKey {
     pub(crate) name: String,
     pub(crate) version: String,
-    /// Where it comes from, such as a registry or a git commit, or `None`
-    /// for a local package.
-    pub(crate) source: Option<String>,
 }
 
 /// Return every package that the build of `selected` can reach through
@@ -278,7 +275,6 @@ pub(super) fn resolve_lock_packages(
         keys.insert(LockPackageKey {
             name: package.name.clone(),
             version: package.version.clone(),
-            source: package.source.clone(),
         });
         if let Some(node) = nodes.get(id) {
             for dependency in &node.dependencies {

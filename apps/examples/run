@@ -151,6 +151,8 @@ for name in "$@"; do
   configs="$(bimetal_configs "$example")"
   reports=()
   while IFS= read -r -u 4 config; do
+    # Python on Windows ends its lines with \r\n.
+    config="${config%$'\r'}"
     report="$scratch/$(dirname "$config")/report.json"
     reports+=("$report")
     mkdir -p "$(dirname "$report")"

@@ -9,7 +9,7 @@
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "1c3bfcb393dbc7d1daae3c81080b000e"
+source_fingerprint = "60e7791f6a8261457c3f9a7914cd52f8"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "2fb91c9d736de1cfe3bab8e982f37c3f"

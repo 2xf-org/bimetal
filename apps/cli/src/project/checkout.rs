@@ -184,6 +184,10 @@ fn inherited_dependencies(source_roots: &[SourceRoot]) -> Result<BTreeSet<String
 /// for the rest of the workspace change nothing. Without a lockfile, its
 /// absence is what the fingerprint covers.
 ///
+/// Entries match by name and version, and every entry of a match is hashed:
+/// the lockfile percent-encodes a git reference in a source that Cargo's
+/// metadata writes decoded, so sources don't compare.
+///
 /// # Errors
 ///
 /// Returns an error when the lockfile cannot be read or parsed, or lacks a
@@ -205,7 +209,7 @@ fn add_lockfile(
     };
     let lockfile: toml::Table =
         toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))?;
-    let mut entries = BTreeMap::new();
+    let mut entries: BTreeMap<LockPackageKey, Vec<&toml::Table>> = BTreeMap::new();
     let packages = lockfile.get("package").and_then(toml::Value::as_array);
     for entry in packages.into_iter().flatten() {
         let entry = entry
@@ -221,9 +225,8 @@ fn add_lockfile(
         let key = LockPackageKey {
             name: name.to_owned(),
             version: version.to_owned(),
-            source: field("source").map(str::to_owned),
         };
-        entries.insert(key, entry);
+        entries.entry(key).or_default().push(entry);
     }
     let version = lockfile
         .get("version")
@@ -231,7 +234,7 @@ fn add_lockfile(
         .unwrap_or_default();
     fingerprint.add("lockfile:".bytes().chain(version.bytes()));
     for key in resolved_packages {
-        let entry = entries.get(key).with_context(|| {
+        let matched = entries.get(key).with_context(|| {
             format!(
                 "{} does not list `{} {}`; run `cargo update -p {}`",
                 path.display(),
@@ -240,9 +243,11 @@ fn add_lockfile(
                 key.name
             )
         })?;
-        let rendered = toml::to_string(*entry)
-            .with_context(|| format!("failed to render the entry of `{}`", key.name))?;
-        fingerprint.add(rendered.bytes());
+        for entry in matched {
+            let rendered = toml::to_string(*entry)
+                .with_context(|| format!("failed to render the entry of `{}`", key.name))?;
+            fingerprint.add(rendered.bytes());
+        }
     }
     Ok(())
 }
@@ -634,12 +639,10 @@ mod tests {
             LockPackageKey {
                 name: "app".to_owned(),
                 version: "0.1.0".to_owned(),
-                source: None,
             },
             LockPackageKey {
                 name: "serde".to_owned(),
                 version: "1.0.200".to_owned(),
-                source: Some(REGISTRY.to_owned()),
             },
         ]);
         let compute = || {

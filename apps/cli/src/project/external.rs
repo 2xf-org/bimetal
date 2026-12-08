@@ -185,7 +185,7 @@ fn check_owners<'a>(
             }
             if let Some(other) = claimed.insert(owner, &application.name) {
                 bail!(
-                    "dependencies `{other}` and `{}` both generate the declarations of Cargo package `{owner}`; link it into one of them only",
+                    "dependencies `{other}` and `{}` both generate the declarations of Cargo package `{owner}`; make it an application of its own that both list in `dependencies`, or link it into one of them only",
                     application.name
                 );
             }
@@ -277,20 +277,33 @@ mod tests {
 
     use super::*;
 
-    /// Resolve with what Cargo has already downloaded, as the lockfile of
-    /// this repository pins every dependency of the runtime.
+    /// Resolve without the network, which the workspaces of these tests
+    /// never need, as their `bimetal` has no dependencies.
     const RESOLUTION: Resolution = Resolution {
         locked: false,
         offline: true,
     };
 
     /// Write a Cargo workspace whose members are Bimetal applications, each
-    /// named with the entries of its `[application] dependencies`, and return
-    /// its root.
-    fn workspace(applications: &[(&str, &[&str])]) -> (tempfile::TempDir, PathBuf) {
+    /// named with the entries of its `[application] dependencies`, beside a
+    /// stand-in for the `bimetal` runtime, and return the workspace's root
+    /// and the stand-in's folder.
+    fn workspace(applications: &[(&str, &[&str])]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
-        let root = paths::canonical(directory.path()).unwrap();
-        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let parent = paths::canonical(directory.path()).unwrap();
+        let runtime = parent.join("bimetal");
+        fs::create_dir_all(runtime.join("src")).unwrap();
+        fs::write(runtime.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            runtime.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"bimetal\"\nversion = {:?}\nedition = \"2024\"\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
+        let root = parent.join("workspace");
+        fs::create_dir(&root).unwrap();
         let members: Vec<String> = applications
             .iter()
             .map(|(name, _)| format!("{name:?}"))
@@ -303,12 +316,10 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::copy(repository.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
-        let runtime = paths::canonical(&repository.join("packages/runtime")).unwrap();
         for (name, dependencies) in applications {
             application(&root.join(name), name, dependencies, &runtime);
         }
-        (directory, root)
+        (directory, root, runtime)
     }
 
     /// Write the Bimetal application `name` in `directory`.
@@ -353,7 +364,7 @@ mod tests {
 
     #[test]
     fn a_dependency_builds_first() {
-        let (_directory, root) = workspace(&[("orders", &["../money"]), ("money", &[])]);
+        let (_directory, root, _) = workspace(&[("orders", &["../money"]), ("money", &[])]);
         let error = error(&root.join("orders"));
         assert!(
             error.contains("dependency `money` has not been built"),
@@ -364,15 +375,15 @@ mod tests {
 
     #[test]
     fn applications_do_not_depend_on_each_other_in_a_cycle() {
-        let (_directory, root) = workspace(&[("orders", &["../money"]), ("money", &["../orders"])]);
+        let (_directory, root, _) =
+            workspace(&[("orders", &["../money"]), ("money", &["../orders"])]);
         let error = error(&root.join("orders"));
         assert!(error.contains("depend on each other in a cycle"), "{error}");
     }
 
     #[test]
     fn a_dependency_is_an_application_of_the_same_workspace() {
-        let (_directory, root) = workspace(&[("orders", &["../elsewhere"])]);
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/runtime");
+        let (_directory, root, runtime) = workspace(&[("orders", &["../elsewhere"])]);
         application(&root.join("elsewhere"), "elsewhere", &[], &runtime);
         let error = error(&root.join("orders"));
         assert!(
