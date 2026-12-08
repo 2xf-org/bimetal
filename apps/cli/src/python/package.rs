@@ -11,7 +11,7 @@ use bimetal_ir::Namespace;
 use bimetal_ir::discovery;
 use bimetal_ir::python_names::{NATIVE_MODULE, PANIC_EXCEPTION, RUNTIME_MODULE};
 
-use crate::contract::{Contract, NamespaceItems, SchemaTable};
+use crate::contract::{Contract, NamespaceItems, SchemaTable, TargetNamespace};
 use crate::literal;
 use crate::output;
 
@@ -151,11 +151,11 @@ fn python_runtime(
     let mut errors = Vec::new();
     for error in local_errors.chain(referenced.errors.iter().copied()) {
         let module = match contract.target_namespace(&error.owner, &error.rust_module) {
-            crate::contract::TargetNamespace::Local(namespace) => format!(
+            TargetNamespace::Local(namespace) => format!(
                 "{}.{API_MODULE}",
                 render::python_namespace_module(python_package, &namespace)
             ),
-            crate::contract::TargetNamespace::External { app, namespace } => {
+            TargetNamespace::External { app, namespace } => {
                 let package = contract.external_app(app).python_package()?;
                 format!(
                     "{}.{API_MODULE}",

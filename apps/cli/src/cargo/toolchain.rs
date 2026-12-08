@@ -70,6 +70,18 @@ impl Toolchain {
         })
     }
 
+    /// Return the nearest `rust-toolchain.toml` or `rust-toolchain` file in
+    /// `directory` or above it, through which rustup chooses a toolchain.
+    #[must_use]
+    pub(crate) fn file(directory: &Path) -> Option<PathBuf> {
+        directory.ancestors().find_map(|folder| {
+            ["rust-toolchain.toml", "rust-toolchain"]
+                .into_iter()
+                .map(|name| folder.join(name))
+                .find(|path| path.is_file())
+        })
+    }
+
     /// Return the host target triple.
     #[must_use]
     pub(crate) fn host(&self) -> &str {

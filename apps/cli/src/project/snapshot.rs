@@ -274,7 +274,7 @@ impl Project {
 }
 
 /// Return the canonical `Cargo.toml` beside the `bimetal.toml` of `config`.
-fn cargo_manifest(config: &Config) -> Result<PathBuf> {
+pub(super) fn cargo_manifest(config: &Config) -> Result<PathBuf> {
     paths::canonical(&config.root().join("Cargo.toml"))
         .with_context(|| format!("cannot find Cargo.toml beside {}", config.path.display()))
 }

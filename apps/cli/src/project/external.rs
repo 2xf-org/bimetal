@@ -11,12 +11,13 @@ use anyhow::{Context, Result, bail};
 use bimetal_ir::{CargoPackageId, Namespace};
 
 use crate::cargo::{
-    ConfigFiles, Metadata as CargoMetadata, Package as CargoPackage, Resolution, Toolchain,
+    self, ConfigFiles, Metadata as CargoMetadata, Package as CargoPackage, Resolution, Toolchain,
 };
 use crate::config::Config;
 use crate::output;
 use crate::paths;
 
+use super::snapshot::cargo_manifest;
 use super::{Project, checkout};
 
 /// Another Bimetal application of the workspace, as its last build recorded
@@ -117,32 +118,61 @@ pub(crate) struct ExternalPython {
 /// What resolving the applications of one build has found: the
 /// `bimetal.toml` of each application on the way to the one being resolved,
 /// each dependency already resolved and checked, so that an application that
-/// two others depend on is resolved and checked once, and the toolchain of
-/// the application that the build is for.
+/// two others depend on is resolved and checked once, and the Cargo context
+/// and toolchain of the application that the build is for.
 #[derive(Debug, Default)]
 pub(super) struct Resolving {
     stack: Vec<PathBuf>,
     resolved: BTreeMap<PathBuf, Resolved>,
-    toolchain: Option<Toolchain>,
+    build: Option<(CargoContext, Toolchain)>,
 }
 
 impl Resolving {
     /// Return the toolchain of the application in `root`, which Cargo
-    /// configures with `configuration`. A dependency takes that of the
-    /// application that the build is for, as one workspace almost always
-    /// builds with one toolchain, and [`check_current`] asks its own only
-    /// when that one leaves it out of date.
+    /// configures with `configuration`. Asking rustc is most of what
+    /// resolving a dependency costs, so a dependency in the same Cargo
+    /// context as the application that the build is for takes its toolchain.
     pub(super) fn toolchain(
         &mut self,
         root: &Path,
         configuration: &ConfigFiles,
     ) -> Result<Toolchain> {
-        if let Some(toolchain) = &self.toolchain {
-            return Ok(toolchain.clone());
+        let context = CargoContext::new(root, configuration);
+        match &self.build {
+            Some((build, toolchain)) if *build == context => Ok(toolchain.clone()),
+            Some(_) => Toolchain::query(root, configuration),
+            None => {
+                let toolchain = Toolchain::query(root, configuration)?;
+                self.build = Some((context, toolchain.clone()));
+                Ok(toolchain)
+            }
         }
-        let toolchain = Toolchain::query(root, configuration)?;
-        self.toolchain = Some(toolchain.clone());
-        Ok(toolchain)
+    }
+
+    /// Return whether Cargo, run in `root` with `configuration`, sees what it
+    /// sees for the application that the build is for.
+    fn shares_context(&self, root: &Path, configuration: &ConfigFiles) -> bool {
+        self.build
+            .as_ref()
+            .is_some_and(|(build, _)| *build == CargoContext::new(root, configuration))
+    }
+}
+
+/// What Cargo and rustup read in a folder that can change how they resolve
+/// and compile: the Cargo configuration files, which include `build.rustc`,
+/// and the nearest `rust-toolchain` file.
+#[derive(Debug, PartialEq, Eq)]
+struct CargoContext {
+    configuration: Vec<PathBuf>,
+    toolchain_file: Option<PathBuf>,
+}
+
+impl CargoContext {
+    fn new(root: &Path, configuration: &ConfigFiles) -> Self {
+        Self {
+            configuration: configuration.paths().to_vec(),
+            toolchain_file: Toolchain::file(root),
+        }
     }
 }
 
@@ -218,7 +248,22 @@ fn resolve_dependencies(
             Some(resolved) => resolved.clone(),
             None => {
                 let path = dependency.path.clone();
-                let mut project = Project::resolve(dependency, metadata, resolution, resolving)?;
+                let root = dependency.root().to_path_buf();
+                let configuration = ConfigFiles::discover(&root, cargo::home(&root).as_deref())?;
+                // Cargo resolves the workspace by the configuration of the
+                // folder it runs in, so a dependency whose folder adds to it
+                // reads its own metadata.
+                let own;
+                let metadata = if resolving.shares_context(&root, &configuration) {
+                    metadata
+                } else {
+                    own = cargo::metadata(&cargo_manifest(&dependency)?, &root, resolution)?;
+                    &own
+                };
+                let mut project = Project::resolve(dependency, metadata, resolution, resolving)
+                    .with_context(|| {
+                        format!("in dependency `{entry}` of {}", config.path.display())
+                    })?;
                 check_current(&mut project)?;
                 let resolved = Resolved {
                     application: external_application(&project)?,
@@ -280,7 +325,8 @@ pub(super) fn is_member(metadata: &CargoMetadata, manifest: &Path) -> bool {
 /// Reject a dependency whose generated packages no longer match its
 /// sources, as its `bimetal.toml` would then describe them wrongly. When the
 /// toolchain that it took from the build leaves it out of date, it is
-/// checked again with its own.
+/// checked again with its own, as rustup's directory overrides, which
+/// [`CargoContext`] doesn't read, can give it another.
 fn check_current(project: &mut Project) -> Result<()> {
     let config = &project.config;
     if config.generated.output_fingerprint.is_none() {
@@ -462,6 +508,39 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("run `bimetal build --config"), "{error}");
+    }
+
+    #[test]
+    fn a_dependency_matches_its_sources() {
+        let (_directory, root, _) = workspace(&[("orders", &["../money"]), ("money", &[])]);
+        let config = root.join("money/bimetal.toml");
+        let mut source = fs::read_to_string(&config).unwrap();
+        source.push_str(
+            "\n[generated]\nsource_fingerprint = \"0\"\noutput_fingerprint = \"0\"\ninputs = []\n",
+        );
+        fs::write(&config, source).unwrap();
+        let error = error(&root.join("orders"));
+        assert!(
+            error.contains("dependency `money` is out of date"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn applications_share_a_cargo_context_unless_their_folders_change_it() {
+        let (_directory, root, _) = workspace(&[("orders", &[]), ("money", &[]), ("tax", &[])]);
+        let context = |name: &str| {
+            let folder = root.join(name);
+            let configuration = ConfigFiles::discover(&folder, None).unwrap();
+            CargoContext::new(&folder, &configuration)
+        };
+        assert_eq!(context("orders"), context("money"));
+        fs::write(root.join("tax/rust-toolchain.toml"), "[toolchain]\n").unwrap();
+        assert_ne!(context("orders"), context("tax"));
+        fs::remove_file(root.join("tax/rust-toolchain.toml")).unwrap();
+        fs::create_dir(root.join("money/.cargo")).unwrap();
+        fs::write(root.join("money/.cargo/config.toml"), "").unwrap();
+        assert_ne!(context("orders"), context("money"));
     }
 
     #[test]

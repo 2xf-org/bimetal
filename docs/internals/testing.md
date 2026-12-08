@@ -136,7 +136,7 @@ The Python boundary tests need the `python` feature, and the test binary must fi
 | A package works in a browser, through a loader, and through Vite | `browser.test.ts`, `vite.test.ts` |
 | Each host holds up under load | `apps/examples/bank` |
 | An application's packages import the models and errors of the applications it depends on, whose classes stay the same, on both TypeScript backends | `apps/examples/billing` |
-| A build stops on a dependency that is out of date, in a cycle, or outside the workspace, and on a Cargo package that two applications link | the tests of `project/external.rs` |
+| A build stops on a dependency that has not been built, is out of date, is in a cycle or lies outside the workspace, and on a Cargo package that two applications link, and a dependency shares the build's Cargo context only when its folder adds nothing to it | the tests of `project/external.rs` |
 | A change elsewhere in the workspace leaves an application's fingerprint alone | `the_rest_of_the_workspace_leaves_the_fingerprint_alone` |
 
 ## What's not tested

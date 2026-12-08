@@ -100,16 +100,34 @@ fn validate_pyproject(path: &Path, pyproject: &Value, expected: &Expected<'_>) -
     problems::report(Subject::File(path), &problems)
 }
 
-/// Return the requirement of a requirement list that names a package,
-/// ignoring case.
+/// Return the requirement of a requirement list that names a package, with
+/// names compared as PEP 503 normalizes them, so `Acme_Core` names
+/// `acme-core`.
 fn declared<'list>(dependencies: &'list [Value], name: &str) -> Option<&'list str> {
+    let name = normalized(name);
     dependencies.iter().filter_map(Value::as_str).find(|item| {
         item.split(|character: char| {
             !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_' | '.')
         })
         .next()
-        .is_some_and(|declared| declared.eq_ignore_ascii_case(name))
+        .is_some_and(|declared| normalized(declared) == name)
     })
+}
+
+/// Return a distribution name as PEP 503 normalizes it: lowercase, with each
+/// run of `-`, `_` and `.` as one `-`.
+fn normalized(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    for character in name.chars() {
+        if matches!(character, '-' | '_' | '.') {
+            if !normalized.ends_with('-') {
+                normalized.push('-');
+            }
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    normalized
 }
 
 /// Require pdm-backend to package the generated directory and to tag wheels
@@ -190,6 +208,20 @@ is-purelib = false
             .to_string();
 
         assert!(error.contains("\"numpy>=2,<3\""), "{error}");
+    }
+
+    #[test]
+    fn distribution_names_compare_as_pep_503_normalizes_them() {
+        let dependency = HostDependency::application("acme_core".to_owned());
+        let project = PROJECT.replace(
+            r#"dependencies = ["pydantic>=2.7,<3"]"#,
+            r#"dependencies = ["pydantic>=2.7,<3", "Acme.-Core>=0.1"]"#,
+        );
+        check(&project, "acme", &[PYDANTIC, dependency.clone()]).expect("the names are one");
+        let error = check(PROJECT, "acme", &[PYDANTIC, dependency])
+            .expect_err("the distribution is missing")
+            .to_string();
+        assert!(error.contains("\"acme_core\""), "{error}");
     }
 
     #[test]
