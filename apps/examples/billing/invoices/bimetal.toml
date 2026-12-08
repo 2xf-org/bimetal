@@ -11,10 +11,10 @@ dependencies = ["../money", "../tax"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "8487bb64f72d22e56291538c088c45ff"
+source_fingerprint = "bfc2061659185c4657e6ed68c478a357"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "045cf4b021a54af186f8ea59db30fde3"
+output_fingerprint = "50be846cc26f9c4ca2cc5897136b5541"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.

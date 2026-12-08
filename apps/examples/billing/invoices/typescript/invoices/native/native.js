@@ -244,7 +244,7 @@ function __wbg_get_imports() {
             const ret = new Array();
             return ret;
         },
-        __wbg_new_338dbb00e1f3ada5: function(arg0, arg1) {
+        __wbg_new_58d61daed2b6f878: function(arg0, arg1) {
             const ret = new TypeError(getStringFromWasm0(arg0, arg1));
             return ret;
         },
