@@ -30,16 +30,26 @@ bimetal="$PWD/target/release/bimetal"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
-# Print the path of the one bimetal.toml in the example directory $1, which
-# may lie in one of the packages of its workspace.
-bimetal_config() {
-  local configs
-  configs="$(git ls-files --cached --others --exclude-standard -- "$1" | grep -E '(^|/)bimetal\.toml$' || true)"
-  if [[ -z "$configs" || "$configs" == *$'\n'* ]]; then
-    printf 'error: %s must hold exactly one bimetal.toml, not:\n%s\n' "$1" "$configs" >&2
-    return 1
-  fi
-  printf '%s\n' "$configs"
+# Print the path of each bimetal.toml in the example directory $1, which may
+# lie in the packages of its workspace, on a line of its own. An application
+# builds after those that its `[application] dependencies` names, as it imports
+# from their packages, so each comes after them.
+bimetal_configs() {
+  git ls-files --cached --others --exclude-standard -- "$1" | grep -E '(^|/)bimetal\.toml$' |
+    "$python" -c '
+import graphlib, pathlib, sys, tomllib
+configs = [pathlib.Path(line.strip()) for line in sys.stdin if line.strip()]
+if not configs:
+    sys.exit(f"error: {sys.argv[1]} holds no bimetal.toml")
+graph = {}
+for config in configs:
+    entries = tomllib.loads(config.read_text(encoding="utf-8")).get("application", {}).get("dependencies", [])
+    paths = [config.parent / entry for entry in entries]
+    graph[config.resolve()] = {(path / "bimetal.toml" if path.is_dir() else path).resolve() for path in paths}
+order = {config.resolve(): config for config in configs}
+for config in graphlib.TopologicalSorter(graph).static_order():
+    print(order[config].as_posix())
+' "$1"
 }
 
 # Print each host of the `bimetal --json` report $1 on a line of its own: the
@@ -137,31 +147,38 @@ if (($# == 0)); then
 fi
 for name in "$@"; do
   example="apps/examples/$name"
-  config="$(bimetal_config "$example")"
-  report="$scratch/$example/report.json"
   printf '\n== %s\n' "$example"
-  mkdir -p "$scratch/$example"
-  if $check; then
-    # The committed outputs must match what this machine builds from the
-    # sources, fingerprints aside, so builds are reproducible. Then the build
-    # installs only this platform's native artifacts, which are never
-    # committed.
-    "$bimetal" check --rebuild --json --config "$config" >"$report"
-    "$bimetal" build --config "$config"
-  else
-    "$bimetal" build --config "$config"
-    "$bimetal" check --json --config "$config" >"$report"
-  fi
-  listed="$(hosts "$report")"
-  while IFS=$'\t' read -r -u 3 host package directory; do
-    printf '\n-- %s package %s in %s\n' "$host" "$package" "$directory"
-    case "$host" in
-      python) test_python "$directory" "$package" ;;
-      typescript) test_typescript "$directory" ;;
-    esac
-  done 3<<<"$listed"
+  configs="$(bimetal_configs "$example")"
+  reports=()
+  while IFS= read -r -u 4 config; do
+    report="$scratch/$(dirname "$config")/report.json"
+    reports+=("$report")
+    mkdir -p "$(dirname "$report")"
+    if [[ "$configs" == *$'\n'* ]]; then
+      printf '\n-- application %s\n' "$(dirname "$config")"
+    fi
+    if $check; then
+      # The committed outputs must match what this machine builds from the
+      # sources, fingerprints aside, so builds are reproducible. Then the build
+      # installs only this platform's native artifacts, which are never
+      # committed.
+      "$bimetal" check --rebuild --json --config "$config" >"$report"
+      "$bimetal" build --config "$config"
+    else
+      "$bimetal" build --config "$config"
+      "$bimetal" check --json --config "$config" >"$report"
+    fi
+    listed="$(hosts "$report")"
+    while IFS=$'\t' read -r -u 3 host package directory; do
+      printf '\n-- %s package %s in %s\n' "$host" "$package" "$directory"
+      case "$host" in
+        python) test_python "$directory" "$package" ;;
+        typescript) test_typescript "$directory" ;;
+      esac
+    done 3<<<"$listed"
+  done 4<<<"$configs"
   printf '\n-- packages\n'
-  "$python" apps/examples/check-packages.py "$report" "$scratch/$example/packages"
+  "$python" apps/examples/check-packages.py "$scratch/$example/packages" "${reports[@]}"
 done
 
 if [[ " $* " == *" showcase "* ]]; then

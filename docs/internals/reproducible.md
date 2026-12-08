@@ -36,13 +36,13 @@ Cargo's dep-info file beside each build's shared library or Wasm module lists th
 | Input | Goes in |
 | --- | --- |
 | The files of the checkout that the Wasm build read | `[generated].inputs`, and so the source fingerprint |
-| The manifests, `Cargo.lock`, `.cargo/config.toml` files that git tracks, and the toolchain without its host | The source fingerprint |
+| The manifests of the local packages that the application builds, the parts of the workspace's `Cargo.toml` and `Cargo.lock` that the application's packages use, what the applications in `dependencies` record of their names and namespaces, the `.cargo/config.toml` files that git tracks, and the toolchain without its host | The source fingerprint |
 | The generator | The source fingerprint, through `BIMETAL_GENERATOR_FINGERPRINT` |
 | What only a native build reads | `.bimetal/native.json` |
 | Files git ignores, files outside the checkout, and Cargo's home | `.bimetal/native.json` |
 | Environment variables | `.bimetal/native.json` |
 
-`project::checkout` makes the split. Only what every checkout of a commit has on every host enters the source fingerprint, so a build on another host never changes `bimetal.toml`. The Wasm build reads the same files on every host, so `inputs` comes out the same on each. An application without a Wasm module records what discovery read instead, which holds this rule only while no code for one operating system alone reads a file.
+`project::checkout` makes the split. Only what every checkout of a commit has on every host enters the source fingerprint, so a build on another host never changes `bimetal.toml`. Only what the application builds enters it too, so a change to another member of the workspace, or to a dependency that only another member uses, leaves the fingerprint alone. The Wasm build reads the same files on every host, so `inputs` comes out the same on each. An application without a Wasm module records what discovery read instead, which holds this rule only while no code for one operating system alone reads a file.
 
 ## Windows
 

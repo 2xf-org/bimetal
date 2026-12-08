@@ -1,6 +1,6 @@
 //! Validation of a discovered contract for every enabled host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{fmt, iter};
 
 use anyhow::{Result, bail};
@@ -148,11 +148,47 @@ pub(crate) fn validate_contract(project: &Project, contract: &Contract<'_>) -> R
             .map(|typescript| typescript.package.as_str()),
     };
     let mut problems = Vec::new();
+    validate_external_references(contract, &packages, &mut problems)?;
     validate_namespaces(contract, &packages, &mut problems)?;
     if packages.python.is_some() {
         python::validate_model_namespace_cycles(contract, &packages, &mut problems)?;
     }
     problems::report(Subject::RustApi, &problems)
+}
+
+/// Report cross-application resource uses and dependency applications missing
+/// a host package that this application's generated code needs to import.
+fn validate_external_references(
+    contract: &Contract<'_>,
+    packages: &Packages<'_>,
+    problems: &mut Vec<String>,
+) -> Result<()> {
+    let referenced = contract.referenced_externals()?;
+    for (item, resource, app_index) in &referenced.resources {
+        let dependency = contract.external_app(*app_index);
+        problems.push(format!(
+            "{item} uses resource `{}` from dependency `{}`; resources hold state inside one native library and cannot cross between Bimetal applications",
+            resource.name, dependency.name
+        ));
+    }
+    if packages.python.is_some() {
+        let mut checked = BTreeSet::new();
+        for &app_index in referenced.direct.iter().chain(&referenced.transitive) {
+            let dependency = contract.external_app(app_index);
+            if checked.insert(app_index) && dependency.python.is_none() {
+                problems.push(dependency.missing_host("python"));
+            }
+        }
+    }
+    if packages.typescript.is_some() {
+        for &app_index in &referenced.direct {
+            let dependency = contract.external_app(app_index);
+            if dependency.typescript.is_none() {
+                problems.push(dependency.missing_host("typescript"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate namespace derivation and public-name uniqueness for every
@@ -279,8 +315,9 @@ fn namespace_exports(items: &NamespaceItems<'_>) -> Vec<Export> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use bimetal_ir::{
         ArrowKind, CallableDef, CargoPackageId, ConstantDef, EnumVariantDef, ErrorCode,
@@ -293,6 +330,7 @@ mod tests {
     use crate::cargo::Package as CargoPackage;
     use crate::fixtures;
     use crate::project::packages;
+    use crate::project::{ExternalApplication, ExternalPython};
 
     /// Return every problem that namespace validation reports for these
     /// packages.
@@ -342,7 +380,7 @@ mod tests {
         let folders = packages::folders(Path::new("/work"), &selected).unwrap();
         Contract::new(
             manifest,
-            NamespaceRule::new(manifest, Some(&folders)).unwrap(),
+            NamespaceRule::new(manifest, Some(&folders), &BTreeSet::new()).unwrap(),
         )
     }
 
@@ -1151,6 +1189,172 @@ mod tests {
                 "constant `test::RATIO` holds a NaN or an infinity, which the generated packages cannot represent; use a finite value",
                 "constant `test::ORIGINS` holds a NaN or an infinity, which the generated packages cannot represent; use a finite value",
             ]
+        );
+    }
+
+    /// The application `acme-core`, which generates the declarations of the
+    /// Cargo package `acme-core` at its root, with or without its hosts.
+    fn dependency(hosts: bool) -> ExternalApplication {
+        ExternalApplication {
+            config_path: PathBuf::from("/work/core/bimetal.toml"),
+            name: "acme-core".to_owned(),
+            owners: BTreeMap::from([(CargoPackageId::new("acme-core"), Vec::new())]),
+            python: hosts.then(|| ExternalPython {
+                package: "acme.core".to_owned(),
+                distribution: "acme-core".to_owned(),
+            }),
+            typescript: hosts.then(|| "@acme/core".to_owned()),
+        }
+    }
+
+    /// Return the Cargo packages that `dependencies` generate.
+    fn owners(dependencies: &[ExternalApplication]) -> BTreeSet<CargoPackageId> {
+        dependencies
+            .iter()
+            .flat_map(|dependency| dependency.owners.keys().cloned())
+            .collect()
+    }
+
+    #[test]
+    fn external_dependencies_import_models_and_errors_without_reemitting_them() {
+        use bimetal_ir::ErrorDef;
+
+        let dep_model = fixtures::declared_model("acme-core", "acme_core::geo", "Point");
+        let dep_error = ErrorDef {
+            owner: CargoPackageId::new("acme-core"),
+            rust_module: "acme_core::geo".to_owned(),
+            id: "acme_core::geo::GeoError".to_owned(),
+            name: "GeoError".to_owned(),
+            docs: None,
+            codes: vec![ErrorCode {
+                code: "out_of_bounds".to_owned(),
+                docs: None,
+                details: None,
+            }],
+        };
+        let mut local_fn = fixtures::function(
+            "locate",
+            "locate",
+            vec![fixtures::typed_param(
+                "point",
+                TypeRef::Named {
+                    identity: dep_model.identity(),
+                },
+            )],
+        );
+        local_fn.returns = TypeRef::Named {
+            identity: dep_model.identity(),
+        };
+        local_fn.callable.error = Some(dep_error.identity());
+
+        let mut manifest = fixtures::manifest();
+        manifest.types.push(dep_model);
+        manifest.errors.push(dep_error);
+        manifest.functions.push(local_fn);
+
+        let dependencies = [dependency(true)];
+        let rule = NamespaceRule::new(&manifest, None, &owners(&dependencies)).unwrap();
+        let contract = Contract::with_externals(&manifest, rule, &dependencies);
+
+        // External namespaces are not emitted locally.
+        assert_eq!(contract.namespaces().len(), 1);
+        assert!(contract.namespaces().contains_key(&Namespace::root()));
+
+        let stage = tempfile::tempdir().unwrap();
+        crate::python::emit("test_app", &contract, "hash", stage.path()).unwrap();
+        let native = crate::typescript::Native::Node {
+            contract_hash: "hash",
+        };
+        crate::typescript::emit("test-app", &contract, &native, stage.path()).unwrap();
+
+        let py_api = fs::read_to_string(stage.path().join("test_app/api.py")).unwrap();
+        assert!(
+            py_api.contains("import acme.core.geo.models as bimetal_ext_models_"),
+            "{py_api}"
+        );
+        assert!(!stage.path().join("test_app/geo").exists());
+        let py_runtime = fs::read_to_string(stage.path().join("test_app/bimetal.py")).unwrap();
+        assert!(
+            py_runtime.contains("NATIVE_DEPENDENCIES: tuple[str, ...] = (\"acme.core\",)"),
+            "{py_runtime}"
+        );
+        assert!(
+            py_runtime.contains(
+                "\"acme-core::acme_core::geo::GeoError\": (\"acme.core.geo.api\", \"GeoError\")"
+            ),
+            "{py_runtime}"
+        );
+
+        let ts_dts = fs::read_to_string(stage.path().join("test-app/api.d.ts")).unwrap();
+        let ts_js = fs::read_to_string(stage.path().join("test-app/api.js")).unwrap();
+        assert!(ts_dts.contains("from \"@acme/core/geo\";"), "{ts_dts}");
+        assert!(
+            ts_js.contains("import * as api_ext_") && ts_js.contains("from \"@acme/core/geo\";"),
+            "{ts_js}"
+        );
+        assert!(!stage.path().join("test-app/geo").exists());
+    }
+
+    #[test]
+    fn external_validation_rejects_cross_app_resources_and_missing_hosts() {
+        let dep_model = fixtures::declared_model("acme-core", "acme_core", "Point");
+        let mut dep_resource = fixtures::recorder(Vec::new(), Vec::new());
+        dep_resource.owner = CargoPackageId::new("acme-core");
+        dep_resource.rust_module = "acme_core".to_owned();
+        dep_resource.id = "acme_core::Recorder".to_owned();
+
+        let mut local_fn = fixtures::function(
+            "use_both",
+            "useBoth",
+            vec![
+                fixtures::typed_param(
+                    "point",
+                    TypeRef::Named {
+                        identity: dep_model.identity(),
+                    },
+                ),
+                fixtures::typed_param(
+                    "rec",
+                    TypeRef::Resource {
+                        identity: dep_resource.identity(),
+                    },
+                ),
+            ],
+        );
+        local_fn.returns = TypeRef::Unit;
+
+        let mut manifest = fixtures::manifest();
+        manifest.types.push(dep_model);
+        manifest.resources.push(dep_resource);
+        manifest.functions.push(local_fn);
+
+        let dependencies = [dependency(false)];
+        let rule = NamespaceRule::new(&manifest, None, &owners(&dependencies)).unwrap();
+        let contract = Contract::with_externals(&manifest, rule, &dependencies);
+
+        let packages = Packages {
+            python: Some("test_app"),
+            typescript: Some("test-app"),
+        };
+        let mut found = Vec::new();
+        validate_external_references(&contract, &packages, &mut found).unwrap();
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("uses resource `Recorder` from dependency `acme-core`")),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("dependency `acme-core` turns on no python package")),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|p| p.contains("dependency `acme-core` turns on no typescript package")),
+            "{found:?}"
         );
     }
 }

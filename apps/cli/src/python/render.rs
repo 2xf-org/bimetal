@@ -267,23 +267,29 @@ pub(crate) fn namespace_buffers(items: &NamespaceItems<'_>) -> BTreeSet<BufferEl
         .collect()
 }
 
-/// Render a local or namespace-qualified named model reference.
+/// Render a local, cross-namespace, or external-dependency named model reference.
 pub(super) fn python_named_ref(
     identity: &DefinitionId,
     context: &PythonContext<'_>,
 ) -> Result<String> {
     let definition = context.contract.type_definition(identity)?;
-    let namespace = context
+    match context
         .contract
-        .namespace(&definition.owner, &definition.rust_module);
-    if namespace == *context.namespace {
-        Ok(context.model(&definition.name))
-    } else {
-        Ok(format!(
+        .target_namespace(&definition.owner, &definition.rust_module)
+    {
+        contract::TargetNamespace::Local(namespace) if namespace == *context.namespace => {
+            Ok(context.model(&definition.name))
+        }
+        contract::TargetNamespace::Local(namespace) => Ok(format!(
             "{}.{}",
             context.namespace_module(&namespace, MODELS_MODULE),
             definition.name
-        ))
+        )),
+        contract::TargetNamespace::External { app, namespace } => Ok(format!(
+            "{}.{}",
+            context.external_namespace_module(app, &namespace, MODELS_MODULE)?,
+            definition.name
+        )),
     }
 }
 
@@ -312,17 +318,26 @@ pub(super) fn python_resource_ref(
 /// `app.geometry.GeometryError`, in another.
 fn python_error_name(identity: &DefinitionId, context: &PythonContext<'_>) -> Result<String> {
     let definition = context.contract.error_definition(identity)?;
-    let namespace = context
+    match context
         .contract
-        .namespace(&definition.owner, &definition.rust_module);
-    if namespace == *context.namespace {
-        Ok(definition.name.clone())
-    } else {
-        Ok(format!(
+        .target_namespace(&definition.owner, &definition.rust_module)
+    {
+        contract::TargetNamespace::Local(namespace) if namespace == *context.namespace => {
+            Ok(definition.name.clone())
+        }
+        contract::TargetNamespace::Local(namespace) => Ok(format!(
             "{}.{}",
             python_namespace_module(context.package, &namespace),
             definition.name
-        ))
+        )),
+        contract::TargetNamespace::External { app, namespace } => {
+            let package = context.contract.external_app(app).python_package()?;
+            Ok(format!(
+                "{}.{}",
+                python_namespace_module(package, &namespace),
+                definition.name
+            ))
+        }
     }
 }
 

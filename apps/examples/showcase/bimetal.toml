@@ -12,10 +12,10 @@ additional_packages = ["showcase-geometry"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "ac7ad79760fe922a9d9595138b33e0d7"
+source_fingerprint = "f2b431889e91198a29d700b3abf48897"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "cf8bcc08a5a70b188d385ae9d453bc37"
+output_fingerprint = "959013e9cd9c318f48360937c0607eec"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.
@@ -79,6 +79,12 @@ inputs = [
     "src/shelf.rs",
     "src/text.rs",
 ]
+
+[generated.namespaces]
+# The namespace of each Cargo package that declares something, as segments
+# below the package root. Applications that depend on this one import there.
+"showcase" = []
+"showcase-geometry" = ["geometry"]
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

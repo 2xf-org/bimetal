@@ -25,6 +25,7 @@ mod checkout;
 mod compile;
 mod discovery;
 mod exports;
+mod external;
 mod link;
 mod packages;
 mod pipeline;
@@ -32,7 +33,10 @@ mod reports;
 mod snapshot;
 mod validation;
 
-pub(crate) use packages::{BimetalDependency, GitReference, SourceRoot};
+pub(crate) use external::ExternalApplication;
+#[cfg(test)]
+pub(crate) use external::ExternalPython;
+pub(crate) use packages::{BimetalDependency, GitReference, LockPackageKey, SourceRoot};
 pub(crate) use pipeline::{build, check};
 pub(crate) use reports::{BuildReport, BuildStatus, CheckReport, HostReport};
 pub(crate) use snapshot::Project;

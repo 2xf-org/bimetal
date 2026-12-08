@@ -63,13 +63,13 @@ fn validate_pyproject(path: &Path, pyproject: &Value, expected: &Expected<'_>) -
         let mut missing = Vec::new();
         let mut older = Vec::new();
         for dependency in expected.dependencies {
-            match declared(dependencies, dependency.name) {
-                None => missing.push(literal::quoted(dependency.requirement)),
+            match declared(dependencies, dependency.name.as_ref()) {
+                None => missing.push(literal::quoted(dependency.display_requirement())),
                 Some(declared) if dependency.allows_older(Host::Python, declared) => {
                     older.push(format!(
                         "{} with {}",
                         literal::quoted(declared),
-                        literal::quoted(dependency.requirement)
+                        literal::quoted(dependency.display_requirement())
                     ));
                 }
                 Some(_) => {}

@@ -1,0 +1,33 @@
+{
+  "name": "invoices",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": true,
+  "scripts": {
+    "test": "tsc --noEmit && node --test tests/*.test.ts"
+  },
+  "exports": {
+    ".": {
+      "types": "./invoices/index.d.ts",
+      "default": "./invoices/index.js"
+    },
+    "./*": {
+      "types": "./invoices/*/index.d.ts",
+      "default": "./invoices/*/index.js"
+    }
+  },
+  "files": [
+    "invoices"
+  ],
+  "peerDependencies": {
+    "money": "^0.1.0",
+    "tax": "^0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "money": "file:../../money/typescript",
+    "tax": "file:../../tax/typescript",
+    "typescript": "7.0.2"
+  }
+}

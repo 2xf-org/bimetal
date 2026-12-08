@@ -6,6 +6,7 @@
 [application]
 name = "bank"
 additional_packages = []
+dependencies = []
 namespaces = "packages"
 
 [python]
@@ -20,6 +21,9 @@ backend = "wasm"
 source_fingerprint = "…"
 output_fingerprint = "…"
 inputs = ["src/ledger.rs", "src/lib.rs"]
+
+[generated.namespaces]
+"bank" = []
 
 [generated.python]
 project = "python"
@@ -40,11 +44,12 @@ Every setting is optional.
 | --- | --- | --- |
 | `name` | The Cargo package name | The application name. It also names the npm package's directory, `<name>` in the npm project |
 | `additional_packages` | `[]` | Other packages of the same Cargo workspace to link into the application. Each must depend directly on `bimetal` |
+| `dependencies` | `[]` | Other applications of the same Cargo workspace, by the folder of their `bimetal.toml` relative to this one's, whose packages this one imports their models and errors from, as [Workspaces](../guides/workspaces.md#depending-on-another-application) shows |
 | `namespaces` | `"packages"` | What names the namespaces of the linked packages: `"packages"` their Cargo package names, and `"folders"` their folders, as [Workspaces](../guides/workspaces.md#linking-more-packages) shows |
 
 With `namespaces = "packages"`, a package's namespaces start with its name, without the `-`-separated prefix that all the packages share. The application package's declarations are at the root only when its name is that prefix, as `app` is beside `app-hardware`. Beside `xf-core`, those of `xf-bindings` are in `bindings`.
 
-With `namespaces = "folders"`, a package's namespaces start with its folder below the base folder, the deepest folder that holds every linked package, the application package's included. The application package's declarations are at the root wherever its folder is. Every package that declares exports has to be linked, as the application package or in `additional_packages`, and inside the workspace's folder, so a git or registry dependency that declares exports needs `"packages"`. Linking a package outside the base folder, or moving the application package out of it, moves the base folder and renames every namespace.
+With `namespaces = "folders"`, a package's namespaces start with its folder below the base folder, the deepest folder that holds every linked package, the application package's included. The application package's declarations are at the root wherever its folder is. Every package that declares exports has to be linked, as the application package or in `additional_packages`, or by an application in `dependencies`, and inside the workspace's folder, so a git or registry dependency that declares exports needs `"packages"`. Linking a package outside the base folder, or moving the application package out of it, moves the base folder and renames every namespace.
 
 ## Host tables
 
@@ -65,10 +70,11 @@ Bimetal writes these tables. Don't edit them, and commit them with the generated
 
 | Key | What it holds |
 | --- | --- |
-| `source_fingerprint` | Covers what every checkout of the commit has that can change the build: the manifests and `Cargo.lock`, the Rust toolchain, the `.cargo/config.toml` files that git tracks, the files in `inputs`, the generator inside the `bimetal` command, the tables above `[generated]`, and with `namespaces = "folders"` the folders that name the namespaces, which a symlink's name can change |
+| `source_fingerprint` | Covers what every checkout of the commit has that can change the build: the manifests of the local packages that the application builds; of the workspace's `Cargo.toml`, the settings that reach every build and the `[workspace.dependencies]` entries that those packages inherit; the entries of `Cargo.lock` that the application's packages resolve to; the Rust toolchain, the `.cargo/config.toml` files that git tracks, the files in `inputs`, the generator inside the `bimetal` command, the tables above `[generated]`, what each application in `dependencies` records of its names and namespaces, and with `namespaces = "folders"` the folders that name the namespaces, which a symlink's name can change |
 | `output_fingerprint` | Covers the generated files |
 | `inputs` | The files of the checkout that the WebAssembly build reads, relative to the workspace: the library's Rust sources, the files that `include_str!` and the like embed, and the paths that build scripts watch |
-| `[generated.python]`, `[generated.typescript]` | Each enabled host's `project`, relative to `bimetal.toml`; the `files` that Bimetal owns there, relative to the project; and the `dependencies`, the packages that the generated code imports, which `pyproject.toml` must depend on and `package.json` must list in `peerDependencies` |
+| `[generated.namespaces]` | The namespace of each Cargo package that declares something, as its segments below the root of the packages, by package name. An application that lists this one in `dependencies` imports that package's declarations from there |
+| `[generated.python]`, `[generated.typescript]` | Each enabled host's `project`, relative to `bimetal.toml`; the `files` that Bimetal owns there, relative to the project; and the `dependencies`, the packages that the generated code imports, which `pyproject.toml` must depend on and `package.json` must list in `peerDependencies`, the packages of the applications in `dependencies` among them |
 
 An application without a WebAssembly module lists in `inputs` what the contract discovery build reads, which compiles for this platform. A file that only code for one operating system reads, such as an `include_str!` under `#[cfg(target_os = "linux")]`, then makes `check` fail on the others.
 

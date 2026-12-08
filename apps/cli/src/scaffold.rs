@@ -174,6 +174,9 @@ pub(super) fn configuration(name: &str, underscored: &str) -> String {
 # name = {name}
 # Other packages of this Cargo workspace to link into the application.
 # additional_packages = []
+# Other Bimetal applications of this Cargo workspace, as the folders of their
+# bimetal.toml, whose packages this one imports their declarations from.
+# dependencies = []
 # "packages" names their namespaces after the Cargo packages, "folders" after
 # their folders.
 # namespaces = "packages"
@@ -227,9 +230,9 @@ is-purelib = false
 "#,
         name = literal::quoted(name),
         package = literal::quoted(package),
-        numpy = literal::quoted(NUMPY.requirement),
-        pyarrow = literal::quoted(PYARROW.requirement),
-        pydantic = literal::quoted(PYDANTIC.requirement),
+        numpy = literal::quoted(NUMPY.display_requirement()),
+        pyarrow = literal::quoted(PYARROW.display_requirement()),
+        pydantic = literal::quoted(PYDANTIC.display_requirement()),
     )
 }
 

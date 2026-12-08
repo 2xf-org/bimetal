@@ -5,6 +5,7 @@
 //! `[generated]` subtree is reconstructed, which keeps configuration edits and
 //! comments stable across builds.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::ops::Range;
@@ -83,6 +84,11 @@ pub(crate) struct ApplicationSettings {
     pub(crate) name: Option<String>,
     /// Additional workspace crates linked into the application.
     pub(crate) additional_packages: Vec<String>,
+    /// Other Bimetal applications of the same Cargo workspace, by the path of
+    /// their folder or `bimetal.toml` relative to this file, whose packages
+    /// this one imports their declarations from.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dependencies: Vec<String>,
     /// What names each package's namespaces.
     pub(crate) namespaces: Namespaces,
 }
@@ -150,6 +156,10 @@ pub(crate) struct GeneratedState {
     /// `include_str!` files, relative to the Cargo workspace. The source
     /// fingerprint covers them.
     pub(crate) inputs: Vec<String>,
+    /// The namespace of each Cargo package whose declarations the packages
+    /// hold, as the segments below the package's root, by package name.
+    /// Applications that list this one in `dependencies` import from them.
+    pub(crate) namespaces: BTreeMap<String, Vec<String>>,
     /// The generated Python files.
     pub(crate) python: Option<HostRecord>,
     /// The generated TypeScript, JavaScript, and Wasm files.
@@ -189,6 +199,7 @@ impl PartialEq for GeneratedState {
     fn eq(&self, other: &Self) -> bool {
         self.source_fingerprint == other.source_fingerprint
             && self.inputs == other.inputs
+            && self.namespaces == other.namespaces
             && self.python == other.python
             && self.typescript == other.typescript
     }
@@ -415,6 +426,25 @@ inputs = {inputs}
             literal::quoted(generated.output_fingerprint.as_deref().unwrap_or_default()),
         inputs = string_array(&generated.inputs),
     );
+    tables.push_str(
+        r#"
+[generated.namespaces]
+# The namespace of each Cargo package that declares something, as segments
+# below the package root. Applications that depend on this one import there.
+"#,
+    );
+    for (package, segments) in &generated.namespaces {
+        let segments: Vec<String> = segments
+            .iter()
+            .map(|segment| literal::quoted(segment))
+            .collect();
+        let _ = writeln!(
+            tables,
+            "{} = [{}]",
+            literal::quoted(package),
+            segments.join(", ")
+        );
+    }
     for (host, record) in generated.records() {
         let _ = write!(
             tables,
@@ -478,6 +508,10 @@ mod tests {
             source_fingerprint: "abc".to_owned(),
             output_fingerprint: Some("def".to_owned()),
             inputs: vec!["src/data.txt".to_owned()],
+            namespaces: BTreeMap::from([
+                ("demo".to_owned(), Vec::new()),
+                ("demo-io".to_owned(), vec!["io".to_owned()]),
+            ]),
             python: Some(HostRecord {
                 project: "python".to_owned(),
                 files: vec!["demo/api.py".to_owned()],
@@ -695,6 +729,7 @@ mod tests {
             "[python]\n[typescript]\nbackend = \"node\"\n",
             "[application]\nname = \"other\"\n[python]\n",
             "[application]\nnamespaces = \"folders\"\n[python]\n",
+            "[application]\ndependencies = [\"../core\"]\n[python]\n",
         ] {
             assert_ne!(fingerprint(other), python, "{other}");
         }

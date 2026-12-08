@@ -41,10 +41,15 @@ struct Imports {
     /// The other namespaces whose errors the JavaScript throws, and whose
     /// documentation the declarations link.
     errors: BTreeSet<Namespace>,
+    /// External dependency namespaces whose errors the JavaScript throws and
+    /// whose documentation the declarations link.
+    external_errors: BTreeSet<(usize, Namespace)>,
     /// The module's own models that the API's declarations name.
     models: BTreeSet<String>,
     /// The other namespaces whose models the declarations name.
     namespaces: BTreeSet<Namespace>,
+    /// External dependency namespaces whose models the declarations name.
+    external_namespaces: BTreeSet<(usize, Namespace)>,
     /// Whether the declarations name apache-arrow's types.
     apache_arrow: bool,
     /// The schemas that the JavaScript passes to the adapters, which the
@@ -116,10 +121,39 @@ impl<'emit> TypeScriptContext<'emit> {
         self.alias(MODELS_ALIAS_PREFIX, namespace)
     }
 
+    /// Spell the models of a dependency Bimetal application's namespace.
+    pub(super) fn external_models_namespace(
+        &self,
+        app: usize,
+        namespace: &Namespace,
+    ) -> anyhow::Result<String> {
+        let specifier = self.external_specifier(app, namespace)?;
+        self.imports
+            .borrow_mut()
+            .external_namespaces
+            .insert((app, namespace.clone()));
+        Ok(external_alias(MODELS_ALIAS_PREFIX, &specifier))
+    }
+
     /// Spell the API of another namespace, whose errors the module names.
     pub(super) fn errors_namespace(&self, namespace: &Namespace) -> String {
         self.imports.borrow_mut().errors.insert(namespace.clone());
         self.alias(API_ALIAS_PREFIX, namespace)
+    }
+
+    /// Spell the API of a dependency Bimetal application's namespace, whose
+    /// errors the module names.
+    pub(super) fn external_errors_namespace(
+        &self,
+        app: usize,
+        namespace: &Namespace,
+    ) -> anyhow::Result<String> {
+        let specifier = self.external_specifier(app, namespace)?;
+        self.imports
+            .borrow_mut()
+            .external_errors
+            .insert((app, namespace.clone()));
+        Ok(external_alias(API_ALIAS_PREFIX, &specifier))
     }
 
     /// Spell the constant that holds the schema `literal`, which the module
@@ -174,6 +208,17 @@ impl<'emit> TypeScriptContext<'emit> {
                 self.path(namespace, API_MODULE)
             );
         }
+        for (app, namespace) in &imports.external_errors {
+            let specifier = self
+                .external_specifier(*app, namespace)
+                .expect("validated external TypeScript dependency");
+            let _ = writeln!(
+                source,
+                "import * as {} from {};",
+                external_alias(API_ALIAS_PREFIX, &specifier),
+                literal::quoted(&specifier)
+            );
+        }
         if !imports.specs.is_empty() {
             source.push('\n');
             for (index, spec) in imports.specs.iter().enumerate() {
@@ -193,7 +238,7 @@ impl<'emit> TypeScriptContext<'emit> {
             let _ = writeln!(
                 source,
                 "import type * as {ARROW_NAMESPACE} from {};",
-                literal::quoted(APACHE_ARROW.name)
+                literal::quoted(APACHE_ARROW.name.as_ref())
             );
         }
         // `models` declares its own namespace's models.
@@ -219,7 +264,34 @@ impl<'emit> TypeScriptContext<'emit> {
                 );
             }
         }
+        for (prefix, externals) in [
+            (MODELS_ALIAS_PREFIX, &imports.external_namespaces),
+            (API_ALIAS_PREFIX, &imports.external_errors),
+        ] {
+            for (app, namespace) in externals {
+                let specifier = self
+                    .external_specifier(*app, namespace)
+                    .expect("validated external TypeScript dependency");
+                let _ = writeln!(
+                    source,
+                    "import type * as {} from {};",
+                    external_alias(prefix, &specifier),
+                    literal::quoted(&specifier)
+                );
+            }
+        }
         module(source, body)
+    }
+
+    /// Return the npm import specifier of `namespace` inside dependency `app`.
+    fn external_specifier(&self, app: usize, namespace: &Namespace) -> anyhow::Result<String> {
+        let package = self.contract.external_app(app).npm_package()?;
+        let segments = namespace.typescript_segments();
+        if segments.is_empty() {
+            Ok(package.to_owned())
+        } else {
+            Ok(format!("{package}/{}", segments.join("/")))
+        }
     }
 
     /// Return the quoted relative path from this module to the module `leaf`
@@ -291,6 +363,14 @@ fn readable_alias(namespace: &Namespace) -> String {
             }
         })
         .collect()
+}
+
+/// Return a deterministic alias for an external npm specifier, starting with
+/// `prefix` (`types_` or `api_`, both reserved in generated modules).
+#[must_use]
+fn external_alias(prefix: &str, specifier: &str) -> String {
+    let digest = bimetal_ir::hash::fnv1a(specifier.as_bytes());
+    format!("{prefix}ext_{:08x}", digest as u32)
 }
 
 #[cfg(test)]

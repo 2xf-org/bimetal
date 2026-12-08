@@ -91,6 +91,51 @@ Every package that declares exports has to be linked, as the application package
 
 A `-` in a folder's name becomes `_` in Python, as in a package's. Bimetal stops when a folder's name can't be a Python module and the Python package is on, when a linked package's folder holds all the others, which would give it the root, and when a module and a folder become the same module of either host.
 
+## Depending on another application
+
+A workspace can hold several applications, and one can use the models and errors of another in its signatures and import them from the other's packages. `dependencies` names the other application by the folder of its `bimetal.toml`, relative to this one's:
+
+```toml
+[application]
+dependencies = ["../money", "../tax"]
+```
+
+[`apps/examples/billing`](../../apps/examples/billing) holds three applications in one workspace: `money`, `tax`, which uses the models of `money`, and `invoices`, which uses those of both. A function of `invoices` takes and returns them like its own:
+
+```rust
+/// Tax `amount` at `rate`, as `tax` does.
+#[bimetal::export]
+pub fn taxed(amount: Money, rate: Rate) -> Result<Taxed, TaxError> {
+```
+
+The packages of `invoices` declare none of them, so a `Money` is the same class whichever package returns it, and an error of `money` is `money.MoneyError` in Python and `MoneyError` of the `money` npm package in TypeScript:
+
+```python
+invoice = issue(LINES, VAT)
+self.assertIsInstance(invoice, Invoice)
+self.assertIsInstance(invoice.rate, tax.Rate)
+self.assertIsInstance(invoice.total, tax.Taxed)
+self.assertIsInstance(invoice.total.gross, money.Money)
+```
+
+```ts
+assert.throws(
+  () => subtotal([LINES[0]!, dollars]),
+  (error: unknown) => error instanceof MoneyError && error.code === "currency_mismatch",
+);
+```
+
+A dependency builds first. Its build records in `[generated.namespaces]` where its packages hold each Cargo package's declarations, and an application that depends on it imports them from there. `bimetal build` stops, and names the command that rebuilds the dependency, when a dependency has never been built or no longer matches its sources, because then that record could be wrong. It never builds a dependency itself.
+
+Each host's package imports from the same host's package of the dependency, so a dependency whose declarations the application uses needs every host table that the application has. `pyproject.toml` depends on the dependency's distribution, and `package.json` lists its npm package in `peerDependencies`, so that an install holds one copy of it, which every package that imports from it shares. The build says which entries are missing. The example's projects find each other's in the repository: `pyproject.toml` through `[tool.uv.sources]`, and `package.json` through `file:` entries in `devDependencies`.
+
+The rules:
+
+- Every application is a member of the same Cargo workspace.
+- The dependencies form no cycle. An application imports from the dependencies of its dependencies too, so `invoices` would import `Money` from `money` if it listed only `tax`.
+- Each Cargo package belongs to one application. A package that a dependency links can't be linked into this one too, and two dependencies can't link the same package.
+- A resource can't cross between applications. It lives in one native library, and each application builds its own, which also holds the Rust code of its dependencies.
+
 ## Moving things later
 
 To move a package, change its `project` and move your own files, such as `pyproject.toml`, there. The next build deletes the generated files from the old project and writes them in the new one.

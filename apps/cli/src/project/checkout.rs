@@ -2,7 +2,8 @@
 //! a commit has that can change the build, and the inputs of a build that
 //! only this machine has.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,14 +15,15 @@ use crate::config::Config;
 use crate::output::{self, Fingerprint, LocalInputs, Sources};
 use crate::paths;
 
-use super::{Project, SourceRoot};
+use super::link;
+use super::{LockPackageKey, Project, SourceRoot};
 
 /// Hash what every checkout of the commit has that can change this
-/// application's build: the manifests of the workspace and of the local
-/// packages, the lockfile, the toolchain, the checkout's Cargo
-/// configuration, `inputs`, the generator, the user-owned tables of
-/// `bimetal.toml`, and the folders that name the namespaces when
-/// `namespaces = "folders"`.
+/// application's build: the relevant tables of the workspace manifest, the
+/// manifests of the local packages, the reachable entries of the lockfile,
+/// the toolchain, the checkout's Cargo configuration, `inputs`, the generator,
+/// the user-owned tables of `bimetal.toml` and its dependencies, and the
+/// folders that name the namespaces when `namespaces = "folders"`.
 ///
 /// A fresh clone computes the same fingerprint on any host, without
 /// building.
@@ -32,11 +34,16 @@ pub(super) fn source_fingerprint(
 ) -> Result<Sources> {
     let mut checkout = Checkout::new(project);
     let mut fingerprint = Fingerprint::new();
-    // The lockfile pins git dependencies.
-    for name in ["Cargo.toml", "Cargo.lock"] {
-        let path = project.workspace_root.join(name);
-        fingerprint.add_input("manifest:", name, &path)?;
-    }
+    add_workspace_manifest(
+        &mut fingerprint,
+        &project.workspace_root,
+        &project.source_roots,
+    )?;
+    add_lockfile(
+        &mut fingerprint,
+        &project.workspace_root,
+        &project.resolved_packages,
+    )?;
     // Cargo builds a package's `build.rs` when there is one, so creating it
     // changes the build before any dep-info file lists it.
     for source_root in &project.source_roots {
@@ -65,6 +72,13 @@ pub(super) fn source_fingerprint(
     }
     fingerprint.add(env!("BIMETAL_GENERATOR_FINGERPRINT").bytes());
     fingerprint.add(config.settings_fingerprint_source()?.bytes());
+    for dependency in &project.external_apps {
+        fingerprint.add(
+            "dependency:"
+                .bytes()
+                .chain(dependency.fingerprint_source().bytes()),
+        );
+    }
     if let Some(folders) = &project.folders {
         fingerprint.add(
             "namespaces:"
@@ -76,6 +90,161 @@ pub(super) fn source_fingerprint(
         fingerprint: fingerprint.finish(),
         inputs,
     })
+}
+
+/// Hash the parts of the workspace `Cargo.toml` that can change this
+/// application's build: the resolver, `[patch]`, `[replace]` and `[profile]`,
+/// which the link crate copies, and `[workspace.package]`,
+/// `[workspace.lints]` and the entries of `[workspace.dependencies]` that
+/// the local packages in `source_roots` inherit. The members and the other
+/// entries belong to the rest of the workspace.
+fn add_workspace_manifest(
+    fingerprint: &mut Fingerprint,
+    workspace_root: &Path,
+    source_roots: &[SourceRoot],
+) -> Result<()> {
+    let manifest = link::read_workspace_manifest(workspace_root)?;
+    let mut scoped = toml::Table::new();
+    scoped.insert(
+        "resolver".to_owned(),
+        toml::Value::String(link::resolver(&manifest)),
+    );
+    for section in ["patch", "replace", "profile"] {
+        if let Some(value) = manifest.get(section) {
+            scoped.insert(section.to_owned(), value.clone());
+        }
+    }
+    let workspace = manifest.get("workspace").and_then(toml::Value::as_table);
+    for section in ["package", "lints"] {
+        if let Some(value) = workspace.and_then(|workspace| workspace.get(section)) {
+            scoped.insert(format!("workspace.{section}"), value.clone());
+        }
+    }
+    let dependencies = workspace
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table);
+    if let Some(dependencies) = dependencies {
+        let inherited: toml::Table = inherited_dependencies(source_roots)?
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), dependencies.get(&name)?.clone())))
+            .collect();
+        scoped.insert(
+            "workspace.dependencies".to_owned(),
+            toml::Value::Table(inherited),
+        );
+    }
+    let rendered =
+        toml::to_string(&scoped).context("failed to render the workspace manifest's settings")?;
+    fingerprint.add("workspace:".bytes().chain(rendered.bytes()));
+    Ok(())
+}
+
+/// Return the entries of `[workspace.dependencies]` that the manifests of
+/// `source_roots` inherit with `workspace = true`, in their
+/// `[dependencies]` and `[build-dependencies]`, for any target. Their
+/// `[dev-dependencies]` never reach the application's build.
+fn inherited_dependencies(source_roots: &[SourceRoot]) -> Result<BTreeSet<String>> {
+    fn collect(table: &toml::Table, names: &mut BTreeSet<String>) {
+        for section in ["dependencies", "build-dependencies"] {
+            let Some(dependencies) = table.get(section).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (name, specification) in dependencies {
+                let inherited = specification
+                    .get("workspace")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                if inherited {
+                    names.insert(name.clone());
+                }
+            }
+        }
+        let targets = table.get("target").and_then(toml::Value::as_table);
+        for target in targets.into_iter().flat_map(toml::Table::values) {
+            if let Some(target) = target.as_table() {
+                collect(target, names);
+            }
+        }
+    }
+
+    let mut names = BTreeSet::new();
+    for root in source_roots {
+        let path = root.path.join("Cargo.toml");
+        let source = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let manifest: toml::Table = toml::from_str(&source)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        collect(&manifest, &mut names);
+    }
+    Ok(names)
+}
+
+/// Hash the entries of `Cargo.lock` for `resolved_packages`, the packages
+/// that the application's build can reach, so that the lockfile's entries
+/// for the rest of the workspace change nothing. Without a lockfile, its
+/// absence is what the fingerprint covers.
+///
+/// # Errors
+///
+/// Returns an error when the lockfile cannot be read or parsed, or lacks a
+/// resolved package, as it would be after Cargo failed to write it.
+fn add_lockfile(
+    fingerprint: &mut Fingerprint,
+    workspace_root: &Path,
+    resolved_packages: &BTreeSet<LockPackageKey>,
+) -> Result<()> {
+    let path = workspace_root.join("Cargo.lock");
+    let source = match fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return fingerprint.add_input("manifest:", "Cargo.lock", &path);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    let lockfile: toml::Table =
+        toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))?;
+    let mut entries = BTreeMap::new();
+    let packages = lockfile.get("package").and_then(toml::Value::as_array);
+    for entry in packages.into_iter().flatten() {
+        let entry = entry
+            .as_table()
+            .with_context(|| format!("{} holds a package that is not a table", path.display()))?;
+        let field = |name: &str| entry.get(name).and_then(toml::Value::as_str);
+        let (Some(name), Some(version)) = (field("name"), field("version")) else {
+            bail!(
+                "{} holds a package without a name or a version",
+                path.display()
+            );
+        };
+        let key = LockPackageKey {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            source: field("source").map(str::to_owned),
+        };
+        entries.insert(key, entry);
+    }
+    let version = lockfile
+        .get("version")
+        .map(toml::Value::to_string)
+        .unwrap_or_default();
+    fingerprint.add("lockfile:".bytes().chain(version.bytes()));
+    for key in resolved_packages {
+        let entry = entries.get(key).with_context(|| {
+            format!(
+                "{} does not list `{} {}`; run `cargo update -p {}`",
+                path.display(),
+                key.name,
+                key.version,
+                key.name
+            )
+        })?;
+        let rendered = toml::to_string(*entry)
+            .with_context(|| format!("failed to render the entry of `{}`", key.name))?;
+        fingerprint.add(rendered.bytes());
+    }
+    Ok(())
 }
 
 /// Return the inputs that the source fingerprint covers: the files of the
@@ -434,5 +603,79 @@ mod tests {
             resolved(&directory.path().join("missing/data.txt")).unwrap(),
             canonical.join("missing/data.txt")
         );
+    }
+
+    #[test]
+    fn the_rest_of_the_workspace_leaves_the_fingerprint_alone() {
+        const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+        let directory = tempfile::tempdir().unwrap();
+        let root = paths::canonical(directory.path()).unwrap();
+        fs::create_dir(root.join("app")).unwrap();
+        let write = |name: &str, source: &str| fs::write(root.join(name), source).unwrap();
+        let lockfile = |unrelated: &str, serde: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"{REGISTRY}\"\nchecksum = \"{serde}\"\n\n[[package]]\nname = \"unrelated\"\nversion = \"{unrelated}\"\nsource = \"{REGISTRY}\"\nchecksum = \"bbb\"\n"
+            )
+        };
+        write(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = { workspace = true }\n\n[dev-dependencies]\ntesting = { workspace = true }\n",
+        );
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"other\"]\n\n[workspace.dependencies]\nserde = \"1.0\"\ntesting = \"1.0\"\nunrelated = \"2.0\"\n",
+        );
+        write("Cargo.lock", &lockfile("2.0.0", "aaa"));
+        let source_roots = [SourceRoot {
+            identity: "app".to_owned(),
+            path: root.join("app"),
+        }];
+        let resolved = BTreeSet::from([
+            LockPackageKey {
+                name: "app".to_owned(),
+                version: "0.1.0".to_owned(),
+                source: None,
+            },
+            LockPackageKey {
+                name: "serde".to_owned(),
+                version: "1.0.200".to_owned(),
+                source: Some(REGISTRY.to_owned()),
+            },
+        ]);
+        let compute = || {
+            let mut fingerprint = Fingerprint::new();
+            add_workspace_manifest(&mut fingerprint, &root, &source_roots)?;
+            add_lockfile(&mut fingerprint, &root, &resolved)?;
+            anyhow::Ok(fingerprint.finish())
+        };
+        let before = compute().unwrap();
+
+        // Another member, its dependencies, and the app's dev-dependencies.
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"other\", \"shell\"]\n\n[workspace.dependencies]\nserde = \"1.0\"\ntesting = \"2.0\"\nunrelated = \"3.0\"\ntauri = \"2.0\"\n",
+        );
+        write("Cargo.lock", &lockfile("3.0.0", "aaa"));
+        assert_eq!(compute().unwrap(), before);
+
+        // An entry of [workspace.dependencies] that the app inherits.
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\"]\n\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\ntesting = \"2.0\"\n",
+        );
+        let inherited = compute().unwrap();
+        assert_ne!(inherited, before);
+
+        // The lockfile's entry for a package that the build reaches.
+        write("Cargo.lock", &lockfile("3.0.0", "zzz"));
+        assert_ne!(compute().unwrap(), inherited);
+
+        // A lockfile that lacks one, or that does not parse.
+        write("Cargo.lock", "version = 4\n");
+        let error = compute().unwrap_err().to_string();
+        assert!(error.contains("does not list `app 0.1.0`"), "{error}");
+        write("Cargo.lock", "<<<<<<< HEAD\n");
+        let error = format!("{:#}", compute().unwrap_err());
+        assert!(error.contains("failed to parse"), "{error}");
     }
 }

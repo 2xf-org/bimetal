@@ -1,0 +1,12 @@
+[package]
+name = "invoices"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bimetal.workspace = true
+money.workspace = true
+tax.workspace = true
+serde.workspace = true
+thiserror.workspace = true

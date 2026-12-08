@@ -95,12 +95,11 @@ fn validate_package(path: &Path, package: &Value, expected: &Expected<'_>) -> Re
     let mut missing = Vec::new();
     let mut older = Vec::new();
     for dependency in expected.peer_dependencies {
-        let entry = format!(
-            "{}: {}",
-            literal::quoted(dependency.name),
-            literal::quoted(dependency.requirement)
-        );
-        match &package["peerDependencies"][dependency.name] {
+        let mut entry = literal::quoted(&dependency.name);
+        if let Some(requirement) = dependency.requirement {
+            entry = format!("{entry}: {}", literal::quoted(requirement));
+        }
+        match &package["peerDependencies"][dependency.name.as_ref()] {
             Value::Null => missing.push(entry),
             Value::String(declared) if dependency.allows_older(Host::TypeScript, declared) => {
                 older.push(format!("{entry} instead of {}", literal::quoted(declared)));
@@ -248,5 +247,18 @@ mod tests {
             error.contains("set \"apache-arrow\": \"^21.2.0\" instead of \">=21\""),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_packages_of_other_applications_are_peer_dependencies() {
+        let dependency = HostDependency::application("@acme/contracts".to_owned());
+        let error = check(&scaffolded(), std::slice::from_ref(&dependency))
+            .expect_err("the package is missing")
+            .to_string();
+        assert!(error.contains("add \"@acme/contracts\""), "{error}");
+
+        let mut declared = scaffolded();
+        declared["peerDependencies"] = json!({"@acme/contracts": "^0.1.0"});
+        check(&declared, std::slice::from_ref(&dependency)).expect("a peer dependency");
     }
 }

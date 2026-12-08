@@ -18,10 +18,10 @@ backend = "node"                  # a native Node.js addon; "wasm" by default
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "3b494c31b9e56e94a1aa192925650a42"
+source_fingerprint = "a4cc0d56436b3211c5864a432b4a1f6b"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "b4d79edfe545a6c4b6b41209a755e1cf"
+output_fingerprint = "03c3f6359946fae102bb8074c93acb5e"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.
@@ -79,6 +79,11 @@ inputs = [
     "src/ledger.rs",
     "src/lib.rs",
 ]
+
+[generated.namespaces]
+# The namespace of each Cargo package that declares something, as segments
+# below the package root. Applications that depend on this one import there.
+"bank" = []
 
 [generated.python]
 # The project that Bimetal generated the files in, relative to bimetal.toml.

@@ -1,0 +1,408 @@
+//! The Bimetal applications that `[application] dependencies` names, whose
+//! packages this application imports declarations from instead of
+//! generating them again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use bimetal_ir::{CargoPackageId, Namespace};
+
+use crate::cargo::{Metadata as CargoMetadata, Package as CargoPackage, Resolution};
+use crate::config::Config;
+use crate::output;
+use crate::paths;
+
+use super::{Project, checkout};
+
+/// Another Bimetal application of the workspace, as its last build recorded
+/// it.
+#[derive(Debug, Clone)]
+pub(crate) struct ExternalApplication {
+    /// Its canonical `bimetal.toml`.
+    pub(crate) config_path: PathBuf,
+    /// Its application name.
+    pub(crate) name: String,
+    /// The namespace of each Cargo package whose declarations its packages
+    /// hold, as segments below its root, from `[generated.namespaces]`.
+    pub(crate) owners: BTreeMap<CargoPackageId, Vec<String>>,
+    /// Its Python package, when `[python]` turns it on.
+    pub(crate) python: Option<ExternalPython>,
+    /// Its npm package's name, when `[typescript]` turns it on.
+    pub(crate) typescript: Option<String>,
+}
+
+impl ExternalApplication {
+    /// Return the namespace of a declaration of `owner`, one of
+    /// [`Self::owners`], in `rust_module`.
+    ///
+    /// # Panics
+    ///
+    /// When the application does not own `owner`.
+    #[must_use]
+    pub(crate) fn namespace(&self, owner: &CargoPackageId, rust_module: &str) -> Namespace {
+        let package = self
+            .owners
+            .get(owner)
+            .expect("a dependency application is asked only about its own packages");
+        Namespace::new(package.clone(), rust_module)
+    }
+
+    /// Return the import package of its Python package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it turns on no Python package.
+    pub(crate) fn python_package(&self) -> Result<&str> {
+        self.python
+            .as_ref()
+            .map(|python| python.package.as_str())
+            .with_context(|| self.missing_host("python"))
+    }
+
+    /// Return the name of its npm package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it turns on no npm package.
+    pub(crate) fn npm_package(&self) -> Result<&str> {
+        self.typescript
+            .as_deref()
+            .with_context(|| self.missing_host("typescript"))
+    }
+
+    /// Say that the host table `[host]` is missing, which an application
+    /// that imports from this one through that host needs.
+    #[must_use]
+    pub(crate) fn missing_host(&self, host: &str) -> String {
+        format!(
+            "dependency `{}` turns on no {host} package, which this application imports its declarations from; add [{host}] to {}",
+            self.name,
+            self.config_path.display()
+        )
+    }
+
+    /// Return what the generated code of an application that depends on
+    /// this one reads from it, for that application's source fingerprint.
+    #[must_use]
+    pub(crate) fn fingerprint_source(&self) -> String {
+        let mut source = format!("name:{}\n", self.name);
+        for (owner, segments) in &self.owners {
+            let _ = writeln!(source, "namespace:{owner}:{}", segments.join("/"));
+        }
+        if let Some(python) = &self.python {
+            let _ = writeln!(source, "python:{}:{}", python.package, python.distribution);
+        }
+        if let Some(typescript) = &self.typescript {
+            let _ = writeln!(source, "typescript:{typescript}");
+        }
+        source
+    }
+}
+
+/// The Python package of a dependency application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalPython {
+    /// The import package, such as `acme.contracts`.
+    pub(crate) package: String,
+    /// The distribution that its `pyproject.toml` names, which the
+    /// application's `pyproject.toml` must depend on.
+    pub(crate) distribution: String,
+}
+
+/// Return the applications that `config` depends on, directly or through
+/// one another, each once. `selected` are this application's own Cargo
+/// packages, and `stack` holds the `bimetal.toml` of each application on the
+/// way here, this one's last.
+///
+/// # Errors
+///
+/// Returns an error when a dependency is not an application of the same
+/// Cargo workspace, when the dependencies form a cycle, when one is out of
+/// date, or when two applications own the same Cargo package.
+pub(super) fn resolve(
+    config: &Config,
+    metadata: &CargoMetadata,
+    selected: &[&CargoPackage],
+    resolution: Resolution,
+    stack: &mut Vec<PathBuf>,
+) -> Result<Vec<ExternalApplication>> {
+    let mut applications: BTreeMap<PathBuf, ExternalApplication> = BTreeMap::new();
+    for entry in &config.settings.application.dependencies {
+        let path = Config::find(Some(&config.root().join(entry)))?;
+        let dependency = Config::read(&path).with_context(|| {
+            format!(
+                "invalid entry `{entry}` in `dependencies` of {}",
+                config.path.display()
+            )
+        })?;
+        if let Some(start) = stack.iter().position(|path| *path == dependency.path) {
+            let cycle: Vec<String> = stack[start..]
+                .iter()
+                .chain([&dependency.path])
+                .map(|path| path.display().to_string())
+                .collect();
+            bail!(
+                "Bimetal applications depend on each other in a cycle: {}",
+                cycle.join(" -> ")
+            );
+        }
+        let project = Project::resolve(dependency, metadata, resolution, stack)?;
+        check_current(&project)?;
+        for transitive in &project.external_apps {
+            applications.insert(transitive.config_path.clone(), transitive.clone());
+        }
+        let application = external_application(&project)?;
+        applications.insert(application.config_path.clone(), application);
+    }
+
+    let own: BTreeSet<&str> = selected
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    check_owners(applications.values(), &own)?;
+    Ok(applications.into_values().collect())
+}
+
+/// Reject two applications that generate the declarations of one Cargo
+/// package, as a declaration then has two classes. `own` are the Cargo
+/// packages of the application that depends on `applications`.
+fn check_owners<'a>(
+    applications: impl IntoIterator<Item = &'a ExternalApplication>,
+    own: &BTreeSet<&str>,
+) -> Result<()> {
+    let mut claimed: BTreeMap<&CargoPackageId, &str> = BTreeMap::new();
+    for application in applications {
+        for owner in application.owners.keys() {
+            if own.contains(owner.0.as_str()) {
+                bail!(
+                    "Cargo package `{owner}` is a package of this application, and dependency `{}` ({}) generates its declarations too; remove it from `additional_packages` or from that application",
+                    application.name,
+                    application.config_path.display()
+                );
+            }
+            if let Some(other) = claimed.insert(owner, &application.name) {
+                bail!(
+                    "dependencies `{other}` and `{}` both generate the declarations of Cargo package `{owner}`; link it into one of them only",
+                    application.name
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return whether `manifest` is the `Cargo.toml` of a member of the
+/// workspace that `metadata` describes.
+#[must_use]
+pub(super) fn is_member(metadata: &CargoMetadata, manifest: &Path) -> bool {
+    metadata.packages.iter().any(|package| {
+        metadata.workspace_members.contains(&package.id)
+            && paths::canonical(&package.manifest_path).is_ok_and(|path| path == manifest)
+    })
+}
+
+/// Reject a dependency whose generated packages no longer match its
+/// sources, as its `bimetal.toml` would then describe them wrongly.
+fn check_current(project: &Project) -> Result<()> {
+    let config = &project.config;
+    let state = if config.generated.output_fingerprint.is_none() {
+        "has not been built"
+    } else {
+        let sources = checkout::source_fingerprint(project, config, &config.generated.inputs)?;
+        if output::generated_up_to_date(config, &sources)? {
+            return Ok(());
+        }
+        "is out of date"
+    };
+    bail!(
+        "dependency `{}` {state}; run `bimetal build --config {}` first",
+        project.package_name,
+        config.path.display()
+    )
+}
+
+/// Describe the dependency `project` from what its last build recorded.
+fn external_application(project: &Project) -> Result<ExternalApplication> {
+    let config = &project.config;
+    let owners = config
+        .generated
+        .namespaces
+        .iter()
+        .map(|(package, segments)| (CargoPackageId::new(package.clone()), segments.clone()))
+        .collect();
+    let python = project
+        .python
+        .as_ref()
+        .map(|python| {
+            Ok::<_, anyhow::Error>(ExternalPython {
+                package: python.package.clone(),
+                distribution: distribution(&python.project)?,
+            })
+        })
+        .transpose()?;
+    Ok(ExternalApplication {
+        config_path: config.path.clone(),
+        name: project.package_name.clone(),
+        owners,
+        python,
+        typescript: project
+            .typescript
+            .as_ref()
+            .map(|typescript| typescript.package.clone()),
+    })
+}
+
+/// Return the distribution name that the `pyproject.toml` of `project`
+/// declares.
+fn distribution(project: &Path) -> Result<String> {
+    let path = project.join("pyproject.toml");
+    let source =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let manifest: toml::Table =
+        toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))?;
+    manifest
+        .get("project")
+        .and_then(|project| project.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .with_context(|| format!("{} names no `[project] name`", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// Resolve with what Cargo has already downloaded, as the lockfile of
+    /// this repository pins every dependency of the runtime.
+    const RESOLUTION: Resolution = Resolution {
+        locked: false,
+        offline: true,
+    };
+
+    /// Write a Cargo workspace whose members are Bimetal applications, each
+    /// named with the entries of its `[application] dependencies`, and return
+    /// its root.
+    fn workspace(applications: &[(&str, &[&str])]) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = paths::canonical(directory.path()).unwrap();
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let members: Vec<String> = applications
+            .iter()
+            .map(|(name, _)| format!("{name:?}"))
+            .collect();
+        fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[workspace]\nresolver = \"3\"\nmembers = [{}]\n",
+                members.join(", ")
+            ),
+        )
+        .unwrap();
+        fs::copy(repository.join("Cargo.lock"), root.join("Cargo.lock")).unwrap();
+        let runtime = paths::canonical(&repository.join("packages/runtime")).unwrap();
+        for (name, dependencies) in applications {
+            application(&root.join(name), name, dependencies, &runtime);
+        }
+        (directory, root)
+    }
+
+    /// Write the Bimetal application `name` in `directory`.
+    fn application(directory: &Path, name: &str, dependencies: &[&str], runtime: &Path) {
+        fs::create_dir_all(directory.join("src")).unwrap();
+        fs::write(directory.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            directory.join("Cargo.toml"),
+            format!(
+                "[package]\nname = {name:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {:?} }}\n",
+                runtime.display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            directory.join("bimetal.toml"),
+            format!("[application]\ndependencies = {dependencies:?}\n\n[python]\n"),
+        )
+        .unwrap();
+    }
+
+    /// Return why the application in `directory` cannot be read.
+    fn error(directory: &Path) -> String {
+        let error = Project::read(&directory.join("bimetal.toml"), RESOLUTION)
+            .expect_err("the application cannot be read");
+        format!("{error:#}")
+    }
+
+    /// Return a dependency that generates the declarations of `owners`.
+    fn dependency(name: &str, owners: &[&str]) -> ExternalApplication {
+        ExternalApplication {
+            config_path: PathBuf::from(format!("{name}/bimetal.toml")),
+            name: name.to_owned(),
+            owners: owners
+                .iter()
+                .map(|owner| (CargoPackageId::new((*owner).to_owned()), Vec::new()))
+                .collect(),
+            python: None,
+            typescript: None,
+        }
+    }
+
+    #[test]
+    fn a_dependency_builds_first() {
+        let (_directory, root) = workspace(&[("orders", &["../money"]), ("money", &[])]);
+        let error = error(&root.join("orders"));
+        assert!(
+            error.contains("dependency `money` has not been built"),
+            "{error}"
+        );
+        assert!(error.contains("run `bimetal build --config"), "{error}");
+    }
+
+    #[test]
+    fn applications_do_not_depend_on_each_other_in_a_cycle() {
+        let (_directory, root) = workspace(&[("orders", &["../money"]), ("money", &["../orders"])]);
+        let error = error(&root.join("orders"));
+        assert!(error.contains("depend on each other in a cycle"), "{error}");
+    }
+
+    #[test]
+    fn a_dependency_is_an_application_of_the_same_workspace() {
+        let (_directory, root) = workspace(&[("orders", &["../elsewhere"])]);
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/runtime");
+        application(&root.join("elsewhere"), "elsewhere", &[], &runtime);
+        let error = error(&root.join("orders"));
+        assert!(
+            error.contains("can depend only on applications of its own workspace"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn one_application_generates_the_declarations_of_a_package() {
+        let money = dependency("money", &["money"]);
+        let tax = dependency("tax", &["tax", "money"]);
+        let error = check_owners([&money, &tax], &BTreeSet::from(["orders"])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("dependencies `money` and `tax` both generate the declarations of Cargo package `money`"),
+            "{error}"
+        );
+        let error = check_owners([&money], &BTreeSet::from(["orders", "money"])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("`money` is a package of this application"),
+            "{error}"
+        );
+        check_owners(
+            [&money, &dependency("tax", &["tax"])],
+            &BTreeSet::from(["orders"]),
+        )
+        .expect("each package has one application");
+    }
+}

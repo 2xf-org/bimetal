@@ -114,10 +114,12 @@ impl GeneratedPlan {
         hosts: &[&HostPackage],
         sources: &Sources,
         dependencies: &HostDependencies,
+        namespaces: &BTreeMap<String, Vec<String>>,
     ) -> Result<Self> {
         let mut ownership = GeneratedState {
             source_fingerprint: sources.fingerprint.clone(),
             inputs: sources.inputs.clone(),
+            namespaces: namespaces.clone(),
             ..GeneratedState::default()
         };
         let mut files = BTreeMap::new();
@@ -157,10 +159,11 @@ pub(crate) fn reconcile_generated_files(
     hosts: &[&HostPackage],
     sources: &Sources,
     dependencies: &HostDependencies,
+    namespaces: &BTreeMap<String, Vec<String>>,
     config: &Config,
 ) -> Result<GeneratedState> {
     let root = config.root();
-    let plan = GeneratedPlan::read(stage, root, hosts, sources, dependencies)?;
+    let plan = GeneratedPlan::read(stage, root, hosts, sources, dependencies, namespaces)?;
     // Previous files are where their records say, so a project that moved
     // leaves its old files behind as stale.
     let previous = owned_files(root, &config.generated)?;
@@ -272,10 +275,11 @@ pub(crate) fn check_generated_files(
     hosts: &[&HostPackage],
     sources: &Sources,
     dependencies: &HostDependencies,
+    namespaces: &BTreeMap<String, Vec<String>>,
     config: &Config,
 ) -> Result<()> {
     let root = config.root();
-    let plan = GeneratedPlan::read(stage, root, hosts, sources, dependencies)?;
+    let plan = GeneratedPlan::read(stage, root, hosts, sources, dependencies, namespaces)?;
     let name = |path: &Path| paths::portable_relative(root, path);
     let mut out_of_sync = OutOfSync::default();
     for (destination, file) in &plan.files {
@@ -589,6 +593,7 @@ mod tests {
             &hosts,
             &sources(),
             &HostDependencies::default(),
+            &BTreeMap::new(),
             &config(root),
         )
         .map(drop)
@@ -609,6 +614,7 @@ mod tests {
             &hosts,
             &sources(),
             &HostDependencies::default(),
+            &BTreeMap::new(),
             &config(root),
         )
     }
@@ -753,6 +759,7 @@ mod tests {
             &[&python, &typescript],
             &sources(),
             &HostDependencies::default(),
+            &BTreeMap::new(),
         )
         .unwrap();
 
