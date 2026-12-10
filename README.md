@@ -4,6 +4,8 @@ Compile your Rust code into typed Python (`.abi3`) or TypeScript (`.wasm`/`.node
 
 [Tutorial](docs/tutorial.md) · [Documentation](docs/README.md) · [White paper](docs/paper/bimetal.pdf) · [Examples](#examples)
 
+https://github.com/user-attachments/assets/df8afc06-ef77-4254-80b6-0167a350356e
+
 ## How it works
 
 Write your API in Rust and mark what Python and TypeScript may call. `bimetal build` turns it into a typed Python package and a typed npm package. The Python package runs your Rust as a native extension. The npm package runs it as WebAssembly, in Node.js and browsers, or as a native Node.js addon.

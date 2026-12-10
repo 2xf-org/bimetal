@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <title>How Bimetal works</title>
+    <style>
+      /* The paper and ink of the 2xf.design OG card. Every other colour is a design token. */
+      :root {
+        --paper: #0f0f0f;
+        --ink: #f5f5f5;
+        --line: var(--ff-color-border-strong);
+        --quiet: var(--ff-color-text-tertiary);
+        --good: var(--ff-color-success);
+        --warn: var(--ff-color-warning);
+      }
+      html,
+      body {
+        margin: 0;
+        background: var(--paper);
+        overflow: hidden;
+      }
+      #stage {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--paper);
+        color: var(--ink);
+        font-family: var(--ff-font-sans);
+        transform-origin: 0 0;
+      }
+      #stage *,
+      #stage *::after {
+        box-sizing: border-box;
+      }
+      #stage div,
+      #stage svg {
+        position: absolute;
+      }
+      .layer {
+        inset: 0;
+      }
+
+      /* The OG card's dots and vignette, on a 40 px grid so every dot sits on whole pixels. */
+      .dots {
+        background-image: radial-gradient(rgba(245, 245, 245, 0.12) 2px, transparent 2.5px);
+        background-size: 40px 40px;
+      }
+      .dots::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: radial-gradient(ellipse 70% 80% at 50% 50%, transparent 30%, var(--paper) 85%);
+      }
+      .hero {
+        display: grid;
+        place-items: center;
+      }
+      #stage .name {
+        position: static;
+        display: flex;
+        align-items: center;
+        gap: 56px;
+        font-size: 320px;
+        font-weight: 620;
+        letter-spacing: -0.04em;
+        line-height: 1;
+      }
+      #stage .name svg,
+      #stage .brand svg {
+        position: static;
+        fill: var(--ink);
+      }
+      .name svg {
+        height: 272px;
+      }
+      /* The name at an eighth of its size, where the title comes to rest. */
+      #stage .brand {
+        left: 120px;
+        top: 64px;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 40px;
+        font-weight: 620;
+        letter-spacing: -0.04em;
+        line-height: 1;
+      }
+      .brand svg {
+        height: 34px;
+      }
+      .line {
+        left: 0;
+        right: 0;
+        text-align: center;
+      }
+      .pitch {
+        top: 744px;
+        font-size: 40px;
+        font-weight: 500;
+        letter-spacing: -0.01em;
+      }
+      .link {
+        top: 824px;
+        font-family: var(--ff-font-mono);
+        font-size: 26px;
+        color: var(--quiet);
+      }
+
+      .head,
+      .sub {
+        left: 120px;
+        white-space: nowrap;
+      }
+      .head {
+        top: 848px;
+        font-size: 64px;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+        line-height: 72px;
+      }
+      .sub {
+        top: 936px;
+        font-size: 32px;
+        line-height: 40px;
+        color: var(--ff-color-text-secondary);
+      }
+
+      .mono {
+        font-family: var(--ff-font-mono);
+        font-size: 22px;
+        line-height: 24px;
+        white-space: nowrap;
+      }
+
+      /* Colour as the design system uses it: structure is grey and ink, and a colour says one
+         thing, what a call or a check answered. An answer colours the line it came back on and
+         the package it reached. */
+      .ask {
+        --hue: var(--ink);
+      }
+      .good {
+        --hue: var(--good);
+        --hue-tint: var(--ff-color-success-subtle);
+      }
+      .warn {
+        --hue: var(--warn);
+        --hue-tint: var(--ff-color-warning-subtle);
+      }
+      .tag {
+        width: 240px;
+        text-align: center;
+        font-size: 22px;
+        color: var(--hue, var(--ink));
+      }
+      .label {
+        color: var(--quiet);
+      }
+
+      svg.wires {
+        inset: 0;
+        width: 1920px;
+        height: 1080px;
+        fill: none;
+        stroke: var(--line);
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .wires path {
+        stroke: var(--hue, var(--line));
+      }
+
+      .panel {
+        border: 2px solid var(--ff-color-border);
+        border-radius: calc(var(--ff-radius-md) * 2);
+      }
+      .legend {
+        padding: 0 16px;
+        background: var(--paper);
+      }
+
+      /* The Rust, line by line. A mark is drawn the way the film draws what it exports: filled
+         with ink. */
+      .code {
+        font-family: var(--ff-font-mono);
+        font-size: 20px;
+        line-height: 36px;
+        white-space: pre;
+      }
+      /* Syntax takes the design system's code colours: keywords, strings, numbers and the names
+         of functions each have one, punctuation is grey, and every other name is ink. */
+      .code,
+      .call {
+        color: var(--ink);
+      }
+      .code .k {
+        color: var(--ff-color-code-keyword);
+      }
+      .code .s {
+        color: var(--ff-color-code-string);
+      }
+      .code .n {
+        color: var(--ff-color-code-number);
+      }
+      .code .f {
+        color: var(--ff-color-code-function);
+      }
+      .code .p {
+        color: var(--ff-color-code-punctuation);
+      }
+      .row-light {
+        height: 36px;
+        border-radius: calc(var(--ff-radius-sm) * 2);
+        background: rgba(245, 245, 245, 0.08);
+      }
+      .chip {
+        height: 32px;
+        padding: 0 6px;
+        border-radius: calc(var(--ff-radius-sm) * 1.5);
+        background: var(--ink);
+        color: var(--paper);
+        font-family: var(--ff-font-mono);
+        font-size: 20px;
+        line-height: 32px;
+        white-space: pre;
+      }
+
+      .contract,
+      .host {
+        border: 2px solid var(--ink);
+        border-radius: calc(var(--ff-radius-md) * 2);
+        background: var(--paper);
+      }
+      .entry {
+        display: flex;
+        justify-content: space-between;
+        font-family: var(--ff-font-mono);
+        font-size: 20px;
+        line-height: 40px;
+        white-space: pre;
+      }
+      #stage .entry span {
+        color: var(--quiet);
+      }
+
+      .host {
+        height: 112px;
+      }
+      /* A host while an answer is on it: tinted, with the answer's colour round it. */
+      #stage .host > .tint {
+        inset: -2px;
+        border: 2px solid var(--hue);
+        border-radius: inherit;
+        background: var(--hue-tint);
+      }
+      .title {
+        font-size: 28px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+        line-height: 36px;
+        white-space: nowrap;
+      }
+      .detail {
+        font-family: var(--ff-font-mono);
+        font-size: 20px;
+        line-height: 28px;
+        white-space: nowrap;
+      }
+      .file {
+        color: var(--quiet);
+      }
+      .answer {
+        font-size: 18px;
+        color: var(--hue);
+      }
+
+      .ways {
+        left: 240px;
+        top: 248px;
+        width: 1440px;
+      }
+      .way {
+        left: 0;
+        width: 1440px;
+        height: 112px;
+      }
+      #stage .way .word {
+        left: 0;
+        width: 560px;
+        text-align: right;
+        font-size: 80px;
+        font-weight: 600;
+        letter-spacing: -0.03em;
+        line-height: 112px;
+      }
+      #stage .way .how {
+        left: 624px;
+        font-size: 44px;
+        line-height: 112px;
+        color: var(--ff-color-text-secondary);
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <script type="module">
+      // One timeline. Every element has one animation per property that spans the whole film, so
+      // `seek` can put the page at any frame for a capture.
+      import { BEAT, IN_OUT, LENGTH, at } from "./cues.mjs";
+
+      const params = new URLSearchParams(location.search);
+      const design = params.get("design") ?? "../../../design";
+
+      const sheet = document.createElement("link");
+      sheet.rel = "stylesheet";
+      sheet.href = `${design}/src/styles/index.css`;
+      await new Promise((loaded, failed) => {
+        sheet.onload = loaded;
+        sheet.onerror = () => failed(new Error(`no design system at ${sheet.href}`));
+        document.head.append(sheet);
+      });
+      const logo = await mark(design);
+      await Promise.all(
+        ['620 320px "2xf"', '600 64px "2xf"', '600 32px "2xf Mono"', '400 20px "2xf Mono"'].map((font) =>
+          document.fonts.load(font),
+        ),
+      );
+      await document.fonts.ready;
+
+      // The mark, drawn from the paths in the design system's own source.
+      async function mark(root) {
+        const source = await (await fetch(`${root}/src/brand/mark.ts`)).text();
+        const text = (name) => source.match(new RegExp(`${name}\\s*=\\s*"([^"]+)"`))[1];
+        const florin = text("FLORIN");
+        const bar = source.match(/bar:\s*"([^"]+)"/)[1];
+        const step = source.match(/MARK_STEP\s*=\s*([\d.]+)/)[1];
+        return `<svg viewBox="${text("MARK_VIEW_BOX")}" aria-hidden="true">
+          <g transform="translate(-4.5 48.832031) scale(1 -1)">
+            <path d="${florin}" /><path d="${florin}" transform="translate(${step})" /><path d="${bar}" />
+          </g></svg>`;
+      }
+
+      const token = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      const EASE = {
+        enter: token("--ff-ease-enter"),
+        exit: token("--ff-ease-exit"),
+        move: `cubic-bezier(${IN_OUT})`,
+      };
+
+      const stage = document.getElementById("stage");
+      const animations = [];
+
+      function add(parent, classes, html = "", box = {}) {
+        const element = document.createElement("div");
+        element.className = classes;
+        element.innerHTML = html;
+        for (const [side, value] of Object.entries(box)) element.style[side] = `${value}px`;
+        parent.append(element);
+        return element;
+      }
+
+      // Keyframes as [seconds, value, easing to the next]. The first value holds before its time,
+      // and the last after its time.
+      function track(element, property, frames) {
+        const keys = [{ offset: 0, [property]: frames[0][1] }];
+        for (const [time, value, easing] of frames) {
+          const offset = Math.min(1, Math.max(0, time / LENGTH));
+          keys.push({ offset, [property]: value, easing: easing ?? "linear" });
+        }
+        keys.push({ offset: 1, [property]: frames.at(-1)[1] });
+        animations.push(element.animate(keys, { duration: LENGTH * 1000, fill: "both" }));
+      }
+
+      function shown(element, from, until, fade = 0.3) {
+        const frames = [
+          [from, 0, EASE.enter],
+          [from + fade, 1],
+        ];
+        if (until !== undefined) frames.push([until, 1, EASE.exit], [until + 0.2, 0]);
+        track(element, "opacity", frames);
+      }
+      function rise(element, from) {
+        track(element, "translate", [
+          [from, "0 16px", EASE.enter],
+          [from + 0.5, "0 0"],
+        ]);
+      }
+      const END = at.end - 0.4;
+      const CLEAR = at.scenes[6];
+
+      // The dots and vignette stay for the whole film, quieter behind the diagram.
+      const dots = add(stage, "layer dots");
+      track(dots, "opacity", [
+        [at.move, 1, EASE.move],
+        [at.move + BEAT, 0.6],
+        [END, 0.6, EASE.move],
+        [at.end + 0.2, 1],
+      ]);
+
+      // The title is the OG card. Its name shrinks into the corner and stays as the brand.
+      const hero = add(stage, "layer hero", `<div class="name">${logo}<span>bimetal</span></div>`);
+      const brand = add(stage, "brand", `${logo}<span>bimetal</span>`);
+      {
+        const name = hero.firstElementChild;
+        const [from, to] = [name.getBoundingClientRect(), brand.getBoundingClientRect()];
+        const x = to.left + to.width / 2 - (from.left + from.width / 2);
+        const y = to.top + to.height / 2 - (from.top + from.height / 2);
+        const landed = at.move + BEAT;
+        track(name, "translate", [
+          [at.move, "0 0", EASE.move],
+          [landed, `${x}px ${y}px`],
+        ]);
+        track(name, "scale", [
+          [at.move, "1", EASE.move],
+          [landed, "0.125"],
+        ]);
+        track(hero, "opacity", [
+          [landed, 1],
+          [landed + 0.1, 0],
+        ]);
+        track(brand, "opacity", [
+          [landed, 0],
+          [landed + 0.1, 1],
+          [END, 1, EASE.exit],
+          [END + 0.2, 0],
+        ]);
+      }
+
+      // Everything the diagram draws, so the last scene can clear it as one.
+      const diagram = add(stage, "layer");
+      track(diagram, "opacity", [
+        [CLEAR, 1, EASE.exit],
+        [CLEAR + 0.3, 0],
+      ]);
+      const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      wires.setAttribute("class", "wires");
+      wires.setAttribute("viewBox", "0 0 1920 1080");
+      diagram.append(wires);
+
+      function draw(path, kind = "") {
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        line.setAttribute("d", path);
+        line.setAttribute("class", kind);
+        wires.append(line);
+        return line;
+      }
+      // A line that draws itself from its first point, and leaves at `until`.
+      function wire(path, from, drawn, until, kind = "") {
+        const line = draw(path, kind);
+        line.setAttribute("pathLength", "1");
+        line.setAttribute("stroke-dasharray", "1");
+        track(line, "strokeDashoffset", [
+          [from, 1, EASE.move],
+          [drawn, 0],
+        ]);
+        const frames = [
+          [from - 0.01, 0],
+          [from, 1],
+        ];
+        if (until !== undefined) frames.push([until, 1, EASE.exit], [until + 0.2, 0]);
+        track(line, "opacity", frames);
+        return line;
+      }
+      // A curve between two points that leaves and arrives going down, or going across.
+      function fall([x1, y1], [x2, y2]) {
+        const bend = (y2 - y1) / 2;
+        return `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}`;
+      }
+      function run([x1, y1], [x2, y2]) {
+        const bend = (x2 - x1) / 2;
+        return `M${x1} ${y1}C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2} ${y2}`;
+      }
+      // Straight legs through `points`, with each corner rounded.
+      function route(points, radius = 28) {
+        const toward = ([x, y], [x2, y2]) => {
+          const length = Math.hypot(x2 - x, y2 - y);
+          return [x + ((x2 - x) / length) * radius, y + ((y2 - y) / length) * radius];
+        };
+        let path = `M${points[0].join(" ")}`;
+        for (let index = 1; index < points.length - 1; index++) {
+          const corner = points[index];
+          const [before, after] = [toward(corner, points[index - 1]), toward(corner, points[index + 1])];
+          path += `L${before.join(" ")}Q${corner.join(" ")} ${after.join(" ")}`;
+        }
+        return `${path}L${points.at(-1).join(" ")}`;
+      }
+
+      // Something arrives by fading in a little under its size, and nothing bounces.
+      function arrive(element, from, until) {
+        shown(element, from, until);
+        track(element, "scale", [
+          [from, "0.96", EASE.enter],
+          [from + 0.3, "1"],
+        ]);
+      }
+
+      // A scene's caption. Its second line follows a beat and a half after the first.
+      function caption(scene, head, sub) {
+        for (const [classes, text, from] of [
+          ["head", head, at.scenes[scene]],
+          ["sub", sub, at.scenes[scene] + 1.5 * BEAT],
+        ]) {
+          const line = add(stage, classes, text);
+          shown(line, from, at.leave[scene]);
+          rise(line, from);
+        }
+      }
+      const beats = (count) => count * BEAT;
+
+
+      // The Rust: the README's account, with its bodies folded away.
+      const RUST = [
+        `#[derive(thiserror::Error, <m>bimetal::Error</m>)]`,
+        `pub enum AccountError {`,
+        `    #[error("insufficient funds")]`,
+        `    InsufficientFunds,`,
+        `}`,
+        ``,
+        `<m>#[bimetal::export]</m>`,
+        `impl Account {`,
+        `    pub fn deposit(&mut self, amount: u32) { … }`,
+        `    pub fn withdraw(&mut self, amount: u32)`,
+        `        -> Result<(), AccountError> { … }`,
+        `    pub fn balance(&self) -> u32 { … }`,
+        `}`,
+      ];
+      // A line of code as coloured spans. A name is a function's after `fn`, or just before `(`.
+      const KEYWORDS = new Set(["pub", "enum", "impl", "fn", "mut", "self", "struct"]);
+      const TOKEN = /("[^"]*")|(\d+)|([A-Za-z_]\w*)|(->|::|[#\[\](){}<>,;:&.…])|(\s+)/g;
+      function highlight(text) {
+        let html = "";
+        let previous = "";
+        for (const found of text.matchAll(TOKEN)) {
+          const [whole, string, number, name, mark] = found;
+          const next = text[found.index + whole.length];
+          let kind = "";
+          if (string) kind = "s";
+          else if (number) kind = "n";
+          else if (name && KEYWORDS.has(name)) kind = "k";
+          else if (name && (previous === "fn" || next === "(")) kind = "f";
+          else if (mark) kind = "p";
+          html += kind ? `<span class="${kind}">${whole}</span>` : whole;
+          if (whole.trim()) previous = whole;
+        }
+        return html;
+      }
+      const LINE = 36;
+      const CODE = { left: 120, top: 200, width: 640 };
+      const lineTop = (index) => CODE.top + 32 + index * LINE;
+      const lineMiddle = (index) => lineTop(index) + LINE / 2;
+      const CODE_RIGHT = CODE.left + CODE.width;
+      const WITHDRAW = 9;
+      const BALANCE = 11;
+
+      const code = add(diagram, "panel", "", { ...CODE, height: 64 + RUST.length * LINE });
+      arrive(code, at.code);
+      shown(add(diagram, "mono label legend", "src/lib.rs", { left: CODE.left + 24, top: CODE.top - 12 }), at.code);
+
+      // A line lit while something happens on it.
+      function light(index, from, until) {
+        const row = add(diagram, "row-light", "", { left: CODE.left + 16, top: lineTop(index), width: CODE.width - 32 });
+        shown(row, from, until, 0.2);
+      }
+
+      const lines = [];
+      const marks = [];
+      for (const [index, text] of RUST.entries()) {
+        const line = add(diagram, "code", highlight(text.replace(/<\/?m>/g, "")), { left: CODE.left + 32, top: lineTop(index) });
+        shown(line, at.lines[index]);
+        lines.push(line);
+        // Where a mark sits on its line, measured from the text before it.
+        const found = text.match(/^(.*)<m>(.*)<\/m>/);
+        if (found) {
+          const probe = add(diagram, "code", found[1], { left: 0, top: 0 });
+          const offset = probe.getBoundingClientRect().width;
+          probe.remove();
+          marks.push({ index, offset, text: found[2] });
+        }
+      }
+      for (const [number, { index, offset, text }] of marks.entries()) {
+        const chip = add(diagram, "chip", text, { left: CODE.left + 32 + offset - 6, top: lineTop(index) + 2 });
+        const from = number === 0 ? at.markError : at.markExport;
+        shown(chip, from, CLEAR, 0.2);
+        track(chip, "scale", [
+          [from, "0.96", EASE.enter],
+          [from + 0.3, "1"],
+        ]);
+      }
+
+      // The contract: what the compiled crate says it exports.
+      const CONTRACT = { left: 820, top: 320, width: 360 };
+      const ENTRIES = [
+        ["Account", "class", 0],
+        ["deposit", "method", 1],
+        ["withdraw", "method", 1],
+        ["balance", "method", 1],
+        ["AccountError", "error", 0],
+        ["insufficient_funds", "code", 1],
+      ];
+      const CONTRACT_HEIGHT = 48 + ENTRIES.length * 40;
+      const CONTRACT_MIDDLE = CONTRACT.top + CONTRACT_HEIGHT / 2;
+      const CONTRACT_RIGHT = CONTRACT.left + CONTRACT.width;
+      const contract = add(diagram, "contract", "", { ...CONTRACT, height: CONTRACT_HEIGHT });
+      arrive(contract, at.contract);
+      shown(add(diagram, "mono label legend", "contract", { left: CONTRACT.left + 24, top: CONTRACT.top - 12 }), at.contract);
+      const entries = ENTRIES.map(([name, kind, indent], index) => {
+        const entry = add(diagram, "entry", `${name}<span>${kind}</span>`, {
+          left: CONTRACT.left + 24 + indent * 24,
+          top: CONTRACT.top + 24 + index * 40,
+          width: CONTRACT.width - 48 - indent * 24,
+        });
+        shown(entry, at.rows[index]);
+        rise(entry, at.rows[index]);
+        return entry;
+      });
+      // Bimetal builds the crate, loads it, and asks it what it exports.
+      const behind = [wire(run([CODE_RIGHT, CONTRACT_MIDDLE], [CONTRACT.left, CONTRACT_MIDDLE]), at.compile, at.contract)];
+
+      // A package for each host.
+      const LANE = 288;
+      const HOSTS = { left: 1280, width: 520, tops: [LANE - 56, 384, 536] };
+      const PACKAGES = [
+        ["Python extension", "bank/native.abi3.so"],
+        ["Wasm module", "bank/native/native_bg.wasm"],
+        ["Node.js addon", "bank/native/native.node"],
+      ];
+      const hosts = PACKAGES.map(([name, file], index) => {
+        const top = HOSTS.tops[index];
+        const from = [CONTRACT_RIGHT, CONTRACT_MIDDLE + (index - 1) * 64];
+        behind.push(wire(run(from, [HOSTS.left, top + 56]), at.fan, at.hosts[index]));
+        const host = add(diagram, "host", "", { left: HOSTS.left, top, width: HOSTS.width });
+        arrive(host, at.hosts[index]);
+        add(host, "title", name, { left: 24, top: 18 });
+        const detail = add(host, "detail file", file, { left: 24, top: 62 });
+        return { host, detail, top };
+      });
+
+      // While an answer is on a host, the host is tinted with it, and the answer reads on its right.
+      function answer(host, kind, word, from, until) {
+        const tint = add(host.host, `tint ${kind}`);
+        host.host.prepend(tint);
+        shown(tint, from - 0.1, until, 0.2);
+        const said = add(host.host, `detail answer ${kind}`, word, { right: 24, top: 22 });
+        shown(said, from, until, 0.2);
+        rise(said, from);
+      }
+      // A call goes from a host along one lane above the contract, and down to the line it runs.
+      function call(index, line, text, kind, word, cue, until) {
+        const host = hosts[index];
+        const y = host.top + 56;
+        const points = [[HOSTS.left, y]];
+        if (y !== LANE) points.push([1230, y], [1230, LANE]);
+        points.push(
+          [790, LANE],
+          [790, lineMiddle(line)],
+          [CODE_RIGHT, lineMiddle(line)],
+        );
+        wire(route(points, 20), cue.send, cue.land, until, "ask");
+        light(line, cue.land, until);
+        wire(route(points.toReversed(), 20), cue.land + beats(0.25), cue.answered, until, kind);
+        answer(host, kind, word, cue.answered, until);
+        // The call shows where the file's name was.
+        const said = add(host.host, "detail code", highlight(text), { left: 24, top: 62 });
+        shown(said, cue.send - 0.3, until, 0.2);
+      }
+
+      // 0. One Rust API.
+      caption(
+        0,
+        "Bimetal compiles one Rust API into typed packages.",
+        "Python and TypeScript call the same Rust, with the same types and errors.",
+      );
+
+      // 1. The marks.
+      caption(
+        1,
+        "You mark what Python and TypeScript may call.",
+        "Everything you leave unmarked stays private to Rust.",
+      );
+
+      // 2. The contract.
+      caption(
+        2,
+        "Bimetal reads the API from your compiled crate.",
+        "It builds the crate, loads it and asks for its contract, so it sees what the compiler saw.",
+      );
+
+      // 3. The packages.
+      caption(
+        3,
+        "Then bimetal build writes a typed package for each host.",
+        "Python runs the Rust as a native extension, and TypeScript as Wasm or a Node.js addon.",
+      );
+
+      // 4. Calls. The contract steps back while they cross over it.
+      caption(
+        4,
+        "A call crosses into the Rust and back.",
+        "An error comes back as its own class, with the same code in every package.",
+      );
+      for (const quiet of [contract, ...entries]) {
+        track(quiet, "filter", [
+          [at.scenes[4], "opacity(1)", EASE.move],
+          [at.scenes[4] + 0.4, "opacity(0.35)"],
+          [at.leave[4], "opacity(0.35)", EASE.move],
+          [at.leave[4] + 0.4, "opacity(1)"],
+        ]);
+      }
+      // The lines into the contract and the packages leave while the calls run, so a call's line
+      // is the only one that meets a package.
+      for (const line of behind) {
+        track(line, "strokeOpacity", [
+          [at.scenes[4], 1, EASE.exit],
+          [at.scenes[4] + 0.3, 0],
+          [at.leave[4], 0, EASE.enter],
+          [at.leave[4] + 0.4, 1],
+        ]);
+      }
+      {
+        const [first, second, third] = at.calls;
+        // The file's name gives way to the calls, and comes back after them.
+        for (const [host, from] of [
+          [hosts[0], first.send],
+          [hosts[1], third.send],
+        ]) {
+          track(host.detail, "opacity", [
+            [from - 0.3, 1, EASE.exit],
+            [from - 0.1, 0],
+            [at.leave[4] + 0.2, 0, EASE.enter],
+            [at.leave[4] + 0.5, 1],
+          ]);
+        }
+        call(0, BALANCE, "account.balance()", "good", "70", first, second.send - 0.4);
+        call(0, WITHDRAW, "account.withdraw(500)", "warn", "insufficient_funds", second, at.leave[4]);
+        call(1, WITHDRAW, "account.withdraw(500)", "warn", "insufficient_funds", third, at.leave[4]);
+      }
+
+      // 5. The check.
+      caption(
+        5,
+        "You commit the generated files, and bimetal check guards them.",
+        "When the Rust changes and the files don't, the check fails in CI.",
+      );
+      {
+        // balance comes to return a u64, and its line says so.
+        const before = lines[BALANCE];
+        const after = add(diagram, "code", highlight(RUST[BALANCE].replace("u32", "u64")), {
+          left: CODE.left + 32,
+          top: lineTop(BALANCE),
+        });
+        track(before, "opacity", [
+          [at.lines[BALANCE], 0, EASE.enter],
+          [at.lines[BALANCE] + 0.3, 1],
+          [at.edit, 1, EASE.exit],
+          [at.edit + 0.2, 0],
+        ]);
+        shown(after, at.edit + 0.1, undefined, 0.2);
+        light(BALANCE, at.edit, at.matched);
+
+        const over = HOSTS.left + HOSTS.width / 2;
+        const asked = add(diagram, "mono tag", "bimetal check", { left: over - 120, top: 184 });
+        shown(asked, at.check, at.build - 0.2, 0.2);
+        rise(asked, at.check);
+        const built = add(diagram, "mono tag", "bimetal build", { left: over - 120, top: 184 });
+        shown(built, at.build, CLEAR, 0.2);
+        rise(built, at.build);
+        for (const host of hosts) {
+          answer(host, "warn", "out of date", at.stale, at.build);
+          answer(host, "good", "matches", at.matched, CLEAR);
+        }
+      }
+
+      // 6. How values cross, in place of the diagram.
+      caption(
+        6,
+        "Each kind of value crosses its own way.",
+        "Arrow crosses into Python with no copy, and into JavaScript with one.",
+      );
+      const ways = add(stage, "ways");
+      for (const [index, [word, how]] of [
+        ["Models", "converted field by field"],
+        ["Bytes", "copied once each way"],
+        ["Arrow", "shared without a copy"],
+      ].entries()) {
+        const way = add(ways, "way", `<div class="word">${word}</div><div class="how">${how}</div>`, { top: index * 144 });
+        shown(way, at.ways[index], END);
+        rise(way, at.ways[index]);
+      }
+
+      // The end card: the title again, with where to find it.
+      const end = add(
+        stage,
+        "layer hero",
+        `<div class="name">${logo}<span>bimetal</span></div>
+         <div class="line pitch">One Rust API for Python, Node.js and the browser.</div>
+         <div class="line mono link">github.com/2xf-org/bimetal</div>`,
+      );
+      shown(end, at.end, undefined, 0.5);
+      const [, pitch, link] = end.children;
+      for (const [line, from] of [
+        [pitch, at.end + beats(1)],
+        [link, at.end + beats(1.5)],
+      ]) {
+        shown(line, from);
+        rise(line, from);
+      }
+
+      // A capture pauses the film and asks for each frame; a visitor watches it loop.
+      window.film = {
+        length: LENGTH,
+        seek(seconds) {
+          for (const animation of animations) animation.currentTime = seconds * 1000;
+        },
+      };
+      if (params.has("capture")) {
+        for (const animation of animations) animation.pause();
+        window.film.seek(0);
+      } else {
+        const fit = () => {
+          stage.style.scale = String(Math.min(innerWidth / 1920, innerHeight / 1080));
+        };
+        addEventListener("resize", fit);
+        fit();
+        for (const animation of animations) animation.effect.updateTiming({ iterations: Infinity });
+      }
+      document.documentElement.dataset.ready = "true";
+    </script>
+  </body>
+</html>
