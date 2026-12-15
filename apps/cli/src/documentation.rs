@@ -7,6 +7,7 @@
 //! wraps the comments of both. A paragraph's lines are joined first, so that
 //! each comment wraps it once, at its own width.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use bimetal_ir::{CallableDef, TypeRef};
@@ -129,39 +130,40 @@ impl Documentation {
         };
         let source = reflow(source);
 
-        let mut description = Vec::new();
-        let mut notes = Vec::new();
-        let mut arguments = Vec::new();
-        let mut returns = Vec::new();
-        let mut errors = Vec::new();
-        let mut examples = Vec::new();
+        let mut description: Vec<Cow<'_, str>> = Vec::new();
+        let mut notes: Vec<Cow<'_, str>> = Vec::new();
+        let mut arguments: Vec<Cow<'_, str>> = Vec::new();
+        let mut returns: Vec<Cow<'_, str>> = Vec::new();
+        let mut errors: Vec<Cow<'_, str>> = Vec::new();
+        let mut examples: Vec<Cow<'_, str>> = Vec::new();
         let mut section = Section::Description;
 
         for line in source.lines() {
             if let Some((next, unknown_heading)) = section_heading(line) {
                 section = next;
                 if let Some(heading) = unknown_heading {
-                    notes.push(format!("{heading}:"));
+                    notes.push(Cow::Owned(format!("{heading}:")));
                 }
                 continue;
             }
+            let borrowed = Cow::Borrowed(line);
             match section {
-                Section::Description => description.push(line.to_owned()),
-                Section::Notes => notes.push(line.to_owned()),
-                Section::Arguments => arguments.push(line.to_owned()),
-                Section::Returns => returns.push(line.to_owned()),
-                Section::Errors => errors.push(line.to_owned()),
-                Section::Examples => examples.push(line.to_owned()),
+                Section::Description => description.push(borrowed),
+                Section::Notes => notes.push(borrowed),
+                Section::Arguments => arguments.push(borrowed),
+                Section::Returns => returns.push(borrowed),
+                Section::Errors => errors.push(borrowed),
+                Section::Examples => examples.push(borrowed),
             }
         }
 
         let (summary, trailing_description) = split_summary(&description);
-        append_block(&mut notes, &trailing_description);
+        append_block(&mut notes, trailing_description);
         let (parameters, unmatched_arguments) = parse_arguments(&arguments);
         append_block(&mut notes, &unmatched_arguments);
 
         Self {
-            summary: normalize_block(&summary),
+            summary: normalize_block(summary),
             notes: normalize_block(&notes),
             parameters,
             returns: normalize_block(&returns),
@@ -184,7 +186,7 @@ enum Section {
 
 /// Recognize conventional Rustdoc headings and Google-style section labels.
 #[must_use]
-fn section_heading(line: &str) -> Option<(Section, Option<String>)> {
+fn section_heading(line: &str) -> Option<(Section, Option<&str>)> {
     let trimmed = line.trim();
     let (heading, markdown) = if trimmed.starts_with('#') {
         (trimmed.trim_start_matches('#').trim(), true)
@@ -193,41 +195,59 @@ fn section_heading(line: &str) -> Option<(Section, Option<String>)> {
     } else {
         return None;
     };
-    let normalized = heading.to_ascii_lowercase();
-    let section = match normalized.as_str() {
-        "arguments" | "args" | "parameters" | "params" => Section::Arguments,
-        "returns" | "return" | "return value" => Section::Returns,
-        "errors" | "raises" | "throws" => Section::Errors,
-        "notes" | "note" | "remarks" => Section::Notes,
-        "examples" | "example" => Section::Examples,
-        _ if markdown => return Some((Section::Notes, Some(heading.to_owned()))),
-        _ => return None,
+    let section = if heading.eq_ignore_ascii_case("arguments")
+        || heading.eq_ignore_ascii_case("args")
+        || heading.eq_ignore_ascii_case("parameters")
+        || heading.eq_ignore_ascii_case("params")
+    {
+        Section::Arguments
+    } else if heading.eq_ignore_ascii_case("returns")
+        || heading.eq_ignore_ascii_case("return")
+        || heading.eq_ignore_ascii_case("return value")
+    {
+        Section::Returns
+    } else if heading.eq_ignore_ascii_case("errors")
+        || heading.eq_ignore_ascii_case("raises")
+        || heading.eq_ignore_ascii_case("throws")
+    {
+        Section::Errors
+    } else if heading.eq_ignore_ascii_case("notes")
+        || heading.eq_ignore_ascii_case("note")
+        || heading.eq_ignore_ascii_case("remarks")
+    {
+        Section::Notes
+    } else if heading.eq_ignore_ascii_case("examples") || heading.eq_ignore_ascii_case("example") {
+        Section::Examples
+    } else if markdown {
+        return Some((Section::Notes, Some(heading)));
+    } else {
+        return None;
     };
     Some((section, None))
 }
 
 /// Split the first prose paragraph from subsequent explanatory paragraphs.
 #[must_use]
-fn split_summary(lines: &[String]) -> (Vec<String>, Vec<String>) {
+fn split_summary<'a>(lines: &'a [Cow<'a, str>]) -> (&'a [Cow<'a, str>], &'a [Cow<'a, str>]) {
     let lines = trim_blank_lines(lines);
     let boundary = lines
         .iter()
         .position(|line| line.trim().is_empty())
         .unwrap_or(lines.len());
-    let summary = lines[..boundary].to_vec();
-    let trailing = lines.get(boundary + 1..).unwrap_or_default().to_vec();
+    let summary = &lines[..boundary];
+    let trailing = lines.get(boundary + 1..).unwrap_or_default();
     (summary, trailing)
 }
 
 /// Parse common Rustdoc parameter-list spellings without discarding prose.
 #[must_use]
-fn parse_arguments(lines: &[String]) -> (BTreeMap<String, String>, Vec<String>) {
+fn parse_arguments<'a>(lines: &'a [Cow<'a, str>]) -> (BTreeMap<String, String>, Vec<Cow<'a, str>>) {
     let mut parameters: BTreeMap<String, String> = BTreeMap::new();
     let mut unmatched = Vec::new();
     let mut current: Option<String> = None;
 
     for line in trim_blank_lines(lines) {
-        if let Some((name, description)) = parameter_entry(&line) {
+        if let Some((name, description)) = parameter_entry(line) {
             parameters
                 .entry(name.clone())
                 .and_modify(|existing| append_sentence(existing, &description))
@@ -243,7 +263,7 @@ fn parse_arguments(lines: &[String]) -> (BTreeMap<String, String>, Vec<String>) 
                 line.trim(),
             );
         } else {
-            unmatched.push(line);
+            unmatched.push(line.clone());
         }
     }
     (parameters, unmatched)
@@ -291,8 +311,11 @@ fn parameter_entry(line: &str) -> Option<(String, String)> {
 
 /// Remove Rustdoc's link brackets while retaining readable inline-code text.
 #[must_use]
-pub(crate) fn remove_rustdoc_link_brackets(value: &str) -> String {
-    value.replace("[`", "`").replace("`]", "`")
+pub(crate) fn remove_rustdoc_link_brackets(value: &str) -> Cow<'_, str> {
+    if !value.contains("[`") && !value.contains("`]") {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(value.replace("[`", "`").replace("`]", "`"))
 }
 
 /// Make the conventional opening of a Rustdoc errors section read naturally
@@ -447,12 +470,24 @@ pub(crate) fn wrap(
             lines.push(line.to_owned());
             continue;
         }
+        // UTF-8 byte length is an upper bound on char count, so short lines never wrap.
+        if line.len() <= width {
+            lines.push(line.to_owned());
+            continue;
+        }
         let indent = line.len() - content.len();
-        let continuation = " ".repeat(indent + hanging(content, indent));
         let mut prefix = &line[..indent];
+        let mut prefix_chars = prefix.chars().count();
         let mut remaining = content;
-        while prefix.chars().count() + remaining.chars().count() > width {
-            let available = width.saturating_sub(prefix.chars().count());
+        let mut remaining_chars = remaining.chars().count();
+        if prefix_chars + remaining_chars <= width {
+            lines.push(line.to_owned());
+            continue;
+        }
+        let continuation_len = indent + hanging(content, indent);
+        let continuation = " ".repeat(continuation_len);
+        while prefix_chars + remaining_chars > width {
+            let available = width.saturating_sub(prefix_chars);
             let mut boundary = None;
             for (count, (index, character)) in remaining.char_indices().enumerate() {
                 if count > available {
@@ -465,26 +500,45 @@ pub(crate) fn wrap(
             let Some(boundary) = boundary else {
                 break;
             };
-            lines.push(format!("{prefix}{}", remaining[..boundary].trim_end()));
-            remaining = remaining[boundary..].trim_start();
+            let head = remaining[..boundary].trim_end();
+            let mut wrapped = String::with_capacity(prefix.len() + head.len());
+            wrapped.push_str(prefix);
+            wrapped.push_str(head);
+            lines.push(wrapped);
+            let next = remaining[boundary..].trim_start();
+            let dropped = remaining.len() - next.len();
+            remaining_chars -= remaining[..dropped].chars().count();
+            remaining = next;
             prefix = &continuation;
+            prefix_chars = continuation_len;
         }
-        lines.push(format!("{prefix}{remaining}"));
+        let mut tail = String::with_capacity(prefix.len() + remaining.len());
+        tail.push_str(prefix);
+        tail.push_str(remaining);
+        lines.push(tail);
     }
     lines
 }
 
 #[must_use]
-fn normalize_block(lines: &[String]) -> String {
-    trim_blank_lines(lines)
-        .iter()
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n")
+fn normalize_block(lines: &[Cow<'_, str>]) -> String {
+    let trimmed = trim_blank_lines(lines);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let capacity: usize = trimmed.iter().map(|line| line.len() + 1).sum();
+    let mut output = String::with_capacity(capacity);
+    for (index, line) in trimmed.iter().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        output.push_str(line.trim_end());
+    }
+    output
 }
 
 #[must_use]
-fn trim_blank_lines(lines: &[String]) -> Vec<String> {
+fn trim_blank_lines<'a, 'b>(lines: &'b [Cow<'a, str>]) -> &'b [Cow<'a, str>] {
     let first = lines
         .iter()
         .position(|line| !line.trim().is_empty())
@@ -493,18 +547,18 @@ fn trim_blank_lines(lines: &[String]) -> Vec<String> {
         .iter()
         .rposition(|line| !line.trim().is_empty())
         .map_or(first, |index| index + 1);
-    lines[first..last].to_vec()
+    &lines[first..last]
 }
 
-fn append_block(target: &mut Vec<String>, block: &[String]) {
+fn append_block<'a>(target: &mut Vec<Cow<'a, str>>, block: &[Cow<'a, str>]) {
     let block = trim_blank_lines(block);
     if block.is_empty() {
         return;
     }
     if target.iter().any(|line| !line.trim().is_empty()) {
-        target.push(String::new());
+        target.push(Cow::Borrowed(""));
     }
-    target.extend(block);
+    target.extend(block.iter().cloned());
 }
 
 fn append_sentence(target: &mut String, value: &str) {

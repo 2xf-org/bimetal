@@ -25,7 +25,6 @@ pub(super) fn expand(
     let docs = attributes::docs_tokens(attrs);
     let host_name = ident.unraw().to_string();
     let type_ref = types::type_ref_tokens(ty, None)?;
-    let origin = registration::origin();
     let registration = registration::submit(
         "ConstantRegistration",
         &quote!(::std::result::Result<::bimetal::ir::ConstantDef, ::std::string::String>),
@@ -37,13 +36,14 @@ pub(super) fn expand(
             let __bimetal_value = ::bimetal::__private::serde_json::to_value(&self::#ident).map_err(|__bimetal_error| {
                 ::std::format!("constant `{}` could not serialize as JSON: {__bimetal_error}", #host_name)
             })?;
-            ::std::result::Result::Ok(::bimetal::ir::ConstantDef {
-                #origin
-                host_name: #host_name.to_owned(),
-                docs: #docs,
-                ty: __bimetal_type,
-                value: __bimetal_value,
-            })
+            ::std::result::Result::Ok(::bimetal::registry::constant_def(
+                env!("CARGO_PKG_NAME"),
+                module_path!(),
+                #host_name,
+                #docs,
+                __bimetal_type,
+                __bimetal_value,
+            ))
         },
     );
     Ok(quote! {

@@ -77,16 +77,7 @@ pub(super) fn validate_exports(
     problems: &mut Vec<String>,
 ) {
     let module = packages.python_module(namespace);
-    let namespace_path = namespace.python_segments();
-    let child_modules: BTreeMap<String, &Namespace> = contract
-        .namespaces()
-        .keys()
-        .filter_map(|child| {
-            let path = child.python_segments();
-            (path.len() == namespace_path.len() + 1 && path.starts_with(&namespace_path))
-                .then(|| (path[namespace_path.len()].clone(), child))
-        })
-        .collect();
+    let child_modules = contract.python_direct_children(namespace);
     let root = *namespace == Namespace::root();
     // The names that the package root defines itself, beside those that
     // every module does: the runtime and the extension, and what the root
@@ -104,7 +95,7 @@ pub(super) fn validate_exports(
     };
     let leaf = |name: &str| [python::API_MODULE, python::MODELS_MODULE].contains(&name);
     let generated = |name: &str| leaf(name) || root_name(name) || python_names::is_reserved(name);
-    for (name, child) in &child_modules {
+    for (name, child) in child_modules {
         if leaf(name) || root_name(name) {
             let source = Source::of(contract, child);
             problems.push(format!(
@@ -220,45 +211,59 @@ pub(super) fn validate_parameters(
     }
 }
 
+/// Depth-first traversal state for cycle detection over namespace indices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Unvisited,
+    Active,
+    Complete,
+}
+
 /// Report cross-namespace model cycles that Python cannot import eagerly.
 pub(super) fn validate_model_namespace_cycles(
     contract: &Contract<'_>,
     packages: &Packages<'_>,
     problems: &mut Vec<String>,
 ) -> Result<()> {
-    let mut graph: BTreeMap<Namespace, BTreeSet<Namespace>> = BTreeMap::new();
+    let namespaces: Vec<&Namespace> = contract.namespaces().keys().collect();
+    let count = namespaces.len();
+    let mut graph = vec![BTreeSet::new(); count];
+    let mut has_models = vec![false; count];
     for definition in &contract.manifest.types {
         if contract.is_external(&definition.owner) {
             continue;
         }
-        let source = contract.namespace(&definition.owner, &definition.rust_module);
-        graph.entry(source.clone()).or_default();
+        let source = contract
+            .namespace_index(&contract.namespace(&definition.owner, &definition.rust_module));
+        has_models[source] = true;
         for node in definition.type_refs().flat_map(contract::nodes) {
             if let TypeRef::Named { identity } = node {
                 let target = contract.type_definition(identity)?;
                 if let contract::TargetNamespace::Local(target) =
                     contract.target_namespace(&target.owner, &target.rust_module)
-                    && target != source
                 {
-                    graph.entry(source.clone()).or_default().insert(target);
+                    let target_index = contract.namespace_index(&target);
+                    if target_index != source {
+                        graph[source].insert(target_index);
+                    }
                 }
             }
         }
     }
-    let mut complete = BTreeSet::new();
-    let mut active = BTreeSet::new();
+    let mut states = vec![VisitState::Unvisited; count];
     let mut stack = Vec::new();
-    for namespace in graph.keys() {
-        if let Some(cycle) =
-            namespace_cycle(namespace, &graph, &mut active, &mut complete, &mut stack)
-        {
-            let path = cycle
+    for (index, &has_model) in has_models.iter().enumerate() {
+        if !has_model {
+            continue;
+        }
+        if let Some(cycle) = namespace_cycle(index, &graph, &mut states, &mut stack) {
+            let path: Vec<String> = cycle
                 .iter()
-                .map(|namespace| packages.python_module(namespace))
-                .collect::<Vec<_>>()
-                .join(" -> ");
+                .map(|&namespace_index| packages.python_module(namespaces[namespace_index]))
+                .collect();
             problems.push(format!(
-                "the models of the Python modules {path} import each other in a cycle; move the declarations into one Rust module or remove the cyclic type reference"
+                "the models of the Python modules {} import each other in a cycle; move the declarations into one Rust module or remove the cyclic type reference",
+                path.join(" -> ")
             ));
             // One cycle explains the problem; the others usually share it.
             break;
@@ -269,32 +274,32 @@ pub(super) fn validate_model_namespace_cycles(
 
 /// Find one cycle reachable from `namespace` using depth-first traversal.
 fn namespace_cycle(
-    namespace: &Namespace,
-    graph: &BTreeMap<Namespace, BTreeSet<Namespace>>,
-    active: &mut BTreeSet<Namespace>,
-    complete: &mut BTreeSet<Namespace>,
-    stack: &mut Vec<Namespace>,
-) -> Option<Vec<Namespace>> {
-    if complete.contains(namespace) {
-        return None;
+    namespace: usize,
+    graph: &[BTreeSet<usize>],
+    states: &mut [VisitState],
+    stack: &mut Vec<usize>,
+) -> Option<Vec<usize>> {
+    match states[namespace] {
+        VisitState::Complete => return None,
+        VisitState::Active => {
+            let start = stack
+                .iter()
+                .position(|&item| item == namespace)
+                .unwrap_or(0);
+            let mut cycle = stack[start..].to_vec();
+            cycle.push(namespace);
+            return Some(cycle);
+        }
+        VisitState::Unvisited => {}
     }
-    if active.contains(namespace) {
-        let start = stack.iter().position(|item| item == namespace).unwrap_or(0);
-        let mut cycle = stack[start..].to_vec();
-        cycle.push(namespace.clone());
-        return Some(cycle);
-    }
-    active.insert(namespace.clone());
-    stack.push(namespace.clone());
-    if let Some(targets) = graph.get(namespace) {
-        for target in targets {
-            if let Some(cycle) = namespace_cycle(target, graph, active, complete, stack) {
-                return Some(cycle);
-            }
+    states[namespace] = VisitState::Active;
+    stack.push(namespace);
+    for &target in &graph[namespace] {
+        if let Some(cycle) = namespace_cycle(target, graph, states, stack) {
+            return Some(cycle);
         }
     }
     stack.pop();
-    active.remove(namespace);
-    complete.insert(namespace.clone());
+    states[namespace] = VisitState::Complete;
     None
 }

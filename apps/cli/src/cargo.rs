@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use config_files::ConfigFiles;
 #[cfg(test)]
-pub(crate) use metadata::{Dependency, DependencyKind, Node, Resolve, Target};
-pub(crate) use metadata::{Metadata, Package, Resolution, metadata};
+pub(crate) use metadata::{Dependency, DependencyKind, Resolve, Target};
+pub(crate) use metadata::{Metadata, Node, Package, Resolution, metadata};
 pub(crate) use remap::PathRemaps;
 pub(crate) use toolchain::Toolchain;
 

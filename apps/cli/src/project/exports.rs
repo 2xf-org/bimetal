@@ -12,7 +12,9 @@
 //! provides, so it could not load.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -25,6 +27,9 @@ use crate::problems;
 const IMPORT_SECTION: u8 = 2;
 /// The id of the export section in the WebAssembly binary format.
 const EXPORT_SECTION: u8 = 7;
+/// Standard section ids that always follow the export section: Start (8),
+/// Element (9), Code (10), Data (11), and DataCount (12).
+const POST_EXPORT_SECTIONS: RangeInclusive<u8> = 8..=12;
 /// The module that a linker imports a symbol from when nothing defines it.
 const UNRESOLVED_MODULE: &str = "env";
 /// How many missing symbols an error names.
@@ -35,9 +40,10 @@ const LISTED_SYMBOLS: usize = 8;
 /// resource, and that every symbol it needs is defined.
 pub(super) fn check_wasm_exports(contract: &Contract<'_>, module: &Path) -> Result<()> {
     let manifest = contract.manifest;
-    let bytes = fs::read(module).with_context(|| format!("failed to read {}", module.display()))?;
-    let unresolved = unresolved_symbols(&bytes)
-        .with_context(|| format!("failed to read the imports of {}", module.display()))?;
+    let file =
+        File::open(module).with_context(|| format!("failed to read {}", module.display()))?;
+    let (unresolved, exports) = read_sections(BufReader::new(file))
+        .with_context(|| format!("failed to read the sections of {}", module.display()))?;
     if let Some(first) = unresolved.first() {
         let shown = unresolved[..unresolved.len().min(LISTED_SYMBOLS)].join(", ");
         let more = unresolved.len().saturating_sub(LISTED_SYMBOLS);
@@ -50,8 +56,6 @@ pub(super) fn check_wasm_exports(contract: &Contract<'_>, module: &Path) -> Resu
             "the WebAssembly module needs symbols that nothing defines, so it could not load: {shown}{more}\nA dependency probably wraps a C library that did not compile for WebAssembly. Run `cargo tree --target wasm32-unknown-unknown -i <crate>-sys` to find who enables it, for `{first}`: turn that feature off, compile the library with a C toolchain for Wasm, or define these symbols in Rust under `#[cfg(target_arch = \"wasm32\")]`"
         );
     }
-    let exports = export_names(&bytes)
-        .with_context(|| format!("failed to read the exports of {}", module.display()))?;
     let mut expected = BTreeSet::new();
     let mut missing = Vec::new();
     let mut record = |name: String, item: Item<'_>, external: bool| {
@@ -118,58 +122,122 @@ pub(super) fn check_wasm_exports(contract: &Contract<'_>, module: &Path) -> Resu
     )
 }
 
-/// Return the names of the symbols that a WebAssembly module imports from
-/// [`UNRESOLVED_MODULE`], in the order of its import section.
-fn unresolved_symbols(module: &[u8]) -> Result<Vec<String>> {
-    let mut reader = Reader(module);
-    if reader.bytes(8)? != b"\0asm\x01\0\0\0" {
+/// Read the `env` imports and export names of a WebAssembly module in one
+/// streaming pass, skipping other sections and stopping once the export
+/// section or a later standard section is reached.
+fn read_sections<R: Read + Seek>(mut reader: R) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .context("failed to measure the module")?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .context("failed to rewind the module")?;
+    let mut magic = [0_u8; 8];
+    reader
+        .read_exact(&mut magic)
+        .context("the module ends early")?;
+    if &magic != b"\0asm\x01\0\0\0" {
         bail!("it is not a WebAssembly module");
     }
-    while !reader.0.is_empty() {
-        let id = reader.byte()?;
-        let size = reader.number()?;
-        let mut section = Reader(reader.bytes(size)?);
-        if id != IMPORT_SECTION {
-            continue;
+    let mut unresolved = Vec::new();
+    let mut exports = BTreeSet::new();
+    let mut section_bytes = Vec::new();
+    loop {
+        let Some(id) = read_optional_byte(&mut reader)? else {
+            break;
+        };
+        // Stop once a post-export standard section is reached (skipping
+        // multi-MB Code and Data payloads). Out-of-order IDs such as Tag (13)
+        // can appear before the export section and must be skipped instead.
+        if POST_EXPORT_SECTIONS.contains(&id) {
+            break;
         }
-        let mut symbols = Vec::new();
-        for _ in 0..section.number()? {
-            let from = section.text()?;
-            let name = section.text()?;
-            section.import_description()?;
-            if from == UNRESOLVED_MODULE {
-                symbols.push(name);
+        let size = read_leb128(&mut reader)?;
+        let size_u64 = u64::try_from(size).context("section size exceeds u64")?;
+        let position = reader
+            .stream_position()
+            .context("failed to read position in the module")?;
+        let Some(end) = position.checked_add(size_u64) else {
+            bail!("the module ends early");
+        };
+        if end > total_len {
+            bail!("the module ends early");
+        }
+        if id == IMPORT_SECTION {
+            section_bytes.resize(size, 0);
+            reader
+                .read_exact(&mut section_bytes)
+                .context("the module ends early")?;
+            let mut section = Reader(&section_bytes);
+            for _ in 0..section.number()? {
+                let from = section.text()?;
+                let name = section.text()?;
+                section.import_description()?;
+                if from == UNRESOLVED_MODULE {
+                    unresolved.push(name);
+                }
             }
+        } else if id == EXPORT_SECTION {
+            section_bytes.resize(size, 0);
+            reader
+                .read_exact(&mut section_bytes)
+                .context("the module ends early")?;
+            let mut section = Reader(&section_bytes);
+            for _ in 0..section.number()? {
+                let length = section.number()?;
+                exports.insert(String::from_utf8(section.bytes(length)?.to_vec())?);
+                // The kind of the export, and the index of what it exports.
+                section.byte()?;
+                section.number()?;
+            }
+            break;
+        } else {
+            let offset = i64::try_from(size).context("section size exceeds i64")?;
+            reader
+                .seek_relative(offset)
+                .context("the module ends early")?;
         }
-        return Ok(symbols);
     }
-    Ok(Vec::new())
+    Ok((unresolved, exports))
+}
+
+/// Read one byte from `reader`, returning `None` at clean EOF.
+fn read_optional_byte<R: Read>(reader: &mut R) -> Result<Option<u8>> {
+    let mut byte = [0_u8; 1];
+    match reader.read_exact(&mut byte) {
+        Ok(()) => Ok(Some(byte[0])),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read an unsigned 32-bit LEB128 integer from `reader`.
+fn read_leb128<R: Read>(reader: &mut R) -> Result<usize> {
+    let mut value = 0;
+    for shift in (0..32).step_by(7) {
+        let mut byte = [0_u8; 1];
+        reader
+            .read_exact(&mut byte)
+            .context("the module ends early")?;
+        value |= usize::from(byte[0] & 0x7f) << shift;
+        if byte[0] & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    bail!("the module has a malformed number")
+}
+
+/// Return the names of the symbols that a WebAssembly module imports from
+/// [`UNRESOLVED_MODULE`], in the order of its import section.
+#[cfg(test)]
+fn unresolved_symbols(module: &[u8]) -> Result<Vec<String>> {
+    Ok(read_sections(io::Cursor::new(module))?.0)
 }
 
 /// Return the names that a WebAssembly module exports.
+#[cfg(test)]
 fn export_names(module: &[u8]) -> Result<BTreeSet<String>> {
-    let mut reader = Reader(module);
-    if reader.bytes(8)? != b"\0asm\x01\0\0\0" {
-        bail!("it is not a WebAssembly module");
-    }
-    while !reader.0.is_empty() {
-        let id = reader.byte()?;
-        let size = reader.number()?;
-        let mut section = Reader(reader.bytes(size)?);
-        if id != EXPORT_SECTION {
-            continue;
-        }
-        let mut names = BTreeSet::new();
-        for _ in 0..section.number()? {
-            let length = section.number()?;
-            names.insert(String::from_utf8(section.bytes(length)?.to_vec())?);
-            // The kind of the export, and the index of what it exports.
-            section.byte()?;
-            section.number()?;
-        }
-        return Ok(names);
-    }
-    Ok(BTreeSet::new())
+    Ok(read_sections(io::Cursor::new(module))?.1)
 }
 
 /// The unread part of a WebAssembly module.
@@ -254,6 +322,8 @@ impl<'module> Reader<'module> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use bimetal_ir::{FunctionDef, Manifest};
 
     use super::*;
@@ -421,5 +491,45 @@ mod tests {
             error.contains("compile for it alone") && !error.contains("lacks"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn tag_section_before_exports_does_not_stop_the_scan() {
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        // Exception-handling Tag section (id 13) appears before Export (id 7).
+        bytes.extend_from_slice(&[13, 3, 1, 0, 0]);
+        // Export section exporting `memory` and one contract function.
+        let mut section = vec![2];
+        for name in ["memory", "__bimetal_function_app_01"] {
+            section.push(u8::try_from(name.len()).expect("short name"));
+            section.extend_from_slice(name.as_bytes());
+            section.extend_from_slice(&[0, 0]);
+        }
+        bytes.push(EXPORT_SECTION);
+        bytes.push(u8::try_from(section.len()).expect("small section"));
+        bytes.extend(section);
+
+        let names = export_names(&bytes).expect("read exports past Tag section");
+        let expected: BTreeSet<String> = ["memory", "__bimetal_function_app_01"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn truncated_skipped_section_reports_early_end() {
+        // Custom section (id 0) and Tag section (id 13) declaring 10 bytes with only 3 present.
+        for section_id in [0_u8, 13_u8] {
+            let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+            bytes.extend_from_slice(&[section_id, 10, 1, 2, 3]);
+            let error = export_names(&bytes)
+                .expect_err("truncated section must fail")
+                .to_string();
+            assert!(
+                error.contains("the module ends early"),
+                "section {section_id}: {error}"
+            );
+        }
     }
 }

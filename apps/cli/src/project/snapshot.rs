@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use anyhow::{Context, Result, bail};
 
-use crate::cargo::{self, ConfigFiles, Metadata as CargoMetadata, Resolution, Toolchain};
+use crate::cargo::{self, ConfigFiles, Resolution, Toolchain};
 use crate::config::{Backend, Config, Host, HostPackage, Namespaces};
 use crate::namespaces::Folders;
 use crate::output::{self, Platform};
@@ -14,7 +15,9 @@ use crate::python;
 
 use super::compile::CompileKind;
 use super::external::{self, ExternalApplication, Resolving};
-use super::packages::{self, BimetalDependency, LocalPackage, LockPackageKey, SourceRoot};
+use super::packages::{
+    self, BimetalDependency, LocalPackage, LockPackageKey, MetadataIndex, SourceRoot,
+};
 use super::validation;
 
 /// Fully resolved inputs for one CLI invocation.
@@ -87,49 +90,67 @@ impl Project {
     pub(crate) fn read(path: &Path, resolution: Resolution) -> Result<Self> {
         let config = Config::read(path)?;
         let manifest = cargo_manifest(&config)?;
-        let metadata = cargo::metadata(&manifest, config.root(), resolution)?;
-        Self::resolve(config, &metadata, resolution, &mut Resolving::default())
+        let root = config.root();
+        // Query Cargo metadata in parallel with Cargo config discovery and
+        // `rustc -vV`, since the two subprocesses are independent.
+        let (metadata, toolchain_context) = thread::scope(|scope| {
+            let metadata = scope.spawn(|| cargo::metadata(&manifest, root, resolution));
+            let toolchain_context = (|| -> Result<(ConfigFiles, Toolchain)> {
+                let configuration = ConfigFiles::discover(root, cargo::home(root).as_deref())?;
+                let toolchain = Toolchain::query(root, &configuration)?;
+                Ok((configuration, toolchain))
+            })();
+            let metadata = metadata.join().expect("cargo metadata thread panicked");
+            (metadata, toolchain_context)
+        });
+        let metadata = metadata?;
+        let (configuration, toolchain) = toolchain_context?;
+        let index = MetadataIndex::new(&metadata);
+        let mut resolving = Resolving::with_build(root, &configuration, toolchain);
+        Self::resolve(config, &index, configuration, resolution, &mut resolving)
     }
 
     /// Resolve the application of `config`, a package of the workspace that
-    /// `metadata` describes, and the applications that it depends on, with
+    /// `index` describes, and the applications that it depends on, with
     /// what `resolving` has found of the other applications of this build.
     pub(super) fn resolve(
         config: Config,
-        metadata: &CargoMetadata,
+        index: &MetadataIndex<'_>,
+        configuration: ConfigFiles,
         resolution: Resolution,
         resolving: &mut Resolving,
     ) -> Result<Self> {
         let requested_manifest = cargo_manifest(&config)?;
-        if !external::is_member(metadata, &requested_manifest) {
+        if !index.is_member(&requested_manifest) {
             bail!(
                 "{} is not a package of the Cargo workspace at {}; an application can depend only on applications of its own workspace",
                 requested_manifest.display(),
-                metadata.workspace_root.display()
+                index.metadata.workspace_root.display()
             );
         }
         let settings = &config.settings;
         let selected = packages::select_application_packages(
-            metadata,
+            index,
             &requested_manifest,
             &settings.application.additional_packages,
         )?;
         let root = config.root().to_path_buf();
-        let configuration = ConfigFiles::discover(&root, cargo::home(&root).as_deref())?;
         let toolchain = resolving.toolchain(&root, &configuration)?;
-        let external_apps = external::resolve(&config, metadata, &selected, resolution, resolving)?;
+        let external_apps = external::resolve(&config, index, &selected, resolution, resolving)?;
         let primary = selected
             .first()
             .copied()
             .context("a Bimetal application must select a primary Cargo package")?;
-        let bimetal_dependency = packages::resolve_bimetal_dependency(metadata, &selected)?;
+        let bimetal_dependency = packages::resolve_bimetal_dependency(index, &selected)?;
         let folders = match settings.application.namespaces {
             Namespaces::Packages => None,
-            Namespaces::Folders => Some(packages::folders(&metadata.workspace_root, &selected)?),
+            Namespaces::Folders => Some(packages::folders(
+                &index.metadata.workspace_root,
+                &selected,
+            )?),
         };
-        let source_roots = packages::resolve_source_roots(metadata, &selected)?;
-        let resolved_packages = packages::resolve_lock_packages(metadata, &selected)?;
-        let local_packages = packages::local_packages(metadata);
+        let (source_roots, resolved_packages) = packages::resolve_closures(index, &selected)?;
+        let local_packages = index.local_packages().to_vec();
 
         let package_name = settings
             .application
@@ -138,7 +159,7 @@ impl Project {
             .unwrap_or_else(|| primary.name.clone());
         validation::validate_application_name(&package_name)?;
         let package_version = primary.version.clone();
-        let target_directory = metadata.target_directory.clone();
+        let target_directory = index.metadata.target_directory.clone();
         // A host's package defaults to a spelling of the application name.
         let underscored = python::python_package_name(&package_name);
         let host = |host, package: Option<&str>, project: Option<&str>, default: &str| {
@@ -181,7 +202,7 @@ impl Project {
             .map(|typescript| typescript.backend)
             .unwrap_or_default();
 
-        let workspace_root = metadata.workspace_root.clone();
+        let workspace_root = index.metadata.workspace_root.clone();
         let linked_packages: Vec<LinkedPackage> = selected
             .iter()
             .map(|package| LinkedPackage {

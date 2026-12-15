@@ -21,12 +21,14 @@ mod scratch;
 pub(crate) use artifacts::{Platform, is_library, native_file};
 pub(crate) use fingerprint::{Fingerprint, LocalInputs, Sources, generated_up_to_date, tracked};
 pub(crate) use native::{
-    InstalledNative, forget_native, installed_native, record_native, recorded_local_inputs,
+    InstalledNative, StagedNative, forget_native, installed_native, record_native_installed,
+    recorded_local_inputs,
 };
 pub(crate) use publish::{
-    OutOfSync, check_generated_files, check_records, reconcile_generated_files,
+    OutOfSync, StagedHost, StagedTree, check_generated_files, check_records,
+    reconcile_generated_files,
 };
-pub(crate) use scratch::{install, persist, project_lock, staging_directory, write};
+pub(crate) use scratch::{persist, project_lock, write};
 
 /// The text that the first line of every generated text file contains, and
 /// that marks a file as Bimetal's to replace.

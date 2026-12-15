@@ -12,16 +12,16 @@
 
 mod finite;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use serde::Serialize;
 use serde_json::Value;
 
-#[cfg(any(feature = "python", feature = "node"))]
-use crate::ir::discovery;
 use crate::ir::{
-    ConstantDef, DefinitionId, ErrorDef, FunctionDef, Manifest, ResourceDef, TypeDef, TypeRef,
+    CallableDef, CargoPackageId, ConstantDef, DefinitionId, EnumVariantDef, ErrorCode, ErrorDef,
+    ExternalVariantDef, FieldConstraints, FieldDef, FunctionDef, Manifest, MethodDef, Namespace,
+    ParamDef, Protocol, ResourceDef, TypeDef, TypeRef, TypeShape, VariantPayload,
 };
 use crate::runtime::ValueError;
 
@@ -57,6 +57,323 @@ inventory::collect!(ErrorRegistration);
 inventory::collect!(FunctionRegistration);
 inventory::collect!(ResourceRegistration);
 inventory::collect!(ConstantRegistration);
+
+/// Construct a [`TypeDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn type_def(
+    owner: &'static str,
+    rust_module: &'static str,
+    id: &'static str,
+    name: &'static str,
+    docs: Option<&'static str>,
+    shape: TypeShape,
+) -> TypeDef {
+    TypeDef {
+        owner: CargoPackageId::new(owner),
+        rust_module: rust_module.to_owned(),
+        id: id.to_owned(),
+        name: name.to_owned(),
+        docs: docs.map(str::to_owned),
+        shape,
+    }
+}
+
+/// Construct an unconstrained [`FieldDef`] without a default value.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn simple_field(
+    rust_name: &'static str,
+    wire_name: &'static str,
+    docs: Option<&'static str>,
+    ty: TypeRef,
+    required: bool,
+) -> FieldDef {
+    FieldDef {
+        rust_name: rust_name.to_owned(),
+        wire_name: wire_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        ty,
+        required,
+        default: None,
+        constraints: FieldConstraints::default(),
+    }
+}
+
+/// Construct a [`FieldDef`] with an optional default and constraints.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn field_def(
+    rust_name: &'static str,
+    wire_name: &'static str,
+    docs: Option<&'static str>,
+    ty: TypeRef,
+    required: bool,
+    default: Option<Value>,
+    constraints: FieldConstraints,
+) -> FieldDef {
+    FieldDef {
+        rust_name: rust_name.to_owned(),
+        wire_name: wire_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        ty,
+        required,
+        default,
+        constraints,
+    }
+}
+
+/// Construct a unit [`EnumVariantDef`] with no fields.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn unit_variant_def(
+    rust_name: &'static str,
+    wire_name: &'static str,
+    docs: Option<&'static str>,
+) -> EnumVariantDef {
+    EnumVariantDef {
+        rust_name: rust_name.to_owned(),
+        wire_name: wire_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        fields: Vec::new(),
+    }
+}
+
+/// Construct an [`EnumVariantDef`] with named fields.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn enum_variant_def(
+    rust_name: &'static str,
+    wire_name: &'static str,
+    docs: Option<&'static str>,
+    fields: Vec<FieldDef>,
+) -> EnumVariantDef {
+    EnumVariantDef {
+        rust_name: rust_name.to_owned(),
+        wire_name: wire_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        fields,
+    }
+}
+
+/// Construct a [`TypeShape::TaggedEnum`] from a static tag field name.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn tagged_enum(tag: &'static str, variants: Vec<EnumVariantDef>) -> TypeShape {
+    TypeShape::TaggedEnum {
+        tag: tag.to_owned(),
+        variants,
+    }
+}
+
+/// Construct an [`ExternalVariantDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn external_variant_def(
+    rust_name: &'static str,
+    wire_name: &'static str,
+    docs: Option<&'static str>,
+    payload: VariantPayload,
+) -> ExternalVariantDef {
+    ExternalVariantDef {
+        rust_name: rust_name.to_owned(),
+        wire_name: wire_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        payload,
+    }
+}
+
+/// Construct a [`ParamDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn param_def(
+    rust_name: &'static str,
+    host_name: &'static str,
+    ty: TypeRef,
+    default: Option<Value>,
+) -> ParamDef {
+    ParamDef {
+        rust_name: rust_name.to_owned(),
+        host_name: host_name.to_owned(),
+        ty,
+        default,
+    }
+}
+
+/// Construct a [`CallableDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn callable_def(
+    rust_name: &'static str,
+    host_name: &'static str,
+    docs: Option<&'static str>,
+    params: Vec<ParamDef>,
+    error: Option<DefinitionId>,
+    is_async: bool,
+    brief: bool,
+) -> CallableDef {
+    CallableDef {
+        rust_name: rust_name.to_owned(),
+        host_name: host_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        params,
+        error,
+        is_async,
+        brief,
+    }
+}
+
+/// Construct a [`FunctionDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn function_def(
+    owner: &'static str,
+    rust_module: &'static str,
+    native_name: &'static str,
+    callable: CallableDef,
+    returns: TypeRef,
+) -> FunctionDef {
+    FunctionDef {
+        owner: CargoPackageId::new(owner),
+        rust_module: rust_module.to_owned(),
+        native_name: native_name.to_owned(),
+        callable,
+        returns,
+    }
+}
+
+/// Construct a [`MethodDef`] from macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn method_def(
+    callable: CallableDef,
+    returns: TypeRef,
+    protocol: Option<Protocol>,
+) -> MethodDef {
+    MethodDef {
+        callable,
+        returns,
+        protocol,
+    }
+}
+
+/// Construct a [`ResourceDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors ResourceDef fields to keep macro expansions compact"
+)]
+pub fn resource_def(
+    owner: &'static str,
+    rust_module: &'static str,
+    id: &'static str,
+    name: &'static str,
+    native_name: &'static str,
+    docs: Option<&'static str>,
+    constructor: Option<CallableDef>,
+    factories: Vec<CallableDef>,
+    methods: Vec<MethodDef>,
+) -> ResourceDef {
+    ResourceDef {
+        owner: CargoPackageId::new(owner),
+        rust_module: rust_module.to_owned(),
+        id: id.to_owned(),
+        name: name.to_owned(),
+        native_name: native_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        constructor,
+        factories,
+        methods,
+    }
+}
+
+/// Construct an [`ErrorCode`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn error_code(
+    code: &'static str,
+    docs: Option<&'static str>,
+    details: Option<DefinitionId>,
+) -> ErrorCode {
+    ErrorCode {
+        code: code.to_owned(),
+        docs: docs.map(str::to_owned),
+        details,
+    }
+}
+
+/// Construct an [`ErrorDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn error_def(
+    owner: &'static str,
+    rust_module: &'static str,
+    id: &'static str,
+    name: &'static str,
+    docs: Option<&'static str>,
+    codes: Vec<ErrorCode>,
+) -> ErrorDef {
+    ErrorDef {
+        owner: CargoPackageId::new(owner),
+        rust_module: rust_module.to_owned(),
+        id: id.to_owned(),
+        name: name.to_owned(),
+        docs: docs.map(str::to_owned),
+        codes,
+    }
+}
+
+/// Construct a [`ConstantDef`] from static macro metadata.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn constant_def(
+    owner: &'static str,
+    rust_module: &'static str,
+    host_name: &'static str,
+    docs: Option<&'static str>,
+    ty: TypeRef,
+    value: Value,
+) -> ConstantDef {
+    ConstantDef {
+        owner: CargoPackageId::new(owner),
+        rust_module: rust_module.to_owned(),
+        host_name: host_name.to_owned(),
+        docs: docs.map(str::to_owned),
+        ty,
+        value,
+    }
+}
 
 /// One problem with the exports linked into an application.
 #[must_use]
@@ -146,19 +463,50 @@ pub fn contract_json(package_name: &str, package_version: &str) -> Result<String
     )
 }
 
-/// Return the hash of the application's contract, which the Python extension
-/// and the Node.js addon carry for the generated package to check at import.
+/// Return the hash of the application's contract, which the Node.js addon
+/// carries for the generated package to check at import.
 ///
 /// # Errors
 ///
 /// Returns [`RegistryErrors`] when [`manifest`] does.
-#[cfg(any(feature = "python", feature = "node"))]
+#[cfg(feature = "node")]
 pub(crate) fn contract_hash(
     package_name: &str,
     package_version: &str,
 ) -> Result<String, RegistryErrors> {
-    let contract = contract_json(package_name, package_version)?;
-    Ok(discovery::contract_hash(contract.as_bytes()))
+    let manifest = manifest(package_name, package_version)?;
+    Ok(manifest_hash(&manifest))
+}
+
+/// Return the contract hash together with the collected type definitions so
+/// Python's plan cache reuses them without running `TypeRegistration` twice.
+///
+/// # Errors
+///
+/// Returns [`RegistryErrors`] when [`manifest`] does.
+#[cfg(feature = "python")]
+pub(crate) fn contract_hash_and_types(
+    package_name: &str,
+    package_version: &str,
+) -> Result<(String, Vec<TypeDef>), RegistryErrors> {
+    let manifest = manifest(package_name, package_version)?;
+    let hash = manifest_hash(&manifest);
+    Ok((hash, manifest.types))
+}
+
+/// Stream `manifest`'s JSON representation through an 8 KiB buffer into FNV-1a
+/// without allocating the full JSON string.
+#[cfg(any(feature = "python", feature = "node", test))]
+fn manifest_hash(manifest: &Manifest) -> String {
+    use std::io::BufWriter;
+
+    let mut writer = BufWriter::with_capacity(8192, crate::ir::hash::Fnv1a::new());
+    serde_json::to_writer(&mut writer, manifest)
+        .expect("a manifest has only string keys, so it serializes");
+    let hasher = writer
+        .into_inner()
+        .expect("in-memory FNV-1a writes never fail");
+    format!("{:016x}", hasher.finish())
 }
 
 /// Collect and validate every export linked into an application.
@@ -234,34 +582,78 @@ fn collect(
 /// one that the build read, so `make` must return the same value on every
 /// call.
 #[doc(hidden)]
+#[cold]
+#[inline(never)]
 pub fn field_default<T>(
     owner: &str,
     field: &str,
     make: fn() -> T,
     name: &str,
-    check: impl Fn(&T) -> Result<(), ValueError>,
+    check: fn(&T) -> Result<(), ValueError>,
     problems: &mut Vec<String>,
 ) -> Option<Value>
 where
     T: Serialize,
 {
     let default = make();
-    let problem = match check(&default) {
-        Err(violation) => format!("breaks a field rule: {violation}"),
-        Ok(()) if finite::has_non_finite_float(&default) => {
-            "holds a NaN or an infinity, which the generated packages cannot represent; use a finite value"
-                .to_owned()
-        }
-        Ok(()) => match (serde_json::to_value(default), serde_json::to_value(make())) {
-            (Ok(first), Ok(second)) => {
-                let first = sorted(first);
-                if first == sorted(second) {
-                    return Some(first);
-                }
-                format!("changes from one call of `{name}` to the next")
+    if let Err(violation) = check(&default) {
+        record_field_default_violation(owner, field, &violation, problems);
+        return None;
+    }
+    if finite::has_non_finite_float(&default) {
+        record_field_default_non_finite(owner, field, problems);
+        return None;
+    }
+    finish_field_default(
+        owner,
+        field,
+        name,
+        serde_json::to_value(default),
+        serde_json::to_value(make()),
+        problems,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn record_field_default_violation(
+    owner: &str,
+    field: &str,
+    violation: &ValueError,
+    problems: &mut Vec<String>,
+) {
+    problems.push(format!(
+        "the default of field `{field}` of `{owner}` breaks a field rule: {violation}"
+    ));
+}
+
+#[cold]
+#[inline(never)]
+fn record_field_default_non_finite(owner: &str, field: &str, problems: &mut Vec<String>) {
+    problems.push(format!(
+        "the default of field `{field}` of `{owner}` holds a NaN or an infinity, which the generated packages cannot represent; use a finite value"
+    ));
+}
+
+#[cold]
+#[inline(never)]
+fn finish_field_default(
+    owner: &str,
+    field: &str,
+    name: &str,
+    first: Result<Value, serde_json::Error>,
+    second: Result<Value, serde_json::Error>,
+    problems: &mut Vec<String>,
+) -> Option<Value> {
+    let problem = match (first, second) {
+        (Ok(first), Ok(second)) => {
+            let first = sorted(first);
+            if first == sorted(second) {
+                return Some(first);
             }
-            (Err(error), _) | (_, Err(error)) => format!("could not serialize as JSON: {error}"),
-        },
+            format!("changes from one call of `{name}` to the next")
+        }
+        (Err(error), _) | (_, Err(error)) => format!("could not serialize as JSON: {error}"),
     };
     problems.push(format!(
         "the default of field `{field}` of `{owner}` {problem}"
@@ -324,7 +716,8 @@ fn sorted(value: Value) -> Value {
 /// Add a problem for each pair of exports that share a native name, each
 /// repeated identity, and each type or error that no linked crate registered.
 fn validate(manifest: &Manifest, problems: &mut Vec<RegistryError>) {
-    let mut native_names = BTreeSet::new();
+    let mut native_names =
+        HashSet::with_capacity(manifest.functions.len() + manifest.resources.len());
     let exports = manifest
         .functions
         .iter()
@@ -344,12 +737,20 @@ fn validate(manifest: &Manifest, problems: &mut Vec<RegistryError>) {
     }
     let type_ids = unique_ids(
         "model",
-        manifest.types.iter().map(TypeDef::identity),
+        manifest.types.len(),
+        manifest
+            .types
+            .iter()
+            .map(|item| (item.owner.0.as_str(), item.id.as_str())),
         problems,
     );
     let error_ids = unique_ids(
         "error",
-        manifest.errors.iter().map(ErrorDef::identity),
+        manifest.errors.len(),
+        manifest
+            .errors
+            .iter()
+            .map(|item| (item.owner.0.as_str(), item.id.as_str())),
         problems,
     );
     let mut missing_types = BTreeSet::new();
@@ -364,7 +765,7 @@ fn validate(manifest: &Manifest, problems: &mut Vec<RegistryError>) {
     let missing_errors: BTreeSet<&DefinitionId> = manifest
         .callables()
         .filter_map(|callable| callable.error.as_ref())
-        .filter(|identity| !error_ids.contains(*identity))
+        .filter(|identity| !error_ids.contains(&(identity.owner.0.as_str(), identity.id.as_str())))
         .collect();
     problems.extend(
         missing_errors
@@ -379,53 +780,101 @@ fn validate(manifest: &Manifest, problems: &mut Vec<RegistryError>) {
 /// generated packages do not depend on the link order.
 fn sort(manifest: &mut Manifest) {
     let rule = manifest.namespace_rule();
-    manifest.types.sort_by_cached_key(|item| {
-        (
-            rule.namespace(&item.owner, &item.rust_module),
-            item.name.clone(),
-            item.id.clone(),
+    // Compute each unique `(owner, rust_module)` namespace once and rank them
+    // so sorting does not allocate `Namespace` or clone names per item.
+    let mut unique: HashMap<(&str, &str), Namespace> = HashMap::new();
+    let origins = manifest
+        .types
+        .iter()
+        .map(|item| (&item.owner, item.rust_module.as_str()))
+        .chain(
+            manifest
+                .errors
+                .iter()
+                .map(|item| (&item.owner, item.rust_module.as_str())),
         )
+        .chain(
+            manifest
+                .functions
+                .iter()
+                .map(|item| (&item.owner, item.rust_module.as_str())),
+        )
+        .chain(
+            manifest
+                .resources
+                .iter()
+                .map(|item| (&item.owner, item.rust_module.as_str())),
+        )
+        .chain(
+            manifest
+                .constants
+                .iter()
+                .map(|item| (&item.owner, item.rust_module.as_str())),
+        );
+    for (owner, rust_module) in origins {
+        unique
+            .entry((owner.0.as_str(), rust_module))
+            .or_insert_with(|| rule.namespace(owner, rust_module));
+    }
+    let mut ordered: Vec<Namespace> = unique.values().cloned().collect();
+    ordered.sort();
+    ordered.dedup();
+    let mut ranks: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for ((owner, rust_module), namespace) in unique {
+        let rank = ordered
+            .binary_search(&namespace)
+            .expect("every namespace in unique is in ordered");
+        ranks
+            .entry(owner.to_owned())
+            .or_default()
+            .insert(rust_module.to_owned(), rank);
+    }
+    let rank_of = |owner: &CargoPackageId, rust_module: &str| -> usize {
+        ranks[owner.0.as_str()][rust_module]
+    };
+    manifest.types.sort_by(|left, right| {
+        rank_of(&left.owner, &left.rust_module)
+            .cmp(&rank_of(&right.owner, &right.rust_module))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
     });
-    manifest.errors.sort_by_cached_key(|item| {
-        (
-            rule.namespace(&item.owner, &item.rust_module),
-            item.name.clone(),
-            item.id.clone(),
-        )
+    manifest.errors.sort_by(|left, right| {
+        rank_of(&left.owner, &left.rust_module)
+            .cmp(&rank_of(&right.owner, &right.rust_module))
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
     });
-    manifest.functions.sort_by_cached_key(|item| {
-        (
-            rule.namespace(&item.owner, &item.rust_module),
-            item.callable.host_name.clone(),
-            item.callable.rust_name.clone(),
-        )
+    manifest.functions.sort_by(|left, right| {
+        rank_of(&left.owner, &left.rust_module)
+            .cmp(&rank_of(&right.owner, &right.rust_module))
+            .then_with(|| left.callable.host_name.cmp(&right.callable.host_name))
+            .then_with(|| left.callable.rust_name.cmp(&right.callable.rust_name))
     });
-    manifest.resources.sort_by_cached_key(|item| {
-        (
-            rule.namespace(&item.owner, &item.rust_module),
-            item.name.clone(),
-        )
+    manifest.resources.sort_by(|left, right| {
+        rank_of(&left.owner, &left.rust_module)
+            .cmp(&rank_of(&right.owner, &right.rust_module))
+            .then_with(|| left.name.cmp(&right.name))
     });
-    manifest.constants.sort_by_cached_key(|item| {
-        (
-            rule.namespace(&item.owner, &item.rust_module),
-            item.host_name.clone(),
-        )
+    manifest.constants.sort_by(|left, right| {
+        rank_of(&left.owner, &left.rust_module)
+            .cmp(&rank_of(&right.owner, &right.rust_module))
+            .then_with(|| left.host_name.cmp(&right.host_name))
     });
 }
 
-/// Collect identities, reporting each one that repeats.
-fn unique_ids(
+/// Collect borrowed `(owner, id)` identities, reporting each one that repeats.
+fn unique_ids<'a>(
     kind: &'static str,
-    values: impl Iterator<Item = DefinitionId>,
+    capacity: usize,
+    values: impl Iterator<Item = (&'a str, &'a str)>,
     problems: &mut Vec<RegistryError>,
-) -> BTreeSet<DefinitionId> {
-    let mut seen = BTreeSet::new();
-    for value in values {
-        if !seen.insert(value.clone()) {
+) -> HashSet<(&'a str, &'a str)> {
+    let mut seen = HashSet::with_capacity(capacity);
+    for (owner, id) in values {
+        if !seen.insert((owner, id)) {
             problems.push(RegistryError::DuplicateIdentity {
                 kind,
-                identity: value,
+                identity: DefinitionId::new(owner, id),
             });
         }
     }
@@ -436,11 +885,11 @@ fn unique_ids(
 /// registered.
 fn collect_missing_types(
     reference: &TypeRef,
-    types: &BTreeSet<DefinitionId>,
+    types: &HashSet<(&str, &str)>,
     missing: &mut BTreeSet<DefinitionId>,
 ) {
     if let TypeRef::Named { identity } = reference
-        && !types.contains(identity)
+        && !types.contains(&(identity.owner.0.as_str(), identity.id.as_str()))
     {
         missing.insert(identity.clone());
     }
@@ -452,6 +901,7 @@ fn collect_missing_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::discovery;
 
     #[test]
     fn every_problem_is_reported_after_a_count() {
@@ -467,6 +917,33 @@ mod tests {
         assert_eq!(
             errors.to_string(),
             "the Rust API has 2 problems:\n  - constant `A` breaks a field rule\n  - two exports share the native name `__bimetal_function_app_0`"
+        );
+    }
+
+    #[test]
+    fn streaming_manifest_hash_matches_contract_json_hash() {
+        let manifest = Manifest {
+            package_name: "demo".to_owned(),
+            package_version: "1.0.0".to_owned(),
+            types: vec![type_def(
+                "demo",
+                "demo::models",
+                "demo::models::Item",
+                "Item",
+                Some("An item."),
+                TypeShape::Struct {
+                    fields: vec![simple_field("id", "id", None, TypeRef::String, true)],
+                },
+            )],
+            errors: Vec::new(),
+            functions: Vec::new(),
+            resources: Vec::new(),
+            constants: Vec::new(),
+        };
+        let json = serde_json::to_string(&manifest).expect("manifest serializes");
+        assert_eq!(
+            manifest_hash(&manifest),
+            discovery::contract_hash(json.as_bytes())
         );
     }
 }

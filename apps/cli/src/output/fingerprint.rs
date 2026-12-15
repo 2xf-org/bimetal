@@ -12,16 +12,17 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, GeneratedState};
 use crate::paths;
 
-use super::publish::{self, OwnedFile};
+#[cfg(test)]
+use super::publish::OwnedFile;
 use super::scratch;
 
 /// The offset basis and the prime of 128-bit FNV-1a.
@@ -60,12 +61,27 @@ impl Fingerprint {
     /// so large binaries (`.wasm`, `.so`, `.node`) never allocate a whole-file
     /// buffer.
     pub(crate) fn add_file(&mut self, path: &Path) -> Result<()> {
+        let mut buffer = [0_u8; 64 * 1024];
+        self.add_file_with_buffer(path, &mut buffer)
+    }
+
+    /// Stream the contents of `path` using a caller-owned scratch buffer.
+    pub(crate) fn add_file_with_buffer(&mut self, path: &Path, buffer: &mut [u8]) -> Result<()> {
         let mut file =
             File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-        let mut buffer = [0_u8; 64 * 1024];
+        self.add_reader_with_buffer(&mut file, path, buffer)
+    }
+
+    /// Stream an already-open reader into this fingerprint using `buffer`.
+    fn add_reader_with_buffer(
+        &mut self,
+        file: &mut File,
+        path: &Path,
+        buffer: &mut [u8],
+    ) -> Result<()> {
         loop {
             let count = file
-                .read(&mut buffer)
+                .read(buffer)
                 .with_context(|| format!("failed to read {}", path.display()))?;
             if count == 0 {
                 return Ok(());
@@ -74,10 +90,17 @@ impl Fingerprint {
         }
     }
 
-    /// Fold one input in under its name: a file by its contents, a directory
-    /// by the files in it that git would track, except hidden ones, as Cargo
-    /// watches a directory by its files, and a missing path by its absence.
-    pub(crate) fn add_input(&mut self, kind: &str, name: &str, path: &Path) -> Result<()> {
+    /// Fold one input in under its name using a caller-owned read buffer: a
+    /// file by its contents, a directory by the files in it that git would
+    /// track, except hidden ones, as Cargo watches a directory by its files,
+    /// and a missing path by its absence.
+    pub(crate) fn add_input_with_buffer(
+        &mut self,
+        kind: &str,
+        name: &str,
+        path: &Path,
+        buffer: &mut [u8],
+    ) -> Result<()> {
         self.add_bytes(kind.as_bytes());
         self.add_bytes(name.as_bytes());
         self.add_bytes(&[0]);
@@ -89,7 +112,7 @@ impl Fingerprint {
         };
         if !metadata.is_dir() {
             self.add_bytes(&[1]);
-            self.add_file(path)?;
+            self.add_file_with_buffer(path, buffer)?;
             self.add_bytes(&[0]);
             return Ok(());
         }
@@ -98,7 +121,7 @@ impl Fingerprint {
             let relative = paths::portable(file.strip_prefix(path)?)?;
             self.add_bytes(relative.as_bytes());
             self.add_bytes(&[0]);
-            self.add_file(&file)?;
+            self.add_file_with_buffer(&file, buffer)?;
             self.add_bytes(&[0]);
         }
         Ok(())
@@ -170,8 +193,9 @@ pub(super) fn file_fingerprint(path: &Path) -> Result<String> {
 /// Return the fingerprint of the local inputs as they are now.
 pub(crate) fn local_fingerprint(local: &LocalInputs) -> Result<String> {
     let mut fingerprint = Fingerprint::new();
+    let mut buffer = [0_u8; 64 * 1024];
     for path in &local.files {
-        fingerprint.add_input("file:", &path.to_string_lossy(), path)?;
+        fingerprint.add_input_with_buffer("file:", &path.to_string_lossy(), path, &mut buffer)?;
     }
     for name in &local.environment {
         let value = env::var_os(name);
@@ -187,9 +211,118 @@ pub(crate) fn local_fingerprint(local: &LocalInputs) -> Result<String> {
     Ok(fingerprint.finish())
 }
 
+/// Hash in-memory staged files exactly as [`output_fingerprint`] hashes them
+/// on disk, avoiding a second read of every published file.
+pub(super) fn output_fingerprint_bytes<'a>(
+    files: impl Iterator<Item = (crate::config::Host, &'a Path, &'a [u8])>,
+) -> Result<String> {
+    let mut entries = BTreeMap::new();
+    for (host, relative, bytes) in files {
+        let name = format!("{}:{}", host.name(), paths::portable(relative)?);
+        entries.insert(name, bytes);
+    }
+    let mut fingerprint = Fingerprint::new();
+    for (name, bytes) in entries {
+        fingerprint.add_bytes(name.as_bytes());
+        fingerprint.add_bytes(&[0]);
+        fingerprint.add_bytes(bytes);
+        fingerprint.add_bytes(&[0]);
+    }
+    Ok(fingerprint.finish())
+}
+
+/// Hash the published files directly from `bimetal.toml`'s recorded state,
+/// reusing one `PathBuf` and one read buffer instead of building intermediate
+/// maps of `OwnedFile`s.
+fn output_fingerprint_state(root: &Path, generated: &GeneratedState) -> Result<Option<String>> {
+    let mut fingerprint = Fingerprint::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut path = PathBuf::new();
+    // `generated.records()` yields Python before TypeScript, matching
+    // lexicographical order on `"python:..."` vs `"typescript:..."`.
+    for (host, record) in generated.records() {
+        let project = paths::normalized(&root.join(paths::parse(&record.project)?));
+        let host_name = host.name();
+        let fast_sorted = record
+            .files
+            .iter()
+            .all(|value| is_canonical_portable(value))
+            && record.files.windows(2).all(|pair| pair[0] < pair[1]);
+        if fast_sorted {
+            for relative in &record.files {
+                path.clear();
+                path.push(&project);
+                if MAIN_SEPARATOR == '/' {
+                    path.push(relative);
+                } else {
+                    path.push(paths::parse(relative)?);
+                }
+                if !hash_output_file(&mut fingerprint, host_name, relative, &path, &mut buffer)? {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let mut entries = BTreeMap::new();
+            for value in &record.files {
+                let relative = paths::parse(value)?;
+                let portable = paths::portable(&relative)?;
+                entries.insert(portable, project.join(relative));
+            }
+            for (portable, file_path) in entries {
+                if !hash_output_file(
+                    &mut fingerprint,
+                    host_name,
+                    &portable,
+                    &file_path,
+                    &mut buffer,
+                )? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(fingerprint.finish()))
+}
+
+fn is_canonical_portable(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('\\')
+        && value
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn hash_output_file(
+    fingerprint: &mut Fingerprint,
+    host_name: &str,
+    portable: &str,
+    path: &Path,
+    buffer: &mut [u8],
+) -> Result<bool> {
+    let Ok(mut file) = File::open(path) else {
+        // A missing owned file can never fingerprint as up to date.
+        return Ok(false);
+    };
+    if !file
+        .metadata()
+        .with_context(|| format!("failed to read {}", path.display()))?
+        .is_file()
+    {
+        return Ok(false);
+    }
+    fingerprint.add_bytes(host_name.as_bytes());
+    fingerprint.add_bytes(b":");
+    fingerprint.add_bytes(portable.as_bytes());
+    fingerprint.add_bytes(&[0]);
+    fingerprint.add_reader_with_buffer(&mut file, path, buffer)?;
+    fingerprint.add_bytes(&[0]);
+    Ok(true)
+}
+
 /// Hash the published files exactly as `check` compares them, each by its
 /// host and its path in the host's project, so that the fingerprint is the
 /// same wherever the checkout and the projects are.
+#[cfg(test)]
 pub(super) fn output_fingerprint(owned: &BTreeMap<PathBuf, OwnedFile>) -> Result<Option<String>> {
     let mut names = BTreeMap::new();
     for (path, file) in owned {
@@ -197,16 +330,23 @@ pub(super) fn output_fingerprint(owned: &BTreeMap<PathBuf, OwnedFile>) -> Result
         names.insert(name, path);
     }
     let mut fingerprint = Fingerprint::new();
+    let mut buffer = [0_u8; 64 * 1024];
     for (name, path) in names {
-        if path.is_file() {
-            fingerprint.add_bytes(name.as_bytes());
-            fingerprint.add_bytes(&[0]);
-            fingerprint.add_file(path)?;
-            fingerprint.add_bytes(&[0]);
-        } else {
+        let Ok(mut file) = File::open(path) else {
             // A missing owned file can never fingerprint as up to date.
             return Ok(None);
+        };
+        if !file
+            .metadata()
+            .with_context(|| format!("failed to read {}", path.display()))?
+            .is_file()
+        {
+            return Ok(None);
         }
+        fingerprint.add_bytes(name.as_bytes());
+        fingerprint.add_bytes(&[0]);
+        fingerprint.add_reader_with_buffer(&mut file, path, &mut buffer)?;
+        fingerprint.add_bytes(&[0]);
     }
     Ok(Some(fingerprint.finish()))
 }
@@ -221,7 +361,7 @@ pub(crate) fn generated_up_to_date(config: &Config, current: &Sources) -> Result
     if generated.source_fingerprint != current.fingerprint {
         return Ok(false);
     }
-    let outputs = output_fingerprint(&publish::owned_files(config.root(), generated)?)?;
+    let outputs = output_fingerprint_state(config.root(), generated)?;
     Ok(outputs.as_deref() == Some(recorded))
 }
 

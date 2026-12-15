@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{panic, thread};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
@@ -12,6 +12,10 @@ use super::config_files::ConfigFiles;
 /// The rustc that Cargo runs for an application.
 #[derive(Debug, Clone)]
 pub(crate) struct Toolchain {
+    /// The executable passed to `Command::new`, for lazy sysroot lookup.
+    executable: OsString,
+    /// The directory in which rustc is run, so rustup picks the same toolchain.
+    directory: PathBuf,
     /// The host target triple.
     host: String,
     /// What `rustc -vV` reports, except the host.
@@ -20,8 +24,8 @@ pub(crate) struct Toolchain {
     commit_hash: Option<String>,
     /// The version, such as `1.94.0`.
     release: String,
-    /// The toolchain directory.
-    sysroot: PathBuf,
+    /// The toolchain directory, queried lazily only when compiling.
+    sysroot: OnceLock<PathBuf>,
 }
 
 impl Toolchain {
@@ -36,16 +40,7 @@ impl Toolchain {
         let executable = config
             .tool(directory, "rustc")
             .map_or_else(|| OsString::from("rustc"), PathBuf::into_os_string);
-        // Each run starts rustup and rustc, so the two run at once.
-        let (version, sysroot) = thread::scope(|scope| {
-            let sysroot = scope.spawn(|| run(&executable, directory, &["--print", "sysroot"]));
-            let version = run(&executable, directory, &["-vV"]);
-            let sysroot = sysroot
-                .join()
-                .unwrap_or_else(|panic| panic::resume_unwind(panic));
-            (version, sysroot)
-        });
-        let version = version?;
+        let version = run(&executable, directory, &["-vV"])?;
         let field = |name: &str| {
             version
                 .lines()
@@ -60,13 +55,14 @@ impl Toolchain {
             .lines()
             .filter(|line| !line.starts_with("host:"))
             .collect();
-        let sysroot = PathBuf::from(sysroot?.trim());
         Ok(Self {
+            executable,
+            directory: directory.to_path_buf(),
             host,
             identity: identity.join("\n"),
             commit_hash,
             release,
-            sysroot,
+            sysroot: OnceLock::new(),
         })
     }
 
@@ -99,13 +95,20 @@ impl Toolchain {
     /// Return the directory that rustc reads the standard library's sources
     /// from when the `rust-src` component is installed. Code that the standard
     /// library inlines into a crate then names its files there.
-    #[must_use]
-    pub(crate) fn library_source_directory(&self) -> PathBuf {
-        self.sysroot
-            .join("lib")
-            .join("rustlib")
-            .join("src")
-            .join("rust")
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `rustc --print sysroot` fails.
+    pub(crate) fn library_source_directory(&self) -> Result<PathBuf> {
+        let sysroot = match self.sysroot.get() {
+            Some(sysroot) => sysroot,
+            None => {
+                let output = run(&self.executable, &self.directory, &["--print", "sysroot"])?;
+                let path = PathBuf::from(output.trim());
+                self.sysroot.get_or_init(|| path)
+            }
+        };
+        Ok(sysroot.join("lib").join("rustlib").join("src").join("rust"))
     }
 
     /// Return the directory name that the standard library was built with,

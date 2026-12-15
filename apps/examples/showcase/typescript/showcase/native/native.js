@@ -1887,16 +1887,16 @@ function __wbg_get_imports() {
             const ret = arg0.length;
             return ret;
         },
+        __wbg_new_14f985b16f0106aa: function(arg0, arg1) {
+            const ret = new TypeError(getStringFromWasm0(arg0, arg1));
+            return ret;
+        },
         __wbg_new_32b398fb48b6d94a: function() {
             const ret = new Array();
             return ret;
         },
-        __wbg_new_40fadd945ef41a28: function(arg0, arg1) {
+        __wbg_new_5cd9b9669517c2fb: function(arg0, arg1) {
             const ret = new RangeError(getStringFromWasm0(arg0, arg1));
-            return ret;
-        },
-        __wbg_new_58d61daed2b6f878: function(arg0, arg1) {
-            const ret = new TypeError(getStringFromWasm0(arg0, arg1));
             return ret;
         },
         __wbg_new_7796ffc7ed656783: function() {

@@ -151,7 +151,7 @@ function __wbg_get_imports() {
             const ret = arg0.length;
             return ret;
         },
-        __wbg_new_58d61daed2b6f878: function(arg0, arg1) {
+        __wbg_new_14f985b16f0106aa: function(arg0, arg1) {
             const ret = new TypeError(getStringFromWasm0(arg0, arg1));
             return ret;
         },

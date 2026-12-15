@@ -224,26 +224,40 @@ pub(crate) fn parameter_name(param: &ParamDef) -> String {
 /// `Object.prototype`.
 #[must_use]
 pub(super) fn spec_literal(spec: &Value) -> String {
+    let mut out = String::new();
+    push_spec_literal(&mut out, spec);
+    out
+}
+
+/// Append a schema literal directly to `out` without intermediate allocations.
+pub(super) fn push_spec_literal(out: &mut String, spec: &Value) {
     match spec {
-        Value::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(spec_literal)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Object(entries) => {
-            let entries: String = entries
-                .iter()
-                .map(|(key, spec)| {
-                    format!(", {}: {}", javascript_property(key), spec_literal(spec))
-                })
-                .collect();
-            format!("{{__proto__: null{entries}}}")
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_spec_literal(out, item);
+            }
+            out.push(']');
         }
-        // Schemas hold strings, integer table indices, and nulls.
-        other => other.to_string(),
+        Value::Object(entries) => {
+            out.push_str("{__proto__: null");
+            for (key, value) in entries {
+                out.push_str(", ");
+                push_javascript_property(out, key);
+                out.push_str(": ");
+                push_spec_literal(out, value);
+            }
+            out.push('}');
+        }
+        Value::Null => out.push_str("null"),
+        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        Value::Number(value) => {
+            let _ = write!(out, "{value}");
+        }
+        Value::String(value) => literal::push_quoted(out, value),
     }
 }
 
@@ -546,15 +560,42 @@ pub(super) fn typescript_documentation_text(
     value: &str,
     context: &TypeScriptContext<'_>,
 ) -> String {
-    let mut rendered = documentation::remove_rustdoc_link_brackets(value);
-    let callables = context.contract.manifest.callables();
-    for callable in callables {
-        rendered = rendered.replace(
-            &format!("`{}`", callable.rust_name),
-            &format!("`{}`", callable.host_name),
-        );
+    let rendered = documentation::remove_rustdoc_link_brackets(value);
+    let renames = context.contract.typescript_callable_renames();
+    if renames.is_empty() || !rendered.contains('`') {
+        return rendered.into_owned();
     }
-    rendered
+    let bytes = rendered.as_bytes();
+    let mut output: Option<String> = None;
+    let mut copied = 0;
+    let mut cursor = 0;
+    while let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == b'`') {
+        let start = cursor + offset;
+        let Some(end_offset) = bytes[start + 1..].iter().position(|&byte| byte == b'`') else {
+            break;
+        };
+        let end = start + 1 + end_offset;
+        let candidate = &rendered[start + 1..end];
+        if let Some(&replacement) = renames.get(candidate) {
+            let out = output.get_or_insert_with(|| String::with_capacity(rendered.len()));
+            out.push_str(&rendered[copied..start]);
+            out.push('`');
+            out.push_str(replacement);
+            out.push('`');
+            copied = end + 1;
+            cursor = end + 1;
+        } else {
+            // Leave the closing backtick available as the start of a later span.
+            cursor = end;
+        }
+    }
+    match output {
+        Some(mut out) => {
+            out.push_str(&rendered[copied..]);
+            out
+        }
+        None => rendered.into_owned(),
+    }
 }
 
 /// Keep authored continuation lines visually inside their TSDoc block tag.
@@ -578,10 +619,19 @@ pub(super) fn typescript_property(value: &str) -> String {
 /// key is computed, which defines an own property instead.
 #[must_use]
 pub(super) fn javascript_property(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 4);
+    push_javascript_property(&mut out, value);
+    out
+}
+
+/// Append a JavaScript object-literal property key directly to `out`.
+fn push_javascript_property(out: &mut String, value: &str) {
     if value == "__proto__" {
-        format!("[{}]", literal::quoted(value))
+        out.push_str("[\"__proto__\"]");
+    } else if literal::is_identifier(value) {
+        out.push_str(value);
     } else {
-        typescript_property(value)
+        literal::push_quoted(out, value);
     }
 }
 

@@ -43,22 +43,33 @@ pub(super) fn read_contract(library_path: &Path, package_name: &str) -> Result<D
     if result.payload.is_null() {
         bail!("the generated Bimetal link crate panicked during contract discovery");
     }
-    // SAFETY: the discovery ABI returns a live NUL-terminated string.
-    let payload = unsafe { CStr::from_ptr(result.payload) }
-        .to_bytes()
-        .to_vec();
-    // SAFETY: the payload came from this library and is freed once.
-    unsafe { free(result.payload) };
+    struct PayloadGuard<'lib> {
+        payload: *mut c_char,
+        free: Symbol<'lib, FreeFn>,
+    }
+    impl Drop for PayloadGuard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the payload came from this library and is freed once.
+            unsafe { (self.free)(self.payload) };
+        }
+    }
+    let guard = PayloadGuard {
+        payload: result.payload,
+        free,
+    };
+    // SAFETY: the discovery ABI returns a live NUL-terminated string valid
+    // until `guard` drops.
+    let payload = unsafe { CStr::from_ptr(guard.payload) }.to_bytes();
     match result.status {
         discovery::SUCCESS => Ok(DiscoveredContract {
-            manifest: serde_json::from_slice(&payload)?,
-            hash: discovery::contract_hash(&payload),
+            manifest: serde_json::from_slice(payload)?,
+            hash: discovery::contract_hash(payload),
         }),
         // The payload lists every problem in the user's words.
-        discovery::ERROR => bail!("{}", String::from_utf8_lossy(&payload)),
+        discovery::ERROR => bail!("{}", String::from_utf8_lossy(payload)),
         discovery::PANIC => bail!(
             "the generated Bimetal link crate panicked during contract discovery: {}",
-            String::from_utf8_lossy(&payload)
+            String::from_utf8_lossy(payload)
         ),
         status => bail!("bimetal discovery returned unknown status {status}"),
     }

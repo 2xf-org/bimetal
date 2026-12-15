@@ -29,7 +29,7 @@ Bimetal compiles the targets at once, each with `cargo rustc --locked` and an ex
 
 `check` runs only discovery and Wasm, and `build` starts the Python and native builds beside them. Discovery inherits the release profile so it sees the extension's `cfg(debug_assertions)`.
 
-Every native build unwinds on a panic whatever the application's profiles say, so each host can report it, and a panic during discovery can't abort the CLI. Each build caps its Cargo jobs at its share of the machine's cores, unless `CARGO_BUILD_JOBS` or `build.jobs` sets them, so the builds together start no more jobs than the machine can run. These builds use different profiles, and Wasm its own target directory, so none waits for another's Cargo lock.
+Every native build unwinds on a panic whatever the application's profiles say, so each host can report it, and a panic during discovery can't abort the CLI. Each build caps its Cargo jobs at its share of the machine's cores, unless `CARGO_BUILD_JOBS` or `build.jobs` sets them, so the builds together start no more jobs than the machine can run. These builds use different profiles, and Wasm its own target directory, so none waits for another's Cargo lock. Each workspace isolates its uplifted outputs under its `link-<workspace>/artifacts` target directory while sharing Cargo's intermediate cache through `build.build-dir`, so concurrent git worktrees sharing `CARGO_TARGET_DIR` reuse compiled dependencies without overwriting each other's artifacts.
 
 A build that waits for the lock of a build directory another Cargo command holds says so as it starts waiting. Each build shows the warnings no other build showed.
 
@@ -45,7 +45,7 @@ The extension is built for the same platform as discovery, with the same configu
 
 ## 7. Render
 
-The generator of each enabled host writes into `<stage>/<host>/`, a staging directory in `.bimetal/`, as its files go in the host's project.
+The generator of each enabled host stages its files in memory, keyed by host and relative path, as they go in the host's project.
 
 Python gets modules with Pydantic models, a runtime, `bimetal.py`, and a `native.pyi` stub for the extension. The extension carries a hash of its contract in `__bimetal_contract__`, and `bimetal.py` compares it with the hash it was generated from at import. The generated modules import whole modules, such as `typing` and `pydantic`, and the runtime as `bimetal`, and reach every name through them. Both sides hash the discovery JSON with `bimetal_ir::discovery::contract_hash`, and both take Python parameter names from `bimetal_ir::python_names`. NumPy is imported only by a package whose contract passes buffers.
 
@@ -53,17 +53,17 @@ TypeScript gets a `.js` file and a `.d.ts` file for each module, a private `runt
 
 ## 8. Publish
 
-Bimetal maps each staged `<host>/<file>` to `<project>/<file>`, checks every destination, copies each staged file whose bytes changed into place through a temporary file beside it, deletes the stale files that are its own, and records the result in `[generated]` last. Previous files are where their records put them, so a disabled host's files, and those of a project that moved, are stale. A build that stops midway leaves only Bimetal's files, which the next build adopts. [Generated files](../reference/generated.md) has the rules.
+Bimetal maps each staged file to `<project>/<file>`, checks every destination, writes each file whose bytes changed into place through a temporary file beside it, deletes the stale files that are its own, and records the result in `[generated]` last. Previous files are where their records put them, so a disabled host's files, and those of a project that moved, are stale. A build that stops midway leaves only Bimetal's files, which the next build adopts. [Generated files](../reference/generated.md) has the rules.
 
 ## 9. Install the native artifacts
 
 `build` copies the libraries of the Python and native builds into the hosts' projects, and record each one's size, modification time and content fingerprint in `.bimetal/native.json`, beside the source fingerprint and the local inputs. A later build hashes an artifact again only when its size or time changed. An artifact is copied beside its destination and renamed into place only when its bytes changed.
 
-No artifact goes through the staging tree or `[generated]`. `output::native_file` names each platform's artifact from the file that implies it, the Python stub or the TypeScript runtime, so publication deletes every platform's artifacts with a stale one.
+No artifact goes through `[generated]`. `output::native_file` names each platform's artifact from the file that implies it, the Python stub or the TypeScript runtime, so publication deletes every platform's artifacts with a stale one.
 
 ## Locks
 
-Bimetal holds `.bimetal/build.lock` during a command, so two commands can't build the same application at the same time, and a command that has to wait says so. Before it publishes, Bimetal reads `bimetal.toml` and the source fingerprint again, and stops if either changed during the build. Once it holds the lock, a command deletes the staging directories an interrupted one left in `.bimetal/`, where native artifacts are also copied before they replace the installed ones.
+Bimetal holds `.bimetal/build.lock` during a command, so two commands can't build the same application at the same time, and a command that has to wait says so. Before it publishes, Bimetal reads `bimetal.toml` and the source fingerprint again, and stops if either changed during the build. Once it holds the lock, a command cleans up any leftover temporary directories an interrupted older run left in `.bimetal/`.
 
 ## Why the contract comes from a native build
 

@@ -10,13 +10,14 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
 use napi_sys as sys;
 
-use super::env::{self, CallInfo, Callback, DefinedClass, Env, napi};
+use super::env::{self, CallInfo, Callback, Env, napi};
 use super::error::Error;
 use super::value::{Kind, Value};
 use crate::ir::discovery;
@@ -107,13 +108,12 @@ fn tag<C: Class>() -> sys::napi_type_tag {
 /// Returns the error of the class's constructor, which is pending.
 pub fn instance<C: Class>(env: Env<'_>, value: C) -> Result<Value<'_>, Error> {
     let descriptor = ptr::from_ref(C::descriptor()).addr();
-    let class = env
+    let &constructor = env
         .state()?
         .classes
-        .iter()
-        .find(|class| class.descriptor == descriptor)
+        .get(&descriptor)
         .ok_or_else(|| Error::Message("the class of the resource is not defined".to_owned()))?;
-    let constructor = env.reference(class.constructor)?;
+    let constructor = env.reference(constructor)?;
     PENDING.set(Some(Box::new(value)));
     let instance = constructor.construct([]);
     // The constructor took the object, unless it failed first.
@@ -267,7 +267,7 @@ pub unsafe fn register(
             env.string(discovery::CONTRACT_HASH_ATTRIBUTE)?,
             env.string(contract_hash)?,
         )?;
-        let mut classes = Vec::new();
+        let mut classes = HashMap::new();
         let defined = (|| -> Result<(), Error> {
             for registration in inventory::iter::<Registration> {
                 match registration {
@@ -278,10 +278,7 @@ pub unsafe fn register(
                     Registration::Class(class) => {
                         let defined = define_class(env, class)?;
                         exports.set_property(env.string(class.name)?, defined)?;
-                        classes.push(DefinedClass {
-                            descriptor: ptr::from_ref(*class).addr(),
-                            constructor: env.keep(defined)?,
-                        });
+                        classes.insert(ptr::from_ref(*class).addr(), env.keep(defined)?);
                     }
                 }
             }
@@ -291,8 +288,8 @@ pub unsafe fn register(
             // SAFETY: every constructor reference was created in this live
             // environment on this thread and is deleted once.
             unsafe {
-                for class in classes {
-                    sys::napi_delete_reference(env.raw, class.constructor);
+                for constructor in classes.into_values() {
+                    sys::napi_delete_reference(env.raw, constructor);
                 }
             }
             return Err(error);

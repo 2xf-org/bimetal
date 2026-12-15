@@ -243,7 +243,8 @@ struct ConfigData {
     generated: GeneratedState,
 }
 
-/// Parsed configuration plus the original editable TOML document.
+/// Parsed configuration plus the original source text for comment-preserving
+/// updates of `[generated]`.
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     /// Canonical path to `bimetal.toml`.
@@ -252,7 +253,7 @@ pub(crate) struct Config {
     pub(crate) settings: Settings,
     /// Last successfully published generated state.
     pub(crate) generated: GeneratedState,
-    document: DocumentMut,
+    source: String,
 }
 
 impl Config {
@@ -286,39 +287,12 @@ impl Config {
             .with_context(|| format!("cannot find Bimetal configuration {}", path.display()))?;
         let source = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let generated = generated_offset(&source);
-        let in_generated = |span: Option<Range<usize>>| {
-            generated
-                .zip(span)
-                .is_some_and(|(generated, span)| span.start >= generated)
+        let data: ConfigData = match toml::from_str(&source) {
+            Ok(data) => data,
+            // Re-parse with toml_edit only on failure so spans and recovery
+            // hints for conflicts or invalid tables stay identical.
+            Err(_) => parse_config_with_diagnostics(&path, &source)?,
         };
-        let parsed = Document::parse(source).map_err(|error: TomlError| {
-            let in_generated = in_generated(error.span());
-            let error =
-                anyhow::Error::new(error).context(format!("failed to parse {}", path.display()));
-            if in_generated {
-                // Parallel builds conflict on the fingerprints, and any side
-                // of the conflict is a start that the next build corrects.
-                error.context(
-                    "the [generated] tables of bimetal.toml are not valid TOML, as after a merge conflict in them. Bimetal rewrites them: keep either side of the conflict, or delete the tables, and run `bimetal build`",
-                )
-            } else {
-                error
-            }
-        })?;
-        let data: ConfigData =
-            toml_edit::de::from_document(parsed.clone()).map_err(|error: de::Error| {
-                let in_generated = in_generated(error.span());
-                let error = anyhow::Error::new(error)
-                    .context(format!("invalid Bimetal configuration in {}", path.display()));
-                if in_generated {
-                    error.context(
-                        "the [generated] tables of bimetal.toml are not what this Bimetal writes: delete them, and run `bimetal build`",
-                    )
-                } else {
-                    error
-                }
-            })?;
         let settings = Settings {
             application: data.application,
             python: data.python,
@@ -334,7 +308,7 @@ impl Config {
             path,
             settings,
             generated: data.generated,
-            document: parsed.into_mut(),
+            source,
         })
     }
 
@@ -348,10 +322,18 @@ impl Config {
 
     /// Replace only the generated subtree in the retained TOML document.
     pub(crate) fn render_generated(&self, generated: &GeneratedState) -> Result<String> {
-        let mut fragment: DocumentMut = generated_tables(generated)
+        let crlf = self.source.contains("\r\n");
+        let tables = generated_tables(generated);
+        if let Some(rendered) = splice_generated(&self.source, &tables) {
+            return Ok(rendered);
+        }
+        let mut fragment: DocumentMut = tables
             .parse()
             .context("failed to render generated Bimetal configuration")?;
-        let mut document = self.document.clone();
+        let mut document: DocumentMut = self
+            .source
+            .parse()
+            .context("failed to parse retained Bimetal configuration")?;
         let generated_decor = match document.remove("generated") {
             Some(Item::Table(table)) => table.decor().clone(),
             // toml_edit keeps comments after the last key as the document's
@@ -377,13 +359,142 @@ impl Config {
         table.set_position(Some(position));
         number_tables(table, &mut position);
         document["generated"] = tables;
-        Ok(document.to_string())
+        let rendered = document.to_string();
+        if crlf {
+            Ok(normalize_crlf(&rendered))
+        } else {
+            Ok(rendered)
+        }
     }
 
     /// Render the user-owned tables canonically, for source fingerprinting.
     pub(crate) fn settings_fingerprint_source(&self) -> Result<String> {
         toml::to_string(&self.settings).context("failed to render the settings of bimetal.toml")
     }
+}
+
+/// Ensure every line break in `text` is CRLF without doubling existing CRLFs.
+#[must_use]
+fn normalize_crlf(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut parts = text.split('\n');
+    if let Some(first) = parts.next() {
+        result.push_str(first);
+        for part in parts {
+            if !result.ends_with('\r') {
+                result.push('\r');
+            }
+            result.push('\n');
+            result.push_str(part);
+        }
+    }
+    result
+}
+
+/// Re-parse invalid configuration text with `toml_edit` to produce span-aware
+/// recovery messages when `[generated]` holds a merge conflict or stale fields.
+fn parse_config_with_diagnostics(path: &Path, source: &str) -> Result<ConfigData> {
+    let generated = generated_offset(source);
+    let in_generated = |span: Option<Range<usize>>| {
+        generated
+            .zip(span)
+            .is_some_and(|(generated, span)| span.start >= generated)
+    };
+    let parsed = Document::parse(source.to_owned()).map_err(|error: TomlError| {
+        let in_generated = in_generated(error.span());
+        let error =
+            anyhow::Error::new(error).context(format!("failed to parse {}", path.display()));
+        if in_generated {
+            // Parallel builds conflict on the fingerprints, and any side
+            // of the conflict is a start that the next build corrects.
+            error.context(
+                "the [generated] tables of bimetal.toml are not valid TOML, as after a merge conflict in them. Bimetal rewrites them: keep either side of the conflict, or delete the tables, and run `bimetal build`",
+            )
+        } else {
+            error
+        }
+    })?;
+    toml_edit::de::from_document(parsed).map_err(|error: de::Error| {
+        let in_generated = in_generated(error.span());
+        let error = anyhow::Error::new(error)
+            .context(format!("invalid Bimetal configuration in {}", path.display()));
+        if in_generated {
+            error.context(
+                "the [generated] tables of bimetal.toml are not what this Bimetal writes: delete them, and run `bimetal build`",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// Replace `[generated]` at the end of `source` directly without parsing the
+/// generated tables into a `toml_edit` CST. Returns `None` when a user table
+/// or trailing comment appears after `[generated]`, or when `source` uses
+/// CRLF or another unusual layout.
+#[must_use]
+fn splice_generated(source: &str, tables: &str) -> Option<String> {
+    if source.contains('\r') {
+        return None;
+    }
+    let offset = generated_offset(source);
+    match offset {
+        Some(offset) => {
+            let prefix = &source[..offset];
+            let tail = &source[offset..];
+            if !tail.starts_with("[generated]\n") {
+                return None;
+            }
+            if has_generated_key(prefix) {
+                return None;
+            }
+            for line in tail.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with('[')
+                    && !trimmed.starts_with("[generated]")
+                    && !trimmed.starts_with("[generated.")
+                {
+                    return None;
+                }
+            }
+            // Fall back to `toml_edit` when trailing comments follow the last
+            // key of `[generated]` so user comments at the end are preserved.
+            if tail
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(|line| line.trim_start().starts_with('#'))
+            {
+                return None;
+            }
+            let mut rendered = String::with_capacity(prefix.len() + tables.len());
+            rendered.push_str(prefix);
+            rendered.push_str(tables);
+            Some(rendered)
+        }
+        None => {
+            if !source.ends_with('\n') || has_generated_key(source) {
+                return None;
+            }
+            let mut rendered = String::with_capacity(source.len() + 1 + tables.len());
+            rendered.push_str(source);
+            rendered.push('\n');
+            rendered.push_str(tables);
+            Some(rendered)
+        }
+    }
+}
+
+/// Return whether `source` contains any top-level key or header starting with
+/// `generated` (such as an inline `generated = { ... }` table).
+#[must_use]
+fn has_generated_key(source: &str) -> bool {
+    source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("generated")
+            || trimmed.starts_with("[generated")
+            || trimmed.starts_with("[[generated")
+    })
 }
 
 /// Number the tables nested in `table` after `position`, in the order they
@@ -523,10 +634,11 @@ fn string_array(values: &[String]) -> String {
     if values.is_empty() {
         return "[]".to_owned();
     }
-    let mut source = String::from("[\n");
+    let mut source = String::with_capacity(values.len() * 32 + 4);
+    source.push_str("[\n");
     for value in values {
         source.push_str("    ");
-        source.push_str(&literal::quoted(value));
+        literal::push_quoted(&mut source, value);
         source.push_str(",\n");
     }
     source.push(']');
@@ -786,6 +898,49 @@ mod tests {
         assert_eq!(
             fingerprint("[application]\nnamespaces = \"packages\"\n[python]\n"),
             python
+        );
+    }
+
+    #[test]
+    fn render_generated_preserves_crlf_line_endings() {
+        let source = "[python]\r\n\r\n[generated]\r\nsource_fingerprint = \"old\"\r\noutput_fingerprint = \"old\"\r\ninputs = []\r\n\r\n[generated.namespaces]\r\n";
+        let (_directory, path) = write_config(source);
+        let config = Config::read(&path).unwrap();
+
+        let rendered = config
+            .render_generated(&GeneratedState {
+                source_fingerprint: "new".to_owned(),
+                output_fingerprint: Some("out".to_owned()),
+                ..GeneratedState::default()
+            })
+            .unwrap();
+
+        assert!(rendered.contains("source_fingerprint = \"new\"\r\n"));
+        // Every newline must be CRLF with no bare LF mixed in.
+        assert!(
+            !rendered.replace("\r\n", "").contains('\n'),
+            "mixed line endings:\n{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn render_generated_preserves_trailing_comments_after_generated() {
+        let source = "[python]\n\n[generated]\nsource_fingerprint = \"old\"\noutput_fingerprint = \"old\"\ninputs = []\n\n[generated.namespaces]\n\n# keep this trailing comment\n";
+        let (_directory, path) = write_config(source);
+        let config = Config::read(&path).unwrap();
+
+        let rendered = config
+            .render_generated(&GeneratedState {
+                source_fingerprint: "new".to_owned(),
+                output_fingerprint: Some("out".to_owned()),
+                ..GeneratedState::default()
+            })
+            .unwrap();
+
+        assert!(rendered.contains("source_fingerprint = \"new\"\n"));
+        assert!(
+            rendered.contains("# keep this trailing comment"),
+            "trailing comment was dropped:\n{rendered}"
         );
     }
 }

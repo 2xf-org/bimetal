@@ -6,7 +6,7 @@
 //! imports of exactly those names above it.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use bimetal_ir::python_names::{BUILTINS, RUNTIME_MODULE};
@@ -50,6 +50,12 @@ pub(super) struct Imports {
     /// The module's constants, as their expressions and names, in the order
     /// of first use.
     constants: Vec<(String, String)>,
+    /// Index from constant expression to its index in `constants`.
+    constant_by_expr: HashMap<String, usize>,
+    /// Names already assigned to constants in this module.
+    constant_names: HashSet<String>,
+    /// Count of numeric-suffixed constants for each generated prefix.
+    prefix_counts: HashMap<String, usize>,
 }
 
 /// Shared contract and namespace state for one generated Python module, in
@@ -215,13 +221,10 @@ impl<'emit> PythonContext<'emit> {
         let index = self
             .imports
             .borrow()
-            .constants
-            .iter()
-            .filter(|(_, name)| {
-                name.strip_prefix(prefix)
-                    .is_some_and(|index| index.bytes().all(|byte| byte.is_ascii_digit()))
-            })
-            .count();
+            .prefix_counts
+            .get(prefix)
+            .copied()
+            .unwrap_or(0);
         self.named_constant(format!("{prefix}{index}"), expression)
     }
 
@@ -230,19 +233,25 @@ impl<'emit> PythonContext<'emit> {
     /// [`Self::constant`] does, or the constant that already holds it.
     pub(super) fn named_constant(&self, name: String, expression: String) -> String {
         let mut imports = self.imports.borrow_mut();
-        if let Some((_, existing)) = imports
-            .constants
-            .iter()
-            .find(|(existing, _)| *existing == expression)
-        {
-            return existing.clone();
+        if let Some(&index) = imports.constant_by_expr.get(&expression) {
+            let (_, existing_name) = &imports.constants[index];
+            return existing_name.clone();
         }
-        let taken = |name: &str| imports.constants.iter().any(|(_, other)| other == name);
         let mut unique = name.clone();
         let mut number = 1;
-        while taken(&unique) {
+        while imports.constant_names.contains(&unique) {
             number += 1;
             unique = format!("{name}_{number}");
+        }
+        let index = imports.constants.len();
+        imports.constant_by_expr.insert(expression.clone(), index);
+        imports.constant_names.insert(unique.clone());
+        let prefix_len = unique
+            .trim_end_matches(|byte: char| byte.is_ascii_digit())
+            .len();
+        let prefix = &unique[..prefix_len];
+        if !prefix.is_empty() && prefix_len < unique.len() {
+            *imports.prefix_counts.entry(prefix.to_owned()).or_insert(0) += 1;
         }
         imports.constants.push((expression, unique.clone()));
         unique
@@ -306,18 +315,24 @@ pub(super) fn ordered<'name>(
     fold_case: bool,
 ) -> Vec<&'name str> {
     let mut names: Vec<&str> = names.into_iter().map(String::as_str).collect();
-    names.sort_by_key(|name| {
+    let classify = |name: &str| {
         let constant = name.len() > 1
             && name.chars().any(char::is_alphabetic)
             && !name.chars().any(char::is_lowercase);
         let class = name.starts_with(|character: char| character.is_uppercase());
-        let folded = if fold_case {
-            name.to_lowercase()
-        } else {
-            String::new()
-        };
-        (!constant, !class, folded, *name)
-    });
+        (!constant, !class)
+    };
+    if fold_case {
+        names.sort_by_cached_key(|name| {
+            let (not_constant, not_class) = classify(name);
+            (not_constant, not_class, name.to_lowercase(), *name)
+        });
+    } else {
+        names.sort_by_key(|name| {
+            let (not_constant, not_class) = classify(name);
+            (not_constant, not_class, *name)
+        });
+    }
     names.dedup();
     names
 }

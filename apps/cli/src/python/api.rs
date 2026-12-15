@@ -271,9 +271,7 @@ fn emit_python_callable(
     // to restore and validate.
     let validates = !python_direct_bytes(returns)
         && !python_direct_buffer(returns)
-        && context
-            .contract
-            .reaches(returns, |item| matches!(item, TypeRef::Buffer { .. }))?;
+        && context.contract.reaches_buffer(returns)?;
     let direct = !unit && arrow.is_none() && !wraps && !validates;
     // The native functions return `Any`, so a typed local gives the return
     // its type, which costs nothing: Python never evaluates its annotation.
@@ -359,9 +357,7 @@ fn binds_native(
     }
     Ok(python_direct_bytes(returns)
         || python_direct_buffer(returns)
-        || !context
-            .contract
-            .reaches(returns, |item| matches!(item, TypeRef::Buffer { .. }))?)
+        || !context.contract.reaches_buffer(returns)?)
 }
 
 /// Whether a call returns bytes, or an option of them, through the direct
@@ -1123,9 +1119,7 @@ fn python_host_argument(
         return Ok((name.to_owned(), name.to_owned()));
     }
     // The extension cannot read a numeric buffer as Python holds it.
-    let unread = context
-        .contract
-        .reaches(&param.ty, |item| matches!(item, TypeRef::Buffer { .. }))?;
+    let unread = context.contract.reaches_buffer(&param.ty)?;
     let natively = !unread && render::python_reads_natively(&param.ty, context.contract)?;
     let dump = format!(
         "{}.dump({name})",
@@ -1172,9 +1166,7 @@ fn python_object_argument(
             // reaches a numeric buffer.
             let mut restored = false;
             for param in params {
-                restored |= context
-                    .contract
-                    .reaches(param, |item| matches!(item, TypeRef::Buffer { .. }))?;
+                restored |= context.contract.reaches_buffer(param)?;
             }
             let function = if restored {
                 let params = params

@@ -126,6 +126,24 @@ pub mod __private {
     pub use pyo3;
     #[cfg(target_arch = "wasm32")]
     pub use wasm_bindgen;
+
+    /// Construct a [`bimetal_ir::DefinitionId`] from static package and type paths.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn definition_id(owner: &'static str, id: &'static str) -> bimetal_ir::DefinitionId {
+        bimetal_ir::DefinitionId::new(owner, id)
+    }
+
+    /// Construct a named [`bimetal_ir::TypeRef`] from static package and type paths.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn named_type_ref(owner: &'static str, id: &'static str) -> bimetal_ir::TypeRef {
+        bimetal_ir::TypeRef::Named {
+            identity: bimetal_ir::DefinitionId::new(owner, id),
+        }
+    }
 }
 
 /// Expand generated Python-host items only in native `python` builds.

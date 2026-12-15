@@ -5,7 +5,7 @@ members = ["apps/cli", "packages/ir", "packages/macros", "packages/runtime"]
 exclude = ["apps/examples"]
 
 [workspace.package]
-version = "202612.8.0"
+version = "202612.15.0"
 edition = "2024"
 rust-version = "1.94"
 license = "BUSL-1.1"
@@ -17,9 +17,9 @@ categories = ["api-bindings", "development-tools::ffi", "wasm"]
 [workspace.dependencies]
 # The four crates release together, so each names the others at exactly the
 # workspace's version.
-bimetal = { path = "packages/runtime", version = "=202612.8.0" }
-bimetal-ir = { path = "packages/ir", version = "=202612.8.0" }
-bimetal-macros = { path = "packages/macros", version = "=202612.8.0" }
+bimetal = { path = "packages/runtime", version = "=202612.15.0" }
+bimetal-ir = { path = "packages/ir", version = "=202612.15.0" }
+bimetal-macros = { path = "packages/macros", version = "=202612.15.0" }
 
 anyhow = "1.0"
 # The arrow-rs crates share one version, which applications reach through
@@ -56,11 +56,9 @@ libloading = "0.9"
 # application's Cargo.lock on the release that Bimetal tests, as for pyo3.
 napi-sys = { version = "=3.4.0", features = ["napi8"] }
 proc-macro2 = "1.0"
-# pythonize follows pyo3's minor version, so both change together. Each
-# application's Cargo.lock pins them, and the exact versions keep
+# Each application's Cargo.lock pins pyo3, and the exact version keeps
 # `cargo update` from moving it to a release that Bimetal has not tested.
 pyo3 = { version = "=0.29.3", features = ["abi3-py311"] }
-pythonize = "=0.29.0"
 quote = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

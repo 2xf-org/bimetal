@@ -32,6 +32,14 @@ pub trait ContractType {
     #[doc(hidden)]
     const HAS_RULES: bool = false;
 
+    /// Whether this type or a value inside it may need a non-plain Python
+    /// boundary plan (models, enums, dates, date-times, or durations). Defaults
+    /// to `true` so hand-written implementations consult the plan; plain
+    /// built-in types opt out with `false` to skip `ValuePlan` initialization
+    /// and `Dumped` checks.
+    #[doc(hidden)]
+    const NEEDS_PLAN: bool = true;
+
     /// How a whole parameter or return value of this type crosses:
     /// [`crossing::Resource`] for a resource, and [`crossing::Serde`] for
     /// every other type, including an `Option` or a `Vec` of resources, which
@@ -59,6 +67,8 @@ pub trait ContractType {
 macro_rules! integer {
     ($type:ty, $signed:literal, $bits:literal) => {
         impl ContractType for $type {
+            const NEEDS_PLAN: bool = false;
+
             type Crossing = crossing::Serde;
 
             fn type_ref() -> TypeRef {
@@ -83,6 +93,8 @@ integer!(i64, true, 64);
 integer!(isize, true, 64);
 
 impl ContractType for () {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -91,6 +103,8 @@ impl ContractType for () {
 }
 
 impl ContractType for bool {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -99,6 +113,8 @@ impl ContractType for bool {
 }
 
 impl ContractType for f32 {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -107,6 +123,8 @@ impl ContractType for f32 {
 }
 
 impl ContractType for f64 {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -115,6 +133,8 @@ impl ContractType for f64 {
 }
 
 impl ContractType for String {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -123,6 +143,8 @@ impl ContractType for String {
 }
 
 impl ContractType for str {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -131,6 +153,8 @@ impl ContractType for str {
 }
 
 impl ContractType for DateTime<Utc> {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -139,6 +163,8 @@ impl ContractType for DateTime<Utc> {
 }
 
 impl ContractType for NaiveDate {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -149,6 +175,8 @@ impl ContractType for NaiveDate {
 // alloy's Serde writes each of these as a `0x` hex string.
 #[cfg(feature = "alloy")]
 impl ContractType for alloy_primitives::Address {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -158,6 +186,8 @@ impl ContractType for alloy_primitives::Address {
 
 #[cfg(feature = "alloy")]
 impl<const N: usize> ContractType for alloy_primitives::FixedBytes<N> {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -169,6 +199,8 @@ impl<const N: usize> ContractType for alloy_primitives::FixedBytes<N> {
 // signed ones, such as `I256`, in decimal.
 #[cfg(feature = "alloy")]
 impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::Uint<BITS, LIMBS> {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -178,6 +210,8 @@ impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::U
 
 #[cfg(feature = "alloy")]
 impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::Signed<BITS, LIMBS> {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -187,6 +221,8 @@ impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::S
 
 #[cfg(feature = "alloy")]
 impl ContractType for alloy_primitives::Bytes {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -195,6 +231,8 @@ impl ContractType for alloy_primitives::Bytes {
 }
 
 impl ContractType for DateTime<FixedOffset> {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -203,6 +241,8 @@ impl ContractType for DateTime<FixedOffset> {
 }
 
 impl ContractType for Value {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -213,6 +253,7 @@ impl ContractType for Value {
 impl<T: ContractType> ContractType for Option<T> {
     const SEQUENCE: Option<&'static str> = T::SEQUENCE;
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -234,6 +275,7 @@ impl<T: ContractType> ContractType for Option<T> {
 impl<T: ContractType> ContractType for Vec<T> {
     const SEQUENCE: Option<&'static str> = Some("a list");
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -255,6 +297,7 @@ impl<T: ContractType> ContractType for Vec<T> {
 impl<T: ContractType> ContractType for [T] {
     const SEQUENCE: Option<&'static str> = Some("a list");
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -279,6 +322,7 @@ impl<T: ContractType> ContractType for [T] {
 
 impl<T: ContractType> ContractType for BTreeMap<String, T> {
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -299,6 +343,7 @@ impl<T: ContractType> ContractType for BTreeMap<String, T> {
 
 impl<T: ContractType, S: BuildHasher> ContractType for HashMap<String, T, S> {
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -334,6 +379,7 @@ fn check_map_rules<'a, T: ContractType + 'a>(
 impl<T: ContractType + ?Sized> ContractType for &T {
     const SEQUENCE: Option<&'static str> = T::SEQUENCE;
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -352,6 +398,8 @@ impl<T: ContractType + ?Sized> ContractType for &T {
 
 // Serde writes a path as its text, and refuses to write one that is not UTF-8.
 impl ContractType for Path {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -360,6 +408,8 @@ impl ContractType for Path {
 }
 
 impl ContractType for PathBuf {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -368,6 +418,8 @@ impl ContractType for PathBuf {
 }
 
 impl ContractType for Duration {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -379,6 +431,7 @@ impl ContractType for Duration {
 impl<T: ContractType, const N: usize> ContractType for [T; N] {
     const SEQUENCE: Option<&'static str> = Some("a tuple");
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -406,6 +459,7 @@ impl<T: ContractType, const N: usize> ContractType for [T; N] {
 impl<T: ContractType + ?Sized> ContractType for Box<T> {
     const SEQUENCE: Option<&'static str> = T::SEQUENCE;
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -427,6 +481,7 @@ macro_rules! tuple {
         impl<$($name: ContractType),+> ContractType for ($($name,)+) {
             const SEQUENCE: Option<&'static str> = Some("a tuple");
             const HAS_RULES: bool = $($name::HAS_RULES)||+;
+            const NEEDS_PLAN: bool = $($name::NEEDS_PLAN)||+;
 
             type Crossing = crossing::Serde;
 
@@ -497,6 +552,7 @@ mod tests {
 
     impl ContractType for Ruled {
         const HAS_RULES: bool = true;
+        const NEEDS_PLAN: bool = true;
         type Crossing = crossing::Serde;
 
         fn type_ref() -> TypeRef {
@@ -522,5 +578,44 @@ mod tests {
         assert!(has_rules::<(u32, Ruled)>());
         assert!(has_rules::<[Ruled; 2]>());
         assert!(has_rules::<Box<Ruled>>());
+    }
+
+    struct Custom;
+
+    impl ContractType for Custom {
+        type Crossing = crossing::Serde;
+
+        fn type_ref() -> TypeRef {
+            TypeRef::Date
+        }
+    }
+
+    #[test]
+    fn needs_plan_propagates_through_containers() {
+        fn needs_plan<T: ContractType>() -> bool {
+            T::NEEDS_PLAN
+        }
+
+        assert!(!needs_plan::<()>());
+        assert!(!needs_plan::<bool>());
+        assert!(!needs_plan::<u32>());
+        assert!(!needs_plan::<f64>());
+        assert!(!needs_plan::<String>());
+        assert!(!needs_plan::<Value>());
+        assert!(!needs_plan::<PathBuf>());
+        assert!(!needs_plan::<Vec<String>>());
+        assert!(!needs_plan::<BTreeMap<String, Option<(u8, String)>>>());
+        assert!(needs_plan::<Custom>());
+        assert!(needs_plan::<Vec<Custom>>());
+        assert!(needs_plan::<DateTime<Utc>>());
+        assert!(needs_plan::<NaiveDate>());
+        assert!(needs_plan::<Duration>());
+        assert!(needs_plan::<Option<DateTime<Utc>>>());
+        assert!(needs_plan::<Vec<Duration>>());
+        assert!(needs_plan::<BTreeMap<String, NaiveDate>>());
+        assert!(needs_plan::<HashMap<String, Ruled>>());
+        assert!(needs_plan::<(u32, Duration)>());
+        assert!(needs_plan::<[NaiveDate; 2]>());
+        assert!(needs_plan::<Box<Ruled>>());
     }
 }

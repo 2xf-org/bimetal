@@ -1,6 +1,8 @@
 //! The shapes that a resource's protocols and a callable's defaults need, and
 //! the fields of error details.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use bimetal_ir::{
     CallableDef, MethodDef, ParamDef, Protocol, ResourceDef, TypeRef, TypeShape, VariantPayload,
@@ -10,6 +12,29 @@ use serde_json::Value;
 use crate::contract::{self, Contract, NamespaceItems};
 
 use super::contract::Packages;
+
+/// Map a protocol to a dense index for per-resource counting.
+#[must_use]
+fn protocol_index(protocol: Protocol) -> usize {
+    match protocol {
+        Protocol::Enter => 0,
+        Protocol::Exit => 1,
+        Protocol::Next => 2,
+        Protocol::Getter => 3,
+        Protocol::Setter => 4,
+        Protocol::Len => 5,
+        Protocol::Repr => 6,
+        Protocol::Display => 7,
+        Protocol::Bool => 8,
+        Protocol::Contains => 9,
+        Protocol::Eq => 10,
+        Protocol::Hash => 11,
+        Protocol::GetItem => 12,
+        Protocol::SetItem => 13,
+        Protocol::DelItem => 14,
+        Protocol::Call => 15,
+    }
+}
 
 /// What a protocol's method must return: a description, and a check.
 type Returned = (&'static str, fn(&TypeRef) -> bool);
@@ -65,25 +90,47 @@ impl Shape {
     }
 }
 
+/// Precomputed method facts for validating one resource's protocols in O(M).
+struct ResourceMethodIndex<'a> {
+    seen_getters: HashSet<&'a str>,
+    has_length: bool,
+    has_to_string: bool,
+}
+
 /// Report protocols whose methods no host could use: one with the wrong
 /// signature, and a second method for a protocol that a class has once.
 pub(super) fn validate_protocols(items: &NamespaceItems<'_>, problems: &mut Vec<String>) {
     for resource in &items.resources {
+        let mut counts = [0_usize; 16];
+        let mut index = ResourceMethodIndex {
+            seen_getters: HashSet::new(),
+            has_length: false,
+            has_to_string: false,
+        };
+        for method in &resource.methods {
+            match method.callable.host_name.as_str() {
+                "length" => index.has_length = true,
+                "toString" => index.has_to_string = true,
+                _ => {}
+            }
+        }
         for method in &resource.methods {
             let Some(protocol) = method.protocol else {
                 continue;
             };
-            validate_protocol(resource, method, protocol, problems);
+            counts[protocol_index(protocol)] += 1;
+            validate_protocol(resource, method, protocol, &index, problems);
+            if protocol == Protocol::Getter {
+                index
+                    .seen_getters
+                    .insert(method.callable.rust_name.as_str());
+            }
         }
         for protocol in Protocol::ALL {
             if matches!(protocol, Protocol::Getter | Protocol::Setter) {
                 continue;
             }
-            let count = resource
-                .methods
-                .iter()
-                .filter(|method| method.protocol == Some(protocol))
-                .count();
+            let count = counts[protocol_index(protocol)];
             if count > 1 {
                 problems.push(format!(
                     "resource `{}` has {count} `#[bimetal({})]` methods; it can have one",
@@ -100,6 +147,7 @@ fn validate_protocol(
     resource: &ResourceDef,
     method: &MethodDef,
     protocol: Protocol,
+    index: &ResourceMethodIndex<'_>,
     problems: &mut Vec<String>,
 ) {
     let name = format!("`{}.{}`", resource.name, method.callable.rust_name);
@@ -142,32 +190,19 @@ fn validate_protocol(
                     "{name} is `#[bimetal(setter)]`, whose name must start with `set_`"
                 ));
             }
-            let position = |candidate: &MethodDef| {
-                candidate.protocol == Some(Protocol::Getter)
-                    && candidate.callable.rust_name == property
-            };
-            let getter = resource.methods.iter().position(position);
-            let setter = resource
-                .methods
-                .iter()
-                .position(|candidate| candidate == method);
-            if !matches!((getter, setter), (Some(getter), Some(setter)) if getter < setter) {
+            if !index.seen_getters.contains(property) {
                 problems.push(format!(
                     "{name} is `#[bimetal(setter)]`, which needs a `#[bimetal(getter)]` method named `{property}` before it"
                 ));
             }
         }
         Protocol::Len | Protocol::Display => {
-            let member = if protocol == Protocol::Len {
-                "length"
+            let (member, collides) = if protocol == Protocol::Len {
+                ("length", index.has_length)
             } else {
-                "toString"
+                ("toString", index.has_to_string)
             };
-            if resource
-                .methods
-                .iter()
-                .any(|candidate| candidate.callable.host_name == member)
-            {
+            if collides {
                 problems.push(format!(
                     "{name} is `#[bimetal({attribute})]`, which defines `{member}` in JavaScript, and `{}` has a method of that name; rename it",
                     resource.name
@@ -318,13 +353,13 @@ pub(super) fn validate_error_details(
             let model = TypeRef::Named {
                 identity: details.clone(),
             };
-            if contract.reaches(&model, |node| matches!(node, TypeRef::Int { bits: 64, .. }))? {
+            if contract.reaches_int64(&model)? {
                 problems.push(format!(
                     "the details of `{}` code `{}` hold a 64-bit integer, which JSON cannot carry to TypeScript exactly; use a smaller integer or a `String`",
                     error.name, code.code
                 ));
             }
-            if contract.reaches(&model, |node| matches!(node, TypeRef::Duration))? {
+            if contract.reaches_duration(&model)? {
                 problems.push(format!(
                     "the details of `{}` code `{}` hold a `Duration`, which JSON carries to TypeScript as Serde's object, not as the `bigint` its declarations say; use a count of a unit",
                     error.name, code.code

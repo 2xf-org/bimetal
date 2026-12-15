@@ -16,7 +16,9 @@ use crate::convert::parameter;
 pub use crate::convert::parameter::Parameter;
 use crate::owned::Owned;
 use crate::runtime::node::{self, Element, Env, Error, Value};
-use crate::runtime::{Callback, ContractError, ReachedResources, Resource, ResourceError, rules};
+use crate::runtime::{
+    Callback, ContractError, ReachedResources, Resource, ResourceError, ValueError, rules,
+};
 use crate::{ContractType, crossing};
 
 /// Deserialize a JavaScript argument through Serde, as the Wasm module does,
@@ -31,12 +33,27 @@ pub fn from_host<T: DeserializeOwned + ContractType>(
     value: Value<'_>,
     parameter: &Parameter,
 ) -> Result<T, Error> {
-    let decoded: T = de::from_value(value).map_err(|error| match error {
+    let decoded: T = de::from_value(value).map_err(|error| map_de_error(parameter, error))?;
+    if T::HAS_RULES {
+        rules::checked(decoded).map_err(|violation| map_rule_error(parameter, &violation))
+    } else {
+        Ok(decoded)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_de_error(parameter: &Parameter, error: Error) -> Error {
+    match error {
         Error::Message(message) => Error::Type(parameter.javascript_message(&message)),
         other => other,
-    })?;
-    rules::checked(decoded)
-        .map_err(|violation| Error::Range(parameter.javascript_message(&violation.to_string())))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_rule_error(parameter: &Parameter, violation: &ValueError) -> Error {
+    Error::Range(parameter.javascript_message(&violation.to_string()))
 }
 
 /// Copy a `Uint8Array` argument into Rust-owned memory.
@@ -109,7 +126,9 @@ pub fn to_host<'env, T: Serialize + ContractType>(
     value: &T,
     callable: &str,
 ) -> Result<Value<'env>, Error> {
-    rules::checked_return(value, callable).map_err(Error::Message)?;
+    if T::HAS_RULES {
+        rules::checked_return(value, callable).map_err(Error::Message)?;
+    }
     value.serialize(&ser::Serializer::new(env))
 }
 

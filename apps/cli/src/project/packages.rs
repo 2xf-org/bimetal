@@ -1,15 +1,87 @@
 //! Selecting the application's Cargo packages, the sources they depend on,
 //! the `bimetal` runtime they use, and the folders that can name them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::cargo::{Metadata as CargoMetadata, Package as CargoPackage};
+use crate::cargo::{Metadata as CargoMetadata, Node, Package as CargoPackage};
 use crate::literal;
 use crate::namespaces::Folders;
 use crate::paths;
+
+/// Indexed view over [`CargoMetadata`] built once per workspace resolution to
+/// avoid O(P^2) scans and repeated `canonicalize` syscalls across main and
+/// dependency applications.
+pub(super) struct MetadataIndex<'a> {
+    pub(super) metadata: &'a CargoMetadata,
+    packages_by_id: HashMap<&'a str, &'a CargoPackage>,
+    nodes_by_id: HashMap<&'a str, &'a Node>,
+    members_by_manifest: HashMap<PathBuf, &'a CargoPackage>,
+    members_by_name: HashMap<&'a str, Vec<&'a CargoPackage>>,
+    local_packages: Vec<LocalPackage>,
+}
+
+impl<'a> MetadataIndex<'a> {
+    /// Build hash indices over `metadata`, canonicalizing workspace member
+    /// manifest paths once.
+    #[must_use]
+    pub(super) fn new(metadata: &'a CargoMetadata) -> Self {
+        let packages_by_id: HashMap<&'a str, &'a CargoPackage> = metadata
+            .packages
+            .iter()
+            .map(|package| (package.id.as_str(), package))
+            .collect();
+        let nodes_by_id: HashMap<&'a str, &'a Node> = metadata
+            .resolve
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
+        let workspace_members: HashSet<&'a str> = metadata
+            .workspace_members
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut members_by_manifest = HashMap::with_capacity(workspace_members.len());
+        let mut members_by_name: HashMap<&'a str, Vec<&'a CargoPackage>> =
+            HashMap::with_capacity(workspace_members.len());
+        for package in &metadata.packages {
+            if workspace_members.contains(package.id.as_str()) {
+                if let Ok(canonical) = paths::canonical(&package.manifest_path) {
+                    members_by_manifest.insert(canonical, package);
+                }
+                members_by_name
+                    .entry(package.name.as_str())
+                    .or_default()
+                    .push(package);
+            }
+        }
+        let local_packages = local_packages(metadata);
+        Self {
+            metadata,
+            packages_by_id,
+            nodes_by_id,
+            members_by_manifest,
+            members_by_name,
+            local_packages,
+        }
+    }
+
+    /// Return whether canonical `manifest` belongs to a member of this
+    /// workspace.
+    #[must_use]
+    pub(super) fn is_member(&self, manifest: &Path) -> bool {
+        self.members_by_manifest.contains_key(manifest)
+    }
+
+    /// Return every local package of the workspace's dependency graph, sorted.
+    #[must_use]
+    pub(super) fn local_packages(&self) -> &[LocalPackage] {
+        &self.local_packages
+    }
+}
 
 /// Where the `bimetal` runtime of an application comes from.
 ///
@@ -85,35 +157,33 @@ pub(crate) struct LocalPackage {
 
 /// Select and validate the primary and configured application packages.
 pub(super) fn select_application_packages<'a>(
-    metadata: &'a CargoMetadata,
+    index: &MetadataIndex<'a>,
     requested_manifest: &Path,
     additional_packages: &[String],
 ) -> Result<Vec<&'a CargoPackage>> {
-    let primary = metadata
-        .packages
-        .iter()
-        .find(|package| {
-            paths::canonical(&package.manifest_path).is_ok_and(|path| path == requested_manifest)
-        })
+    let primary = index
+        .members_by_manifest
+        .get(requested_manifest)
+        .copied()
         .context("bimetal.toml must be beside a Cargo package manifest")?;
-    if !metadata.workspace_members.contains(&primary.id) {
-        bail!("the Cargo package beside bimetal.toml must be a workspace member");
-    }
 
     let mut selected = vec![primary];
+    let mut selected_names = HashSet::with_capacity(1 + additional_packages.len());
+    selected_names.insert(primary.name.as_str());
     for name in additional_packages {
-        if selected.iter().any(|package| &package.name == name) {
+        if !selected_names.insert(name.as_str()) {
             bail!("bimetal application package `{name}` is listed more than once");
         }
-        let mut matches = metadata.packages.iter().filter(|package| {
-            &package.name == name && metadata.workspace_members.contains(&package.id)
-        });
-        let package = matches.next().with_context(|| {
-            format!("additional Bimetal package `{name}` is not a workspace member")
-        })?;
-        if matches.next().is_some() {
-            bail!("additional Bimetal package name `{name}` is ambiguous");
-        }
+        let matches = index
+            .members_by_name
+            .get(name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let package = match matches {
+            [] => bail!("additional Bimetal package `{name}` is not a workspace member"),
+            [package] => *package,
+            _ => bail!("additional Bimetal package name `{name}` is ambiguous"),
+        };
         selected.push(package);
     }
     for package in &selected {
@@ -170,36 +240,44 @@ fn check_library_target(package: &CargoPackage) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the local dependency closure that can affect generated output.
+/// A package as `Cargo.lock` names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LockPackageKey {
+    pub(crate) name: String,
+    pub(crate) version: String,
+}
+
+/// Resolve both the local source-root closure and the full non-dev lockfile
+/// package closure in one graph traversal.
 ///
 /// Application packages pull in the runtime, macros, and IR crates when they
 /// are path dependencies. Unrelated workspace members, such as native
-/// application shells, stay out of the freshness checks. The generator's own
-/// sources are covered by `BIMETAL_GENERATOR_FINGERPRINT`.
-pub(super) fn resolve_source_roots(
-    metadata: &CargoMetadata,
+/// application shells, stay out of the freshness checks.
+pub(super) fn resolve_closures(
+    index: &MetadataIndex<'_>,
     selected: &[&CargoPackage],
-) -> Result<Vec<SourceRoot>> {
-    let packages: BTreeMap<&str, &CargoPackage> = metadata
-        .packages
-        .iter()
-        .map(|package| (package.id.as_str(), package))
-        .collect();
-    let nodes: BTreeMap<&str, _> = metadata
-        .resolve
-        .nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect();
-    let mut pending: VecDeque<String> = selected.iter().map(|package| package.id.clone()).collect();
-    let mut visited = BTreeSet::new();
+) -> Result<(Vec<SourceRoot>, BTreeSet<LockPackageKey>)> {
+    // Walk local packages first to find `source_roots` (only through local
+    // edges, matching the original local-dependency closure), and walk all
+    // non-dev dependencies for `resolved_packages`.
+    let mut pending_local: VecDeque<&str> =
+        selected.iter().map(|package| package.id.as_str()).collect();
+    let mut visited_local: HashSet<&str> = HashSet::new();
     let mut roots = BTreeMap::new();
-    while let Some(id) = pending.pop_front() {
-        if !visited.insert(id.clone()) {
+
+    let mut pending_all: VecDeque<&str> =
+        selected.iter().map(|package| package.id.as_str()).collect();
+    let mut visited_all: HashSet<&str> = HashSet::new();
+    let mut keys = BTreeSet::new();
+
+    while let Some(id) = pending_local.pop_front() {
+        if !visited_local.insert(id) {
             continue;
         }
-        let package = packages
-            .get(id.as_str())
+        let package = index
+            .packages_by_id
+            .get(id)
+            .copied()
             .with_context(|| format!("Cargo metadata omitted resolved package `{id}`"))?;
         if package.source.is_some() {
             continue;
@@ -210,24 +288,50 @@ pub(super) fn resolve_source_roots(
             .parent()
             .context("local Cargo manifest has no parent")?
             .to_path_buf();
-        let identity = match path.strip_prefix(&metadata.workspace_root) {
+        let identity = match path.strip_prefix(&index.metadata.workspace_root) {
             Ok(relative) => paths::portable(relative)?,
             Err(_) => format!("{}@{}", package.name, package.version),
         };
         roots.insert(path.clone(), SourceRoot { identity, path });
-
-        if let Some(node) = nodes.get(id.as_str()) {
+        if let Some(node) = index.nodes_by_id.get(id) {
             for dependency in &node.dependencies {
                 let participates_in_build = dependency
                     .kinds
                     .iter()
                     .any(|kind| !matches!(kind.kind.as_deref(), Some("dev")));
                 if participates_in_build
-                    && packages
+                    && index
+                        .packages_by_id
                         .get(dependency.package.as_str())
                         .is_some_and(|dependency| dependency.source.is_none())
                 {
-                    pending.push_back(dependency.package.clone());
+                    pending_local.push_back(dependency.package.as_str());
+                }
+            }
+        }
+    }
+
+    while let Some(id) = pending_all.pop_front() {
+        if !visited_all.insert(id) {
+            continue;
+        }
+        let package = index
+            .packages_by_id
+            .get(id)
+            .copied()
+            .with_context(|| format!("Cargo metadata omitted resolved package `{id}`"))?;
+        keys.insert(LockPackageKey {
+            name: package.name.clone(),
+            version: package.version.clone(),
+        });
+        if let Some(node) = index.nodes_by_id.get(id) {
+            for dependency in &node.dependencies {
+                let participates_in_build = dependency
+                    .kinds
+                    .iter()
+                    .any(|kind| !matches!(kind.kind.as_deref(), Some("dev")));
+                if participates_in_build {
+                    pending_all.push_back(dependency.package.as_str());
                 }
             }
         }
@@ -235,60 +339,7 @@ pub(super) fn resolve_source_roots(
 
     let mut roots: Vec<SourceRoot> = roots.into_values().collect();
     roots.sort_by(|left, right| left.identity.cmp(&right.identity));
-    Ok(roots)
-}
-
-/// A package as `Cargo.lock` names it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct LockPackageKey {
-    pub(crate) name: String,
-    pub(crate) version: String,
-}
-
-/// Return every package that the build of `selected` can reach through
-/// dependencies other than dev-dependencies, for any target, local or not.
-pub(super) fn resolve_lock_packages(
-    metadata: &CargoMetadata,
-    selected: &[&CargoPackage],
-) -> Result<BTreeSet<LockPackageKey>> {
-    let packages: BTreeMap<&str, &CargoPackage> = metadata
-        .packages
-        .iter()
-        .map(|package| (package.id.as_str(), package))
-        .collect();
-    let nodes: BTreeMap<&str, _> = metadata
-        .resolve
-        .nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect();
-    let mut pending: VecDeque<&str> = selected.iter().map(|package| package.id.as_str()).collect();
-    let mut visited = BTreeSet::new();
-    let mut keys = BTreeSet::new();
-    while let Some(id) = pending.pop_front() {
-        if !visited.insert(id) {
-            continue;
-        }
-        let package = packages
-            .get(id)
-            .with_context(|| format!("Cargo metadata omitted resolved package `{id}`"))?;
-        keys.insert(LockPackageKey {
-            name: package.name.clone(),
-            version: package.version.clone(),
-        });
-        if let Some(node) = nodes.get(id) {
-            for dependency in &node.dependencies {
-                let participates_in_build = dependency
-                    .kinds
-                    .iter()
-                    .any(|kind| !matches!(kind.kind.as_deref(), Some("dev")));
-                if participates_in_build {
-                    pending.push_back(dependency.package.as_str());
-                }
-            }
-        }
-    }
-    Ok(keys)
+    Ok((roots, keys))
 }
 
 /// Return every local package of the workspace's dependency graph, sorted.
@@ -296,7 +347,7 @@ pub(super) fn resolve_lock_packages(
 /// Decisions based on them are the same for every application of a
 /// workspace, so the applications give shared dependencies the same flags.
 #[must_use]
-pub(super) fn local_packages(metadata: &CargoMetadata) -> Vec<LocalPackage> {
+fn local_packages(metadata: &CargoMetadata) -> Vec<LocalPackage> {
     let mut packages: Vec<LocalPackage> = metadata
         .packages
         .iter()
@@ -316,20 +367,20 @@ pub(super) fn local_packages(metadata: &CargoMetadata) -> Vec<LocalPackage> {
 /// Require every application package to use the same direct `bimetal` package,
 /// at the version of this CLI.
 pub(super) fn resolve_bimetal_dependency(
-    metadata: &CargoMetadata,
+    index: &MetadataIndex<'_>,
     selected: &[&CargoPackage],
 ) -> Result<BimetalDependency> {
     let mut identities = Vec::new();
     for package in selected {
-        identities.push(direct_bimetal_id(metadata, package)?);
+        identities.push(direct_bimetal_id(index, package)?);
     }
     let identity = identities.iter().flatten().next();
     let dependency = identity
         .map(|identity| {
-            let package = metadata
-                .packages
-                .iter()
-                .find(|package| &package.id == identity)
+            let package = index
+                .packages_by_id
+                .get(identity.as_str())
+                .copied()
                 .context("Cargo metadata omitted the resolved Bimetal package")?;
             let cli_version = env!("CARGO_PKG_VERSION");
             if package.version != cli_version {
@@ -362,22 +413,21 @@ pub(super) fn resolve_bimetal_dependency(
 
 /// Resolve the package ID of a package's direct normal `bimetal` dependency,
 /// or `None` when it has none.
-fn direct_bimetal_id(metadata: &CargoMetadata, package: &CargoPackage) -> Result<Option<String>> {
-    let node = metadata
-        .resolve
-        .nodes
-        .iter()
-        .find(|node| node.id == package.id)
+fn direct_bimetal_id(index: &MetadataIndex<'_>, package: &CargoPackage) -> Result<Option<String>> {
+    let node = index
+        .nodes_by_id
+        .get(package.id.as_str())
+        .copied()
         .context("Cargo metadata omitted an application package from its dependency graph")?;
     let mut matches = node
         .dependencies
         .iter()
         .filter(|dependency| dependency.kinds.iter().any(|kind| kind.kind.is_none()))
         .filter(|dependency| {
-            metadata
-                .packages
-                .iter()
-                .any(|package| package.id == dependency.package && package.name == "bimetal")
+            index
+                .packages_by_id
+                .get(dependency.package.as_str())
+                .is_some_and(|package| package.name == "bimetal")
         })
         .map(|dependency| dependency.package.clone());
     let dependency = matches.next();
@@ -511,9 +561,10 @@ mod tests {
             },
             packages,
         };
+        let index = MetadataIndex::new(&metadata);
         let selected = [&metadata.packages[0], &metadata.packages[1]];
 
-        let error = resolve_bimetal_dependency(&metadata, &selected)
+        let error = resolve_bimetal_dependency(&index, &selected)
             .expect_err("`extra` lacks bimetal")
             .to_string();
 
@@ -522,7 +573,7 @@ mod tests {
             "the Bimetal application package `extra` must depend directly on `bimetal`: add `bimetal = { path = \"/work/bimetal\" }` to `[dependencies]` in /work/extra/Cargo.toml"
         );
         assert_eq!(
-            resolve_bimetal_dependency(&metadata, &selected[..1]).expect("`app` has bimetal"),
+            resolve_bimetal_dependency(&index, &selected[..1]).expect("`app` has bimetal"),
             BimetalDependency::Path(PathBuf::from("/work/bimetal"))
         );
     }
@@ -688,14 +739,15 @@ mod tests {
             packages,
         };
 
-        let roots = resolve_source_roots(&metadata, &[&metadata.packages[0]])
-            .expect("resolve fingerprint roots");
+        let index = MetadataIndex::new(&metadata);
+        let (roots, _) =
+            resolve_closures(&index, &[&metadata.packages[0]]).expect("resolve fingerprint roots");
         let identities: Vec<&str> = roots.iter().map(|root| root.identity.as_str()).collect();
 
         assert_eq!(identities, ["application", "bimetal"]);
 
         // Every application of the workspace sees the same local packages.
-        let local = local_packages(&metadata);
+        let local = index.local_packages();
         let names: Vec<&str> = local.iter().map(|package| package.name.as_str()).collect();
         assert_eq!(
             names,

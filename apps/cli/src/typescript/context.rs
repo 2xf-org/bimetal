@@ -7,7 +7,7 @@
 //! then write the imports of exactly those names above them.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -55,6 +55,8 @@ struct Imports {
     /// The schemas that the JavaScript passes to the adapters, which the
     /// module defines once as constants, in the order of first use.
     specs: Vec<String>,
+    /// Deduplication index from schema literal to its slot in `specs`.
+    spec_indices: HashMap<String, usize>,
 }
 
 /// Shared contract and namespace state for one generated TypeScript module.
@@ -64,6 +66,8 @@ pub(super) struct TypeScriptContext<'emit> {
     pub(super) contract: &'emit Contract<'emit>,
     /// The namespace of the module being rendered.
     pub(super) namespace: &'emit Namespace,
+    /// Cached path of this module's namespace directory for relative imports.
+    from_path: PathBuf,
     /// What the module has imported so far.
     imports: RefCell<Imports>,
     /// The package-wide schema table for `runtime.js`.
@@ -78,9 +82,11 @@ impl<'emit> TypeScriptContext<'emit> {
         namespace: &'emit Namespace,
         schemas: &'emit RefCell<SchemaTable>,
     ) -> Self {
+        let from_path = namespace.typescript_segments().into_iter().collect();
         Self {
             contract,
             namespace,
+            from_path,
             imports: RefCell::default(),
             schemas,
         }
@@ -160,12 +166,13 @@ impl<'emit> TypeScriptContext<'emit> {
     /// defines once below its imports, so that a call allocates no schema.
     pub(super) fn spec(&self, literal: String) -> String {
         let mut imports = self.imports.borrow_mut();
-        let index = match imports.specs.iter().position(|spec| *spec == literal) {
-            Some(index) => index,
-            None => {
-                imports.specs.push(literal);
-                imports.specs.len() - 1
-            }
+        let index = if let Some(&index) = imports.spec_indices.get(&literal) {
+            index
+        } else {
+            let index = imports.specs.len();
+            imports.spec_indices.insert(literal.clone(), index);
+            imports.specs.push(literal);
+            index
         };
         format!("$spec{index}")
     }
@@ -298,10 +305,9 @@ impl<'emit> TypeScriptContext<'emit> {
     /// of `namespace`, such as `"../stats/api.js"`.
     #[must_use]
     fn path(&self, namespace: &Namespace, leaf: &str) -> String {
-        let from: PathBuf = self.namespace.typescript_segments().into_iter().collect();
         let mut to: PathBuf = namespace.typescript_segments().into_iter().collect();
         to.push(format!("{leaf}.js"));
-        let relative = paths::portable_relative(&from, &to)
+        let relative = paths::portable_relative(&self.from_path, &to)
             .expect("namespace segments are UTF-8 folder, package, and module names");
         if relative.starts_with("../") {
             literal::quoted(&relative)
@@ -311,25 +317,14 @@ impl<'emit> TypeScriptContext<'emit> {
     }
 
     /// Return the alias of a namespace's import: `prefix`, then its
-    /// segments, which [`readable_alias`] joins. Namespaces whose segments
-    /// join the same way, such as `data/feeds` and `data-feeds`, add `$`,
-    /// which joined segments never hold, and the namespace's index.
+    /// precomputed disambiguated suffix from [`Contract::typescript_alias`].
     #[must_use]
     fn alias(&self, prefix: &str, namespace: &Namespace) -> String {
-        let readable = readable_alias(namespace);
-        let shared = self
-            .contract
-            .namespaces()
-            .keys()
-            .any(|other| other != namespace && readable_alias(other) == readable);
-        if shared {
-            format!(
-                "{prefix}{readable}${}",
-                self.contract.namespace_index(namespace)
-            )
-        } else {
-            format!("{prefix}{readable}")
-        }
+        let suffix = self.contract.typescript_alias(namespace);
+        let mut out = String::with_capacity(prefix.len() + suffix.len());
+        out.push_str(prefix);
+        out.push_str(suffix);
+        out
     }
 }
 
@@ -342,27 +337,6 @@ fn module(mut imports: String, body: &str) -> String {
         imports.push_str("export {};\n");
     }
     imports
-}
-
-/// Return a namespace's segments joined by `_`, with `_` for each character
-/// that an identifier cannot hold, or `root` for the root.
-#[must_use]
-fn readable_alias(namespace: &Namespace) -> String {
-    let segments = namespace.typescript_segments();
-    if segments.is_empty() {
-        return "root".to_owned();
-    }
-    segments
-        .join("_")
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 /// Return a deterministic alias for an external npm specifier, starting with

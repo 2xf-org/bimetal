@@ -88,11 +88,11 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                     details.identity.clone()
                 });
                 let details_id = option_tokens(details_id.as_ref());
-                codes.push(quote!(::bimetal::ir::ErrorCode {
-                    code: #code.to_owned(),
-                    docs: #variant_docs,
-                    details: #details_id,
-                }));
+                codes.push(quote!(::bimetal::registry::error_code(
+                    #code,
+                    #variant_docs,
+                    #details_id,
+                )));
             }
             quote!(match self { #(#arms),* })
         }
@@ -105,7 +105,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 &data.fields,
                 &format!("{error_name}Details"),
                 &error_name,
-                &quote!(None),
+                &quote!(::core::option::Option::None),
                 &quote!(Self),
             )?;
             let details_id = details.as_ref().map(|details| {
@@ -114,11 +114,11 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 details.identity.clone()
             });
             let details_id = option_tokens(details_id.as_ref());
-            codes.push(quote!(::bimetal::ir::ErrorCode {
-                code: #code.to_owned(),
-                docs: None,
-                details: #details_id,
-            }));
+            codes.push(quote!(::bimetal::registry::error_code(
+                #code,
+                ::core::option::Option::None,
+                #details_id,
+            )));
             quote!(#code)
         }
         Data::Union(data) => {
@@ -131,6 +131,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let details_method = (!details_arms.is_empty()).then(|| {
         quote! {
+            #[cold]
             fn details(&self) -> ::core::option::Option<::std::string::String> {
                 #[allow(unreachable_patterns)]
                 match self {
@@ -140,24 +141,25 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
     });
-    let origin = registration::origin();
     let registration = registration::submit(
         "ErrorRegistration",
         &quote!(::bimetal::ir::ErrorDef),
         &quote! {
-            ::bimetal::ir::ErrorDef {
-                #origin
-                id: #id.to_owned(),
-                name: #error_name.to_owned(),
-                docs: #docs,
-                codes: vec![#(#codes),*],
-            }
+            ::bimetal::registry::error_def(
+                env!("CARGO_PKG_NAME"),
+                module_path!(),
+                #id,
+                #error_name,
+                #docs,
+                vec![#(#codes),*],
+            )
         },
     );
     Ok(quote! {
         impl ::bimetal::runtime::ContractError for #ident {
+            #[cold]
             fn type_identity() -> ::bimetal::ir::DefinitionId {
-                ::bimetal::ir::DefinitionId::new(env!("CARGO_PKG_NAME"), #id)
+                ::bimetal::__private::definition_id(env!("CARGO_PKG_NAME"), #id)
             }
 
             fn code(&self) -> &'static str {
@@ -240,8 +242,8 @@ fn declared_details(
     let id = quote!(concat!(module_path!(), "::", #model));
     let registration = registration::submit_type(
         model,
-        &quote!(#id.to_owned()),
-        &quote!(concat!(module_path!(), "::", #owner).to_owned()),
+        &id,
+        &quote!(concat!(module_path!(), "::", #owner)),
         docs,
         &quote!(::bimetal::ir::TypeShape::Struct {
             fields: vec![#(#definitions),*],
@@ -254,6 +256,6 @@ fn declared_details(
             ),
         },
         registration,
-        identity: quote!(::bimetal::ir::DefinitionId::new(env!("CARGO_PKG_NAME"), #id)),
+        identity: quote!(::bimetal::__private::definition_id(env!("CARGO_PKG_NAME"), #id)),
     }))
 }

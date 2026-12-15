@@ -33,17 +33,17 @@ pub(super) fn expand_function(mut function: ItemFn) -> syn::Result<TokenStream2>
     let wasm_wrapper = wasm::function(&signature, ident, &native_name);
     let send_check = wrapper::send_check(&function.sig, &callee);
     attributes::strip_bimetal_attributes(&mut function.attrs, &mut function.sig.inputs);
-    let origin = registration::origin();
     let registration = registration::submit(
         "FunctionRegistration",
         &quote!(::bimetal::ir::FunctionDef),
         &quote! {
-            ::bimetal::ir::FunctionDef {
-                #origin
-                native_name: #native_name.to_owned(),
-                callable: #callable,
-                returns: #returns,
-            }
+            ::bimetal::registry::function_def(
+                env!("CARGO_PKG_NAME"),
+                module_path!(),
+                #native_name,
+                #callable,
+                #returns,
+            )
         },
     );
     Ok(quote! {

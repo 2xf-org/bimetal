@@ -97,18 +97,21 @@ pub(crate) fn normalized(path: &Path) -> PathBuf {
 /// Returns an error when the path is absolute or is not UTF-8, which no
 /// record can hold.
 pub(crate) fn portable(path: &Path) -> Result<String> {
-    let mut parts = Vec::new();
+    let mut result = String::with_capacity(path.as_os_str().len());
     for component in path.components() {
-        match component {
-            Component::ParentDir => parts.push(".."),
-            Component::Normal(part) => parts.push(
-                part.to_str()
-                    .with_context(|| format!("{} is not valid UTF-8", path.display()))?,
-            ),
+        let part = match component {
+            Component::ParentDir => "..",
+            Component::Normal(part) => part
+                .to_str()
+                .with_context(|| format!("{} is not valid UTF-8", path.display()))?,
             _ => bail!("{} is not a relative path", path.display()),
+        };
+        if !result.is_empty() {
+            result.push('/');
         }
+        result.push_str(part);
     }
-    Ok(parts.join("/"))
+    Ok(result)
 }
 
 /// Read a relative path that `bimetal.toml` records.
@@ -117,7 +120,11 @@ pub(crate) fn portable(path: &Path) -> Result<String> {
 ///
 /// Returns an error when the path is empty or absolute.
 pub(crate) fn parse(value: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(value.replace('/', MAIN_SEPARATOR_STR));
+    let path = if MAIN_SEPARATOR_STR == "/" {
+        PathBuf::from(value)
+    } else {
+        PathBuf::from(value.replace('/', MAIN_SEPARATOR_STR))
+    };
     let relative = path
         .components()
         .all(|component| matches!(component, Component::Normal(_) | Component::ParentDir));

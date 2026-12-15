@@ -5,9 +5,11 @@
 //! so rendering cost stays linear in the number of references it emits.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::OnceLock;
 use std::{fmt, iter};
 
 use anyhow::{Context, Result};
+use bimetal_ir::hash::Fnv1a;
 use bimetal_ir::{
     ArrowKind, CallableDef, CargoPackageId, ConstantDef, DefinitionId, ErrorDef, FieldDef,
     FunctionDef, Manifest, Namespace, ParamDef, ResourceDef, TypeDef, TypeRef, TypeShape,
@@ -321,6 +323,22 @@ pub(crate) struct ReferencedExternals<'manifest> {
     pub(crate) resources: Vec<(Item<'manifest>, &'manifest ResourceDef, usize)>,
 }
 
+/// Lifetime-free cached indices for [`Contract::referenced_externals`],
+/// keeping `Contract<'manifest>` covariant over `'manifest`.
+struct CachedExternals {
+    direct: BTreeSet<usize>,
+    transitive: BTreeSet<usize>,
+    errors: Vec<usize>,
+    models: Vec<usize>,
+}
+
+/// Reachability bitflags precomputed for every model in the contract.
+const REACH_BUFFER: u8 = 1 << 0;
+const REACH_BYTES: u8 = 1 << 1;
+const REACH_INT64: u8 = 1 << 2;
+const REACH_DURATION: u8 = 1 << 3;
+const REACH_MISSING: u8 = 1 << 4;
+
 /// A linked contract with its namespace grouping and definition lookups.
 pub(crate) struct Contract<'manifest> {
     /// The linked contract.
@@ -333,14 +351,32 @@ pub(crate) struct Contract<'manifest> {
     /// `external_apps`.
     external_owners: HashMap<CargoPackageId, usize>,
     namespaces: BTreeMap<Namespace, NamespaceItems<'manifest>>,
+    /// Stable position of each generated namespace in `namespaces`.
+    namespace_indices: HashMap<Namespace, usize>,
+    /// Precomputed Python child-module segments below each namespace (for `__init__.py`).
+    python_descendant_segments: Vec<BTreeSet<String>>,
+    /// Precomputed direct Python child namespaces below each namespace (for validation).
+    python_direct_children: Vec<BTreeMap<String, Namespace>>,
+    /// Precomputed TypeScript import alias suffix for each namespace, disambiguated on collision.
+    typescript_aliases: Vec<String>,
+    /// Precomputed TypeScript doc rename table from Rust callable name to final host name.
+    typescript_callable_renames: HashMap<&'manifest str, &'manifest str>,
     /// The Cargo package and the Rust module of each local declaration, once each.
     origins: BTreeSet<(&'manifest CargoPackageId, &'manifest str)>,
-    /// Model definitions by owning package and Rust path (local and external).
-    types: HashMap<(&'manifest str, &'manifest str), &'manifest TypeDef>,
-    /// Error definitions by owning package and Rust path (local and external).
-    errors: HashMap<(&'manifest str, &'manifest str), &'manifest ErrorDef>,
+    /// Model definitions and their indices into `manifest.types` by owning package and Rust path.
+    types: HashMap<(&'manifest str, &'manifest str), (usize, &'manifest TypeDef)>,
+    /// Precomputed reachability bitflags for each model in `manifest.types`.
+    type_reach: Vec<u8>,
+    /// Error definitions and their indices into `manifest.errors` by owning package and Rust path.
+    errors: HashMap<(&'manifest str, &'manifest str), (usize, &'manifest ErrorDef)>,
     /// Resource definitions by owning package and Rust path (local and external).
     resources: HashMap<(&'manifest str, &'manifest str), &'manifest ResourceDef>,
+    /// Cached result of [`Self::uses_arrow`].
+    uses_arrow: bool,
+    /// Cached result of [`Self::uses_buffer`] once computed cleanly.
+    uses_buffer: OnceLock<bool>,
+    /// Cached indices for [`Self::referenced_externals`] when no cross-app resource errors exist.
+    referenced_externals: OnceLock<CachedExternals>,
 }
 
 impl<'manifest> Contract<'manifest> {
@@ -367,65 +403,52 @@ impl<'manifest> Contract<'manifest> {
                 external_owners.insert(owner.clone(), index);
             }
         }
-        let mut contract = Self {
-            manifest,
-            rule,
-            external_apps,
-            external_owners,
-            namespaces: BTreeMap::new(),
-            origins: BTreeSet::new(),
-            types: manifest
+        let types: HashMap<(&'manifest str, &'manifest str), (usize, &'manifest TypeDef)> =
+            manifest
                 .types
                 .iter()
-                .map(|item| ((item.owner.0.as_str(), item.id.as_str()), item))
-                .collect(),
-            errors: manifest
-                .errors
-                .iter()
-                .map(|item| ((item.owner.0.as_str(), item.id.as_str()), item))
-                .collect(),
-            resources: manifest
-                .resources
-                .iter()
-                .map(|item| ((item.owner.0.as_str(), item.id.as_str()), item))
-                .collect(),
-        };
+                .enumerate()
+                .map(|(index, item)| ((item.owner.0.as_str(), item.id.as_str()), (index, item)))
+                .collect();
+        let type_reach = compute_type_reach(manifest, &types);
+        let typescript_callable_renames = compute_typescript_callable_renames(manifest);
+        let mut origins = BTreeSet::new();
         let mut namespaces: BTreeMap<Namespace, NamespaceItems<'manifest>> = BTreeMap::new();
         namespaces.entry(Namespace::root()).or_default();
         let mut namespace = |owner: &'manifest CargoPackageId, rust_module: &'manifest str| {
-            contract.origins.insert((owner, rust_module));
-            contract.rule.namespace(owner, rust_module)
+            origins.insert((owner, rust_module));
+            rule.namespace(owner, rust_module)
         };
         for item in &manifest.types {
-            if contract.external_owners.contains_key(&item.owner) {
+            if external_owners.contains_key(&item.owner) {
                 continue;
             }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().types.push(item);
         }
         for item in &manifest.errors {
-            if contract.external_owners.contains_key(&item.owner) {
+            if external_owners.contains_key(&item.owner) {
                 continue;
             }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().errors.push(item);
         }
         for item in &manifest.functions {
-            if contract.external_owners.contains_key(&item.owner) {
+            if external_owners.contains_key(&item.owner) {
                 continue;
             }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().functions.push(item);
         }
         for item in &manifest.resources {
-            if contract.external_owners.contains_key(&item.owner) {
+            if external_owners.contains_key(&item.owner) {
                 continue;
             }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
             items.or_default().resources.push(item);
         }
         for item in &manifest.constants {
-            if contract.external_owners.contains_key(&item.owner) {
+            if external_owners.contains_key(&item.owner) {
                 continue;
             }
             let items = namespaces.entry(namespace(&item.owner, &item.rust_module));
@@ -450,8 +473,96 @@ impl<'manifest> Contract<'manifest> {
                     .or_default();
             }
         }
-        contract.namespaces = namespaces;
-        contract
+
+        let namespace_count = namespaces.len();
+        let mut namespace_indices = HashMap::with_capacity(namespace_count);
+        let mut python_segments = Vec::with_capacity(namespace_count);
+        let mut readable_aliases = Vec::with_capacity(namespace_count);
+        let mut alias_counts: HashMap<String, usize> = HashMap::with_capacity(namespace_count);
+        for (index, ns) in namespaces.keys().enumerate() {
+            namespace_indices.insert(ns.clone(), index);
+            python_segments.push(ns.python_segments());
+            let alias = readable_typescript_alias(ns);
+            *alias_counts.entry(alias.clone()).or_insert(0) += 1;
+            readable_aliases.push(alias);
+        }
+        let typescript_aliases: Vec<String> = readable_aliases
+            .into_iter()
+            .enumerate()
+            .map(|(index, alias)| {
+                if alias_counts[&alias] > 1 {
+                    format!("{alias}${index}")
+                } else {
+                    alias
+                }
+            })
+            .collect();
+
+        let mut by_python_path: HashMap<&[String], Vec<usize>> =
+            HashMap::with_capacity(namespace_count);
+        for (index, segments) in python_segments.iter().enumerate() {
+            by_python_path
+                .entry(segments.as_slice())
+                .or_default()
+                .push(index);
+        }
+        let mut python_descendant_segments = vec![BTreeSet::new(); namespace_count];
+        let mut python_direct_children = vec![BTreeMap::new(); namespace_count];
+        for (child_index, child_ns) in namespaces.keys().enumerate() {
+            let segments = &python_segments[child_index];
+            if segments.is_empty() {
+                continue;
+            }
+            if let Some(parents) = by_python_path.get(&segments[..segments.len() - 1]) {
+                let leaf = &segments[segments.len() - 1];
+                for &parent_index in parents {
+                    python_direct_children[parent_index].insert(leaf.clone(), child_ns.clone());
+                }
+            }
+            for depth in 0..segments.len() {
+                if let Some(ancestors) = by_python_path.get(&segments[..depth]) {
+                    let segment = &segments[depth];
+                    for &ancestor_index in ancestors {
+                        python_descendant_segments[ancestor_index].insert(segment.clone());
+                    }
+                }
+            }
+        }
+
+        let uses_arrow = namespaces
+            .values()
+            .flat_map(namespace_refs)
+            .any(|reference| matches!(reference, TypeRef::Arrow { .. }));
+
+        Self {
+            manifest,
+            rule,
+            external_apps,
+            external_owners,
+            namespaces,
+            namespace_indices,
+            python_descendant_segments,
+            python_direct_children,
+            typescript_aliases,
+            typescript_callable_renames,
+            origins,
+            types,
+            type_reach,
+            errors: manifest
+                .errors
+                .iter()
+                .enumerate()
+                .map(|(index, item)| ((item.owner.0.as_str(), item.id.as_str()), (index, item)))
+                .collect(),
+            resources: manifest
+                .resources
+                .iter()
+                .map(|item| ((item.owner.0.as_str(), item.id.as_str()), item))
+                .collect(),
+            uses_arrow,
+            uses_buffer: OnceLock::new(),
+            referenced_externals: OnceLock::new(),
+        }
     }
 
     /// Return whether `owner` belongs to a dependency Bimetal application.
@@ -570,18 +681,44 @@ impl<'manifest> Contract<'manifest> {
     /// Return a namespace's stable position among all generated namespaces.
     #[must_use]
     pub(crate) fn namespace_index(&self, namespace: &Namespace) -> usize {
-        debug_assert!(
-            self.namespaces.contains_key(namespace),
-            "callers pass only namespaces that this contract derived"
-        );
-        self.namespaces.range(..namespace).count()
+        self.namespace_indices
+            .get(namespace)
+            .copied()
+            .expect("callers pass only namespaces that this contract derived")
+    }
+
+    /// Return the Python child-module segments below `namespace`.
+    #[must_use]
+    pub(crate) fn python_descendant_segments(&self, namespace: &Namespace) -> &BTreeSet<String> {
+        &self.python_descendant_segments[self.namespace_index(namespace)]
+    }
+
+    /// Return the direct Python child namespaces below `namespace`, by segment.
+    #[must_use]
+    pub(crate) fn python_direct_children(
+        &self,
+        namespace: &Namespace,
+    ) -> &BTreeMap<String, Namespace> {
+        &self.python_direct_children[self.namespace_index(namespace)]
+    }
+
+    /// Return the disambiguated TypeScript alias suffix for `namespace`.
+    #[must_use]
+    pub(crate) fn typescript_alias(&self, namespace: &Namespace) -> &str {
+        &self.typescript_aliases[self.namespace_index(namespace)]
+    }
+
+    /// Return the precomputed Rust-to-TypeScript callable rename map for doc links.
+    #[must_use]
+    pub(crate) fn typescript_callable_renames(&self) -> &HashMap<&'manifest str, &'manifest str> {
+        &self.typescript_callable_renames
     }
 
     /// Resolve a named type identity to its linked definition.
     pub(crate) fn type_definition(&self, identity: &DefinitionId) -> Result<&'manifest TypeDef> {
         self.types
             .get(&(identity.owner.0.as_str(), identity.id.as_str()))
-            .copied()
+            .map(|&(_, definition)| definition)
             .with_context(|| format!("missing type `{identity}`"))
     }
 
@@ -589,7 +726,7 @@ impl<'manifest> Contract<'manifest> {
     pub(crate) fn error_definition(&self, identity: &DefinitionId) -> Result<&'manifest ErrorDef> {
         self.errors
             .get(&(identity.owner.0.as_str(), identity.id.as_str()))
-            .copied()
+            .map(|&(_, definition)| definition)
             .with_context(|| format!("missing error `{identity}`"))
     }
 
@@ -608,28 +745,76 @@ impl<'manifest> Contract<'manifest> {
     /// Arrow values appear only at the top level of a parameter or return.
     #[must_use]
     pub(crate) fn uses_arrow(&self) -> bool {
-        self.namespaces
-            .values()
-            .flat_map(namespace_refs)
-            .any(|reference| matches!(reference, TypeRef::Arrow { .. }))
+        self.uses_arrow
     }
 
     /// Return whether this application's own declarations reach numeric
     /// buffers, directly or inside a model (including a dependency model).
     pub(crate) fn uses_buffer(&self) -> Result<bool> {
-        for items in self.namespaces.values() {
+        if let Some(&uses) = self.uses_buffer.get() {
+            return Ok(uses);
+        }
+        let mut uses = false;
+        'outer: for items in self.namespaces.values() {
             for reference in namespace_refs(items) {
-                if self.reaches(reference, |node| matches!(node, TypeRef::Buffer { .. }))? {
-                    return Ok(true);
+                if self.reaches_buffer(reference)? {
+                    uses = true;
+                    break 'outer;
                 }
             }
         }
-        Ok(false)
+        let _ = self.uses_buffer.set(uses);
+        Ok(uses)
     }
 
     /// Collect all dependency Bimetal applications and external declarations
     /// referenced by this application's local declarations.
     pub(crate) fn referenced_externals(&self) -> Result<ReferencedExternals<'manifest>> {
+        if let Some(cached) = self.referenced_externals.get() {
+            return Ok(ReferencedExternals {
+                direct: cached.direct.clone(),
+                transitive: cached.transitive.clone(),
+                errors: cached
+                    .errors
+                    .iter()
+                    .map(|&index| &self.manifest.errors[index])
+                    .collect(),
+                models: cached
+                    .models
+                    .iter()
+                    .map(|&index| &self.manifest.types[index])
+                    .collect(),
+                resources: Vec::new(),
+            });
+        }
+        let computed = self.compute_referenced_externals()?;
+        if computed.resources.is_empty() {
+            let cached = CachedExternals {
+                direct: computed.direct.clone(),
+                transitive: computed.transitive.clone(),
+                errors: computed
+                    .errors
+                    .iter()
+                    .map(|error| {
+                        let (index, _) = self.errors[&(error.owner.0.as_str(), error.id.as_str())];
+                        index
+                    })
+                    .collect(),
+                models: computed
+                    .models
+                    .iter()
+                    .map(|model| {
+                        let (index, _) = self.types[&(model.owner.0.as_str(), model.id.as_str())];
+                        index
+                    })
+                    .collect(),
+            };
+            let _ = self.referenced_externals.set(cached);
+        }
+        Ok(computed)
+    }
+
+    fn compute_referenced_externals(&self) -> Result<ReferencedExternals<'manifest>> {
         let mut referenced = ReferencedExternals::default();
         if self.external_apps.is_empty() {
             return Ok(referenced);
@@ -767,24 +952,62 @@ impl<'manifest> Contract<'manifest> {
         Ok(referenced)
     }
 
-    /// Return whether `reference`, or a reference inside it or inside a
-    /// model that it reaches, matches `predicate`.
-    pub(crate) fn reaches(
-        &self,
-        reference: &TypeRef,
-        predicate: impl Fn(&TypeRef) -> bool,
-    ) -> Result<bool> {
-        let mut pending = vec![reference];
-        let mut visited = BTreeSet::new();
-        while let Some(reference) = pending.pop() {
-            for node in nodes(reference) {
-                if predicate(node) {
+    /// Return whether `reference` reaches a numeric buffer directly or through
+    /// any named model.
+    pub(crate) fn reaches_buffer(&self, reference: &TypeRef) -> Result<bool> {
+        self.reaches_mask(reference, REACH_BUFFER)
+    }
+
+    /// Return whether `reference` reaches bytes or a numeric buffer directly or
+    /// through any named model.
+    pub(crate) fn reaches_bytes_or_buffer(&self, reference: &TypeRef) -> Result<bool> {
+        self.reaches_mask(reference, REACH_BUFFER | REACH_BYTES)
+    }
+
+    /// Return whether `reference` reaches a 64-bit integer directly or through
+    /// any named model.
+    pub(crate) fn reaches_int64(&self, reference: &TypeRef) -> Result<bool> {
+        self.reaches_mask(reference, REACH_INT64)
+    }
+
+    /// Return whether `reference` reaches a duration directly or through any
+    /// named model.
+    pub(crate) fn reaches_duration(&self, reference: &TypeRef) -> Result<bool> {
+        self.reaches_mask(reference, REACH_DURATION)
+    }
+
+    /// Check `reference` against precomputed reachability bitflags `mask`.
+    fn reaches_mask(&self, reference: &TypeRef, mask: u8) -> Result<bool> {
+        let mut saw_missing = false;
+        for node in nodes(reference) {
+            if (direct_reach_flag(node) & mask) != 0 {
+                return Ok(true);
+            }
+            if let TypeRef::Named { identity } = node {
+                let &(index, _) = self
+                    .types
+                    .get(&(identity.owner.0.as_str(), identity.id.as_str()))
+                    .with_context(|| format!("missing type `{identity}`"))?;
+                let flags = self.type_reach[index];
+                if (flags & mask) != 0 {
                     return Ok(true);
                 }
-                if let TypeRef::Named { identity } = node
-                    && visited.insert(identity)
-                {
-                    pending.extend(self.type_definition(identity)?.type_refs());
+                if (flags & REACH_MISSING) != 0 {
+                    saw_missing = true;
+                }
+            }
+        }
+        if saw_missing {
+            // Preserve the missing-type error for broken graphs that reach an unregistered type.
+            let mut pending = vec![reference];
+            let mut visited = BTreeSet::new();
+            while let Some(current) = pending.pop() {
+                for node in nodes(current) {
+                    if let TypeRef::Named { identity } = node
+                        && visited.insert(identity)
+                    {
+                        pending.extend(self.type_definition(identity)?.type_refs());
+                    }
                 }
             }
         }
@@ -792,12 +1015,112 @@ impl<'manifest> Contract<'manifest> {
     }
 }
 
+/// Return the direct reachability bitflag for a single `TypeRef` node.
+#[must_use]
+fn direct_reach_flag(node: &TypeRef) -> u8 {
+    match node {
+        TypeRef::Buffer { .. } => REACH_BUFFER,
+        TypeRef::Bytes | TypeRef::FixedBytes { .. } => REACH_BYTES,
+        TypeRef::Int { bits: 64, .. } => REACH_INT64,
+        TypeRef::Duration => REACH_DURATION,
+        _ => 0,
+    }
+}
+
+/// Compute transitive reachability bitflags for every model in `manifest.types`
+/// in linear time over the type graph.
+#[must_use]
+fn compute_type_reach(
+    manifest: &Manifest,
+    types: &HashMap<(&str, &str), (usize, &TypeDef)>,
+) -> Vec<u8> {
+    let count = manifest.types.len();
+    let mut flags = vec![0_u8; count];
+    let mut reverse_edges: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut stack = Vec::new();
+    for (index, definition) in manifest.types.iter().enumerate() {
+        let mut direct = 0_u8;
+        for reference in definition.type_refs() {
+            for node in nodes(reference) {
+                direct |= direct_reach_flag(node);
+                if let TypeRef::Named { identity } = node {
+                    match types.get(&(identity.owner.0.as_str(), identity.id.as_str())) {
+                        Some(&(target, _)) if target != index => reverse_edges[target].push(index),
+                        Some(_) => {}
+                        None => direct |= REACH_MISSING,
+                    }
+                }
+            }
+        }
+        if direct != 0 {
+            flags[index] = direct;
+            stack.push(index);
+        }
+    }
+    while let Some(target) = stack.pop() {
+        let propagated = flags[target];
+        for &source in &reverse_edges[target] {
+            let merged = flags[source] | propagated;
+            if merged != flags[source] {
+                flags[source] = merged;
+                stack.push(source);
+            }
+        }
+    }
+    flags
+}
+
+/// Precompute the TypeScript doc rename map from Rust callable name to final
+/// host name, preserving declaration-order chaining.
+#[must_use]
+fn compute_typescript_callable_renames(manifest: &Manifest) -> HashMap<&str, &str> {
+    let callables: Vec<&CallableDef> = manifest.callables().collect();
+    let mut renames: HashMap<&str, &str> = HashMap::new();
+    for callable in callables.into_iter().rev() {
+        if callable.rust_name == callable.host_name {
+            continue;
+        }
+        let target = renames
+            .get(callable.host_name.as_str())
+            .copied()
+            .unwrap_or(callable.host_name.as_str());
+        renames.insert(callable.rust_name.as_str(), target);
+    }
+    renames
+}
+
+/// Return a namespace's segments joined by `_`, with `_` for each character
+/// that an identifier cannot hold, or `root` for the root.
+#[must_use]
+fn readable_typescript_alias(namespace: &Namespace) -> String {
+    let segments = namespace.typescript_segments();
+    if segments.is_empty() {
+        return "root".to_owned();
+    }
+    let total_len: usize = segments.iter().map(String::len).sum::<usize>() + segments.len() - 1;
+    let mut alias = String::with_capacity(total_len);
+    for (index, segment) in segments.iter().enumerate() {
+        if index > 0 {
+            alias.push('_');
+        }
+        for character in segment.chars() {
+            if character.is_ascii_alphanumeric() || character == '_' {
+                alias.push(character);
+            } else {
+                alias.push('_');
+            }
+        }
+    }
+    alias
+}
+
 /// Return the hash that `[generated.declarations]` records for one model or
 /// error: of its Rust path with its shape or its codes, which a Cargo feature
 /// can change while the path stays.
 pub(crate) fn declaration_hash(declaration: &impl serde::Serialize) -> Result<String> {
-    let bytes = serde_json::to_vec(declaration).context("serialize a declaration")?;
-    Ok(format!("{:016x}", bimetal_ir::hash::fnv1a(&bytes)))
+    let mut hasher = Fnv1a::new();
+    serde_json::to_writer(&mut hasher, declaration).context("serialize a declaration")?;
+    Ok(format!("{:016x}", hasher.finish()))
 }
 
 /// Return `reference` and every reference inside it, depth first: the items
@@ -877,7 +1200,7 @@ pub(super) fn declared_variants(definition: &TypeDef) -> Vec<&str> {
 /// fields or variants whose schema is `null` are omitted.
 #[derive(Default)]
 pub(crate) struct SchemaTable {
-    indices: BTreeMap<DefinitionId, usize>,
+    indices: HashMap<usize, usize>,
     entries: Vec<Value>,
 }
 
@@ -923,7 +1246,10 @@ impl SchemaTable {
     /// Return the schema of the named type `identity`, recording a slot for
     /// models and enums with data.
     fn named(&mut self, identity: &DefinitionId, contract: &Contract<'_>) -> Value {
-        let Ok(definition) = contract.type_definition(identity) else {
+        let Some(&(type_index, definition)) = contract
+            .types
+            .get(&(identity.owner.0.as_str(), identity.id.as_str()))
+        else {
             return Value::Null;
         };
         match &definition.shape {
@@ -931,13 +1257,13 @@ impl SchemaTable {
             TypeShape::Alias { target } => return self.spec(target, contract),
             _ => {}
         }
-        if let Some(&index) = self.indices.get(identity) {
+        if let Some(&index) = self.indices.get(&type_index) {
             return json!(["named", index]);
         }
         // Reserve the slot before recursing so self- and mutually-recursive
         // models resolve to this index.
         let index = self.entries.len();
-        self.indices.insert(identity.clone(), index);
+        self.indices.insert(type_index, index);
         self.entries.push(Value::Null);
         let schema = self.named_schema(definition, contract);
         self.entries[index] = schema;
@@ -1228,13 +1554,18 @@ mod tests {
 
         assert!(
             contract
-                .reaches(&reference, buffer)
+                .reaches_buffer(&reference)
                 .expect("resolve named alias")
         );
         assert!(!nodes(&reference).any(buffer));
         assert!(
             !contract
-                .reaches(&reference, |reference| matches!(reference, TypeRef::Bytes))
+                .reaches_int64(&reference)
+                .expect("resolve named alias")
+        );
+        assert!(
+            !contract
+                .reaches_duration(&reference)
                 .expect("resolve named alias")
         );
     }

@@ -266,10 +266,17 @@ impl Drop for Compilation<'_> {
     }
 }
 
-/// Add the arguments that select the target, profile, and features of a
-/// build of `kind` to `command`, and return its target directory.
+/// Add the arguments that select the target, profile, features, and shared
+/// build cache of a build of `kind` to `command`, and return the per-workspace
+/// artifact directory for `CARGO_TARGET_DIR`.
+///
+/// Keeping `build.build-dir` in Cargo's shared target directory shares
+/// compiled dependency caches across git worktrees, while giving each
+/// workspace its own `CARGO_TARGET_DIR` isolates uplifted `cdylib` and `.d`
+/// outputs so concurrent worktree builds never overwrite each other's
+/// artifacts.
 fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> PathBuf {
-    match kind {
+    let (build_dir, artifact_dir) = match kind {
         CompileKind::Discovery => {
             command.args(["--target", &link.host, "--profile", DISCOVERY_PROFILE]);
             for setting in DISCOVERY_SETTINGS {
@@ -278,6 +285,10 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
                     &format!("profile.{DISCOVERY_PROFILE}.{setting}"),
                 ]);
             }
+            (
+                link.target_directory.clone(),
+                link.link_crates.join("artifacts"),
+            )
         }
         CompileKind::Python => {
             // Only the extension enables `python`, so no binary links
@@ -293,6 +304,10 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
                     "profile.release.panic='unwind'",
                 ])
                 .env(cargo::PYTHON_EXTENSION_VARIABLE, "1");
+            (
+                link.target_directory.clone(),
+                link.link_crates.join("artifacts"),
+            )
         }
         CompileKind::Wasm => {
             command.args([
@@ -309,12 +324,15 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
             for setting in ["opt-level='s'", "lto=true", "codegen-units=1"] {
                 command.args(["--config", &format!("profile.release.{setting}")]);
             }
-            // A separate target directory has its own Cargo lock, so Wasm
+            // A separate build directory has its own Cargo lock, so Wasm
             // builds alongside the host-native targets.
-            return link
-                .target_directory
-                .join("bimetal")
-                .join(WASM_TARGET_DIRECTORY);
+            (
+                link.target_directory
+                    .join("bimetal")
+                    .join(WASM_TARGET_DIRECTORY),
+                link.link_crates
+                    .join(format!("{WASM_TARGET_DIRECTORY}-artifacts")),
+            )
         }
         CompileKind::Native => {
             command.args([
@@ -328,9 +346,20 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
             for setting in NATIVE_SETTINGS {
                 command.args(["--config", &format!("profile.{NATIVE_PROFILE}.{setting}")]);
             }
+            (
+                link.target_directory.clone(),
+                link.link_crates.join("artifacts"),
+            )
         }
-    }
-    link.target_directory.clone()
+    };
+    command.args([
+        "--config",
+        &format!(
+            "build.build-dir={}",
+            crate::literal::quoted(&build_dir.to_string_lossy())
+        ),
+    ]);
+    artifact_dir
 }
 
 /// Return the arguments that only the link crate's rustc takes: on macOS,

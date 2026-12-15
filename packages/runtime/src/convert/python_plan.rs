@@ -5,10 +5,10 @@
 //!
 //! The generated package registers its classes in its runtime module's
 //! `NATIVE_CLASSES`. An extension without that module, as in the runtime's
-//! own tests, makes plain values, as `pythonize` does.
+//! own tests, makes plain Python values (dicts, lists, and scalars).
 
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::exceptions::PyRuntimeError;
@@ -18,10 +18,9 @@ use pyo3::types::{PyDict, PySet, PyString, PyTuple, PyType};
 use pyo3::{ffi, intern};
 
 use crate::ContractType;
-use crate::ir::{FieldDef, TypeDef, TypeRef, TypeShape, VariantPayload};
+use crate::ir::{DefinitionId, FieldDef, TypeDef, TypeRef, TypeShape, VariantPayload};
 use crate::registry::TypeRegistration;
 use crate::runtime::CallbackArguments;
-use crate::runtime::ContractError;
 
 /// The plan of one argument or result, kept in a static at its call site so
 /// that it is built once.
@@ -49,10 +48,11 @@ impl ValuePlan {
         Self(OnceLock::new())
     }
 
-    fn planned(&self, reference: impl FnOnce() -> TypeRef) -> &Planned {
+    fn planned(&self, reference: fn() -> TypeRef) -> &Planned {
         self.0.get_or_init(|| {
             let reference = reference();
-            let plan = (!reaches_buffer(&reference, &mut Vec::new())).then(|| Plan::of(&reference));
+            let plan =
+                (!reaches_buffer(&reference, &mut HashSet::new())).then(|| Plan::of(&reference));
             let reads = plan
                 .as_ref()
                 .is_some_and(|plan| !matches!(plan, Plan::Plain));
@@ -68,11 +68,12 @@ impl ValuePlan {
     /// The plan by which the extension makes the arguments of a callback,
     /// a tuple of `A`'s items.
     pub(crate) fn of_arguments<A: CallbackArguments>(&self) -> Option<&Plan> {
-        self.planned(|| TypeRef::Tuple {
-            items: A::type_refs(),
-        })
-        .plan
-        .as_ref()
+        fn tuple_ref<A: CallbackArguments>() -> TypeRef {
+            TypeRef::Tuple {
+                items: A::type_refs(),
+            }
+        }
+        self.planned(tuple_ref::<A>).plan.as_ref()
     }
 
     /// The plan by which the extension reads an argument of `T` as Python
@@ -92,8 +93,7 @@ impl Default for ValuePlan {
 /// What the extension makes of one contract type.
 #[derive(Debug)]
 pub(crate) enum Plan {
-    /// A value that Python holds as `pythonize` makes it: a scalar, JSON, or
-    /// a container of them.
+    /// A plain Python value: a scalar, JSON, or a container of them.
     Plain,
     /// A `datetime` with Pydantic's `TzInfo`, from RFC 3339 text.
     DateTime,
@@ -152,7 +152,7 @@ impl Plan {
         }
     }
 
-    /// `wrap` around this plan, unless `pythonize` makes the whole value.
+    /// `wrap` around this plan, unless the whole value is plain.
     fn wrapped(self, wrap: fn(Box<Self>) -> Self) -> Self {
         match self {
             Self::Plain => Self::Plain,
@@ -163,18 +163,17 @@ impl Plan {
 
 /// Whether `reference` reaches a numeric buffer, through the types it names,
 /// each looked at once.
-fn reaches_buffer(reference: &TypeRef, seen: &mut Vec<String>) -> bool {
+fn reaches_buffer(reference: &TypeRef, seen: &mut HashSet<&'static str>) -> bool {
     match reference {
         TypeRef::Buffer { .. } => true,
         TypeRef::Named { identity } => {
             let key = identity.to_string();
-            if seen.contains(&key) {
-                return false;
-            }
             let Some(named) = named(&key) else {
                 return false;
             };
-            seen.push(key);
+            if !seen.insert(named.key.as_str()) {
+                return false;
+            }
             named
                 .definition
                 .type_refs()
@@ -201,26 +200,42 @@ impl std::fmt::Debug for Named {
     }
 }
 
+/// Every linked type indexed by its registered class key, populated once from
+/// `registry::contract_hash_and_types` at module init or lazily on first use.
+static NAMED: OnceLock<HashMap<String, Arc<Named>>> = OnceLock::new();
+
+/// Populate the linked type table from the manifest built during module
+/// registration so `TypeRegistration` functions do not run a second time.
+pub(crate) fn seed_types(types: Vec<TypeDef>) {
+    let _ = NAMED.set(index_types(types));
+}
+
+fn index_types(types: Vec<TypeDef>) -> HashMap<String, Arc<Named>> {
+    types
+        .into_iter()
+        .map(|definition| {
+            let key = definition.identity().to_string();
+            let named = Named {
+                key: key.clone(),
+                definition,
+                plan: PyOnceLock::new(),
+            };
+            (key, Arc::new(named))
+        })
+        .collect()
+}
+
 /// The linked type with `key`, the key that the generated package registers
 /// its class under.
 fn named(key: &str) -> Option<&'static Arc<Named>> {
-    static NAMED: OnceLock<HashMap<String, Arc<Named>>> = OnceLock::new();
     NAMED
         .get_or_init(|| {
             let mut defaults = Vec::new();
-            inventory::iter::<TypeRegistration>
+            let types: Vec<TypeDef> = inventory::iter::<TypeRegistration>
                 .into_iter()
-                .map(|registration| {
-                    let definition = (registration.0)(&mut defaults);
-                    let key = definition.identity().to_string();
-                    let named = Named {
-                        key: key.clone(),
-                        definition,
-                        plan: PyOnceLock::new(),
-                    };
-                    (key, Arc::new(named))
-                })
-                .collect()
+                .map(|registration| (registration.0)(&mut defaults))
+                .collect();
+            index_types(types)
         })
         .get(key)
 }
@@ -396,6 +411,10 @@ impl ModelPlan {
         let py = class.py();
         let model_fields = class.getattr(intern!(py, "model_fields"))?;
         let model_fields = model_fields.cast::<PyDict>()?;
+        let by_wire: HashMap<&str, &FieldDef> = fields
+            .iter()
+            .map(|field| (field.wire_name.as_str(), field))
+            .collect();
         let mut planned = Vec::with_capacity(model_fields.len());
         let blank = PyDict::new(py);
         for (attribute, info) in model_fields.iter() {
@@ -406,9 +425,8 @@ impl ModelPlan {
             } else {
                 alias.extract()?
             };
-            let plan = fields
-                .iter()
-                .find(|field| field.wire_name == wire_name)
+            let plan = by_wire
+                .get(wire_name.as_str())
                 .map_or(Plan::Plain, |field| Plan::of(&field.ty));
             planned.push(FieldPlan {
                 wire_name,
@@ -606,35 +624,37 @@ fn dependency_classes(py: Python<'_>) -> PyResult<&[Py<PyDict>]> {
         .map(Vec::as_slice)
 }
 
-/// The exception class of the contract error `E`, from the module that the
-/// generated package's `NATIVE_ERRORS` names for it, found once, or `None`
-/// when the extension has no generated package.
-pub(crate) fn error_class<E: ContractError + 'static>(py: Python<'_>) -> Option<Bound<'_, PyAny>> {
+/// The exception class of the contract error identified by `type_id` and
+/// `identity`, from the module that the generated package's `NATIVE_ERRORS`
+/// names for it, found once, or `None` when the extension has no generated
+/// package.
+#[cold]
+#[inline(never)]
+pub(crate) fn error_class_by_id(
+    py: Python<'_>,
+    type_id: TypeId,
+    identity: fn() -> DefinitionId,
+) -> Option<Bound<'_, PyAny>> {
     static ERRORS: PyOnceLock<Option<Py<PyDict>>> = PyOnceLock::new();
-    static FOUND: Mutex<Vec<(TypeId, Py<PyAny>)>> = Mutex::new(Vec::new());
-    let found = |classes: &[(TypeId, Py<PyAny>)]| {
-        classes
-            .iter()
-            .find(|(error, _)| *error == TypeId::of::<E>())
-            .map(|(_, class)| class.bind(py).clone())
-    };
-    if let Some(class) = found(
-        &FOUND
-            .lock()
-            .expect("no code panics with the classes locked"),
-    ) {
-        return Some(class);
+    static FOUND: OnceLock<Mutex<HashMap<TypeId, Py<PyAny>>>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(class) = found
+        .lock()
+        .expect("no code panics with the classes locked")
+        .get(&type_id)
+    {
+        return Some(class.bind(py).clone());
     }
     let errors = ERRORS
         .get_or_init(py, || runtime_table(py, intern!(py, "NATIVE_ERRORS")))
         .as_ref()?;
-    let key = E::type_identity().to_string();
+    let key = identity().to_string();
     let (module, name): (String, String) = errors.bind(py).get_item(key).ok()??.extract().ok()?;
     let class = py.import(module).ok()?.getattr(name).ok()?;
-    FOUND
+    found
         .lock()
         .expect("no code panics with the classes locked")
-        .push((TypeId::of::<E>(), class.clone().unbind()));
+        .insert(type_id, class.clone().unbind());
     Some(class)
 }
 

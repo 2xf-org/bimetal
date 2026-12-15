@@ -130,8 +130,8 @@ pub(crate) struct State {
     /// For each list of keys, the function that makes a frozen object with
     /// those keys, in order, from as many arguments, compiled at its first use.
     objects: RefCell<HashMap<Box<[&'static str]>, sys::napi_ref>>,
-    /// The constructor of each class.
-    pub(super) classes: Vec<DefinedClass>,
+    /// The constructor of each class, keyed by its static descriptor address.
+    pub(super) classes: HashMap<usize, sys::napi_ref>,
     /// The thread-safe function that carries jobs from other threads here.
     pub(super) station: Station,
 }
@@ -146,14 +146,6 @@ impl State {
     pub(crate) fn iterator_symbol<'env>(&self, env: Env<'env>) -> Result<Value<'env>, Error> {
         env.reference(self.symbol)?.named(c"iterator")
     }
-}
-
-/// A class that the module initializer defined in one environment.
-pub(super) struct DefinedClass {
-    /// The address of the class's descriptor, which identifies the class.
-    pub(super) descriptor: usize,
-    /// The class's constructor.
-    pub(super) constructor: sys::napi_ref,
 }
 
 /// A function that Node.js calls through Bimetal: an exported function, or a
@@ -641,7 +633,7 @@ impl<'env> Env<'env> {
 
     /// Start the state of this environment, which holds `classes`, with the
     /// values that conversions use.
-    pub(super) fn start(self, classes: Vec<DefinedClass>) -> Result<(), Error> {
+    pub(super) fn start(self, classes: HashMap<usize, sys::napi_ref>) -> Result<(), Error> {
         let mut kept: Vec<sys::napi_ref> = Vec::with_capacity(5);
         let init = (|| {
             let global = self.global()?;
@@ -682,7 +674,7 @@ impl<'env> Env<'env> {
                 array_of,
                 map_of,
                 objects: RefCell::default(),
-                classes: Vec::new(),
+                classes: HashMap::new(),
                 station,
             })
         })();
@@ -695,8 +687,8 @@ impl<'env> Env<'env> {
                     for reference in kept {
                         sys::napi_delete_reference(self.raw, reference);
                     }
-                    for class in classes {
-                        sys::napi_delete_reference(self.raw, class.constructor);
+                    for constructor in classes.into_values() {
+                        sys::napi_delete_reference(self.raw, constructor);
                     }
                 }
                 return Err(error);
@@ -757,8 +749,8 @@ unsafe fn release_state(env: sys::napi_env, state: State) {
         for reference in state.objects.into_inner().into_values() {
             sys::napi_delete_reference(env, reference);
         }
-        for class in state.classes {
-            sys::napi_delete_reference(env, class.constructor);
+        for constructor in state.classes.into_values() {
+            sys::napi_delete_reference(env, constructor);
         }
     }
 }

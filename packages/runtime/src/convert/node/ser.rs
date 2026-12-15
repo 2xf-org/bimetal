@@ -115,6 +115,18 @@ impl<'env> Serializer<'env> {
         self.keys.borrow_mut().truncate(key_mark);
         self.gathered.call(factory, mark)
     }
+    /// Wrap a serialized variant payload as `{"Variant": value}`.
+    #[inline(never)]
+    fn wrap_variant(
+        &self,
+        variant: &'static str,
+        value: Value<'env>,
+    ) -> Result<Value<'env>, Error> {
+        let (key_mark, mark) = (self.keys.borrow().len(), self.gathered.mark());
+        self.gathered.push(value);
+        self.keys.borrow_mut().push(variant);
+        self.object(key_mark, mark)
+    }
 }
 
 /// Wraps a serialized variant's payload as `{"Variant": payload}`, as
@@ -132,11 +144,7 @@ impl<'env, S> VariantSerializer<'_, 'env, S> {
         inner: impl FnOnce(S) -> Result<Value<'env>, Error>,
     ) -> Result<Value<'env>, Error> {
         let value = inner(self.inner)?;
-        let serializer = self.serializer;
-        let (key_mark, mark) = (serializer.keys.borrow().len(), serializer.gathered.mark());
-        serializer.gathered.push(value);
-        serializer.keys.borrow_mut().push(self.variant);
-        serializer.object(key_mark, mark)
+        self.serializer.wrap_variant(self.variant, value)
     }
 }
 
@@ -438,12 +446,7 @@ impl<'serializer, 'env> ser::Serializer for &'serializer Serializer<'env> {
         value: &T,
     ) -> Result<Value<'env>, Error> {
         let inner = value.serialize(self)?;
-        VariantSerializer {
-            serializer: self,
-            variant,
-            inner,
-        }
-        .wrap(Ok)
+        self.wrap_variant(variant, inner)
     }
 
     fn serialize_seq(self, _length: Option<usize>) -> Result<Self::SerializeSeq, Error> {

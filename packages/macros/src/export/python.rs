@@ -53,6 +53,8 @@ pub(super) fn function(
                 #body
             }
 
+            #[cold]
+            #[inline(never)]
             fn #register_ident(
                 __bimetal_module: &::bimetal::__private::pyo3::Bound<'_, ::bimetal::__private::pyo3::types::PyModule>,
             ) -> ::bimetal::__private::pyo3::PyResult<()> {
@@ -161,6 +163,8 @@ pub(super) fn resource(
                 }
             }
 
+            #[cold]
+            #[inline(never)]
             fn #register_ident(
                 __bimetal_module: &::bimetal::__private::pyo3::Bound<'_, ::bimetal::__private::pyo3::types::PyModule>,
             ) -> ::bimetal::__private::pyo3::PyResult<()> {
