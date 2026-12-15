@@ -13,7 +13,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +27,9 @@ use crate::problems;
 const IMPORT_SECTION: u8 = 2;
 /// The id of the export section in the WebAssembly binary format.
 const EXPORT_SECTION: u8 = 7;
+/// Standard section ids that always follow the export section: Start (8),
+/// Element (9), Code (10), Data (11), and DataCount (12).
+const POST_EXPORT_SECTIONS: RangeInclusive<u8> = 8..=12;
 /// The module that a linker imports a symbol from when nothing defines it.
 const UNRESOLVED_MODULE: &str = "env";
 /// How many missing symbols an error names.
@@ -120,8 +124,14 @@ pub(super) fn check_wasm_exports(contract: &Contract<'_>, module: &Path) -> Resu
 
 /// Read the `env` imports and export names of a WebAssembly module in one
 /// streaming pass, skipping other sections and stopping once the export
-/// section (or any later standard section) is passed.
+/// section or a later standard section is reached.
 fn read_sections<R: Read + Seek>(mut reader: R) -> Result<(Vec<String>, BTreeSet<String>)> {
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .context("failed to measure the module")?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .context("failed to rewind the module")?;
     let mut magic = [0_u8; 8];
     reader
         .read_exact(&mut magic)
@@ -136,13 +146,23 @@ fn read_sections<R: Read + Seek>(mut reader: R) -> Result<(Vec<String>, BTreeSet
         let Some(id) = read_optional_byte(&mut reader)? else {
             break;
         };
-        // Standard sections appear in strictly increasing ID order, so any
-        // non-custom section after the export section means no export section
-        // follows (skipping multi-MB Code and Data sections).
-        if id > EXPORT_SECTION {
+        // Stop once a post-export standard section is reached (skipping
+        // multi-MB Code and Data payloads). Out-of-order IDs such as Tag (13)
+        // can appear before the export section and must be skipped instead.
+        if POST_EXPORT_SECTIONS.contains(&id) {
             break;
         }
         let size = read_leb128(&mut reader)?;
+        let size_u64 = u64::try_from(size).context("section size exceeds u64")?;
+        let position = reader
+            .stream_position()
+            .context("failed to read position in the module")?;
+        let Some(end) = position.checked_add(size_u64) else {
+            bail!("the module ends early");
+        };
+        if end > total_len {
+            bail!("the module ends early");
+        }
         if id == IMPORT_SECTION {
             section_bytes.resize(size, 0);
             reader
@@ -471,5 +491,45 @@ mod tests {
             error.contains("compile for it alone") && !error.contains("lacks"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn tag_section_before_exports_does_not_stop_the_scan() {
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        // Exception-handling Tag section (id 13) appears before Export (id 7).
+        bytes.extend_from_slice(&[13, 3, 1, 0, 0]);
+        // Export section exporting `memory` and one contract function.
+        let mut section = vec![2];
+        for name in ["memory", "__bimetal_function_app_01"] {
+            section.push(u8::try_from(name.len()).expect("short name"));
+            section.extend_from_slice(name.as_bytes());
+            section.extend_from_slice(&[0, 0]);
+        }
+        bytes.push(EXPORT_SECTION);
+        bytes.push(u8::try_from(section.len()).expect("small section"));
+        bytes.extend(section);
+
+        let names = export_names(&bytes).expect("read exports past Tag section");
+        let expected: BTreeSet<String> = ["memory", "__bimetal_function_app_01"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn truncated_skipped_section_reports_early_end() {
+        // Custom section (id 0) and Tag section (id 13) declaring 10 bytes with only 3 present.
+        for section_id in [0_u8, 13_u8] {
+            let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+            bytes.extend_from_slice(&[section_id, 10, 1, 2, 3]);
+            let error = export_names(&bytes)
+                .expect_err("truncated section must fail")
+                .to_string();
+            assert!(
+                error.contains("the module ends early"),
+                "section {section_id}: {error}"
+            );
+        }
     }
 }

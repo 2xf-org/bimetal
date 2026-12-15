@@ -322,6 +322,7 @@ impl Config {
 
     /// Replace only the generated subtree in the retained TOML document.
     pub(crate) fn render_generated(&self, generated: &GeneratedState) -> Result<String> {
+        let crlf = self.source.contains("\r\n");
         let tables = generated_tables(generated);
         if let Some(rendered) = splice_generated(&self.source, &tables) {
             return Ok(rendered);
@@ -358,13 +359,36 @@ impl Config {
         table.set_position(Some(position));
         number_tables(table, &mut position);
         document["generated"] = tables;
-        Ok(document.to_string())
+        let rendered = document.to_string();
+        if crlf {
+            Ok(normalize_crlf(&rendered))
+        } else {
+            Ok(rendered)
+        }
     }
 
     /// Render the user-owned tables canonically, for source fingerprinting.
     pub(crate) fn settings_fingerprint_source(&self) -> Result<String> {
         toml::to_string(&self.settings).context("failed to render the settings of bimetal.toml")
     }
+}
+
+/// Ensure every line break in `text` is CRLF without doubling existing CRLFs.
+#[must_use]
+fn normalize_crlf(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut parts = text.split('\n');
+    if let Some(first) = parts.next() {
+        result.push_str(first);
+        for part in parts {
+            if !result.ends_with('\r') {
+                result.push('\r');
+            }
+            result.push('\n');
+            result.push_str(part);
+        }
+    }
+    result
 }
 
 /// Re-parse invalid configuration text with `toml_edit` to produce span-aware
@@ -406,15 +430,19 @@ fn parse_config_with_diagnostics(path: &Path, source: &str) -> Result<ConfigData
 
 /// Replace `[generated]` at the end of `source` directly without parsing the
 /// generated tables into a `toml_edit` CST. Returns `None` when a user table
-/// appears after `[generated]` or `source` uses an unusual layout.
+/// or trailing comment appears after `[generated]`, or when `source` uses
+/// CRLF or another unusual layout.
 #[must_use]
 fn splice_generated(source: &str, tables: &str) -> Option<String> {
+    if source.contains('\r') {
+        return None;
+    }
     let offset = generated_offset(source);
     match offset {
         Some(offset) => {
             let prefix = &source[..offset];
             let tail = &source[offset..];
-            if !tail.starts_with("[generated]\n") && !tail.starts_with("[generated]\r\n") {
+            if !tail.starts_with("[generated]\n") {
                 return None;
             }
             if has_generated_key(prefix) {
@@ -428,6 +456,16 @@ fn splice_generated(source: &str, tables: &str) -> Option<String> {
                 {
                     return None;
                 }
+            }
+            // Fall back to `toml_edit` when trailing comments follow the last
+            // key of `[generated]` so user comments at the end are preserved.
+            if tail
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .is_some_and(|line| line.trim_start().starts_with('#'))
+            {
+                return None;
             }
             let mut rendered = String::with_capacity(prefix.len() + tables.len());
             rendered.push_str(prefix);
@@ -860,6 +898,49 @@ mod tests {
         assert_eq!(
             fingerprint("[application]\nnamespaces = \"packages\"\n[python]\n"),
             python
+        );
+    }
+
+    #[test]
+    fn render_generated_preserves_crlf_line_endings() {
+        let source = "[python]\r\n\r\n[generated]\r\nsource_fingerprint = \"old\"\r\noutput_fingerprint = \"old\"\r\ninputs = []\r\n\r\n[generated.namespaces]\r\n";
+        let (_directory, path) = write_config(source);
+        let config = Config::read(&path).unwrap();
+
+        let rendered = config
+            .render_generated(&GeneratedState {
+                source_fingerprint: "new".to_owned(),
+                output_fingerprint: Some("out".to_owned()),
+                ..GeneratedState::default()
+            })
+            .unwrap();
+
+        assert!(rendered.contains("source_fingerprint = \"new\"\r\n"));
+        // Every newline must be CRLF with no bare LF mixed in.
+        assert!(
+            !rendered.replace("\r\n", "").contains('\n'),
+            "mixed line endings:\n{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn render_generated_preserves_trailing_comments_after_generated() {
+        let source = "[python]\n\n[generated]\nsource_fingerprint = \"old\"\noutput_fingerprint = \"old\"\ninputs = []\n\n[generated.namespaces]\n\n# keep this trailing comment\n";
+        let (_directory, path) = write_config(source);
+        let config = Config::read(&path).unwrap();
+
+        let rendered = config
+            .render_generated(&GeneratedState {
+                source_fingerprint: "new".to_owned(),
+                output_fingerprint: Some("out".to_owned()),
+                ..GeneratedState::default()
+            })
+            .unwrap();
+
+        assert!(rendered.contains("source_fingerprint = \"new\"\n"));
+        assert!(
+            rendered.contains("# keep this trailing comment"),
+            "trailing comment was dropped:\n{rendered}"
         );
     }
 }

@@ -94,6 +94,10 @@ pub fn from_host<T: DeserializeOwned + ContractType>(
             read_plain::<T>(value).map_err(|error| parameter.error(py, error))?
         }
     } else {
+        debug_assert!(
+            matches!(plan.of::<T>(), Some(python_plan::Plan::Plain)),
+            "ContractType::NEEDS_PLAN is false for a type whose Python plan is not plain"
+        );
         read_plain::<T>(value).map_err(|error| parameter.error(py, error))?
     };
     if T::HAS_RULES {
@@ -372,6 +376,10 @@ pub fn to_host<T: Serialize + ContractType>(
     let result = if T::NEEDS_PLAN {
         make(py, plan.of::<T>(), value)
     } else {
+        debug_assert!(
+            matches!(plan.of::<T>(), Some(python_plan::Plan::Plain)),
+            "ContractType::NEEDS_PLAN is false for a type whose Python plan is not plain"
+        );
         python_serializer::to_plain(py, value)
     };
     result.map(Bound::unbind)
@@ -895,6 +903,10 @@ where
     let plan = if R::NEEDS_PLAN {
         plans.result.of::<R>()
     } else {
+        debug_assert!(
+            matches!(plans.result.of::<R>(), Some(python_plan::Plan::Plain)),
+            "ContractType::NEEDS_PLAN is false for a type whose Python plan is not plain"
+        );
         Some(&python_plan::Plan::Plain)
     };
     let read = match plan.filter(|_| python_plan::classes(py).is_some()) {

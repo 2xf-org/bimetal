@@ -111,6 +111,59 @@ mod sequences {
     pub fn echo_length(bytes: u32) -> u32 {
         bytes
     }
+
+    /// Return arbitrary JSON unchanged.
+    #[bimetal::export]
+    #[must_use]
+    pub fn echo_json(value: serde_json::Value) -> serde_json::Value {
+        value
+    }
+
+    /// A sequence with a controllable Serde length hint and optional mid-list
+    /// failure, exercising list serialization edge cases.
+    pub struct HintedList {
+        hint: Option<usize>,
+        items: Vec<i64>,
+        fail_at: Option<usize>,
+    }
+
+    impl bimetal::ContractType for HintedList {
+        const NEEDS_PLAN: bool = false;
+
+        type Crossing = bimetal::crossing::Serde;
+
+        fn type_ref() -> bimetal::ir::TypeRef {
+            bimetal::ir::TypeRef::List {
+                item: Box::new(<i64 as bimetal::ContractType>::type_ref()),
+            }
+        }
+    }
+
+    impl serde::Serialize for HintedList {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::{Error as _, SerializeSeq as _};
+
+            let mut seq = serializer.serialize_seq(self.hint)?;
+            for (index, item) in self.items.iter().enumerate() {
+                if self.fail_at == Some(index) {
+                    return Err(S::Error::custom("mid-sequence failure"));
+                }
+                seq.serialize_element(item)?;
+            }
+            seq.end()
+        }
+    }
+
+    /// Return a list serialized with a custom Serde length hint or failure.
+    #[bimetal::export]
+    #[must_use]
+    pub fn hinted_list(hint: Option<usize>, items: Vec<i64>, fail_at: Option<usize>) -> HintedList {
+        HintedList {
+            hint,
+            items,
+            fail_at,
+        }
+    }
 }
 
 use std::collections::BTreeMap;
@@ -1304,4 +1357,62 @@ fn panics_raise_the_panic_exception_with_their_message() -> PyResult<()> {
         &["panicNow", "panicLater", "convertLater", "doubleLater"],
         &[],
     )
+}
+
+/// Plain-mode reads accept nesting up to 128 levels and raise `ValueError`
+/// on deeper or cyclic Python containers instead of overflowing the stack.
+const DEPTH_SCENARIO: &CStr = cr#"
+def nest(depth):
+    value = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+shallow = nest(120)
+assert echo_json(shallow) == shallow
+
+for bad in (nest(130),):
+    try:
+        echo_json(bad)
+    except ValueError as error:
+        assert "must nest at most 128 levels deep" in str(error), error
+    else:
+        raise AssertionError("nesting past 128 levels must fail")
+
+cyclic = []
+cyclic.append(cyclic)
+try:
+    echo_json(cyclic)
+except ValueError as error:
+    assert "must nest at most 128 levels deep" in str(error), error
+else:
+    raise AssertionError("cyclic Python containers must fail")
+"#;
+
+#[test]
+fn plain_reads_reject_nesting_beyond_128_levels() -> PyResult<()> {
+    python::run_scenario(DEPTH_SCENARIO, &["echoJson"], &[])
+}
+
+/// Sequence serialization handles oversized, undersized, and missing Serde
+/// length hints as well as mid-sequence errors cleanly.
+const HINTED_LIST_SCENARIO: &CStr = cr#"
+assert hinted_list(10, [1, 2], None) == [1, 2]
+assert hinted_list(1, [1, 2, 3, 4], None) == [1, 2, 3, 4]
+assert hinted_list(None, [7, 8], None) == [7, 8]
+assert hinted_list(5, [], None) == []
+
+for _ in range(100):
+    try:
+        hinted_list(5, [1, 2, 3], 1)
+    except ValueError as error:
+        assert "mid-sequence failure" in str(error), error
+    else:
+        raise AssertionError("mid-sequence failure must raise ValueError")
+"#;
+
+#[test]
+fn sequence_serialization_handles_hints_and_errors() -> PyResult<()> {
+    python::run_scenario(HINTED_LIST_SCENARIO, &["hintedList"], &[])
 }

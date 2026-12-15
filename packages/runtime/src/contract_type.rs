@@ -33,10 +33,12 @@ pub trait ContractType {
     const HAS_RULES: bool = false;
 
     /// Whether this type or a value inside it may need a non-plain Python
-    /// boundary plan (models, enums, dates, date-times, or durations). Plain
-    /// types skip `ValuePlan` initialization and `Dumped` checks completely.
+    /// boundary plan (models, enums, dates, date-times, or durations). Defaults
+    /// to `true` so hand-written implementations consult the plan; plain
+    /// built-in types opt out with `false` to skip `ValuePlan` initialization
+    /// and `Dumped` checks.
     #[doc(hidden)]
-    const NEEDS_PLAN: bool = false;
+    const NEEDS_PLAN: bool = true;
 
     /// How a whole parameter or return value of this type crosses:
     /// [`crossing::Resource`] for a resource, and [`crossing::Serde`] for
@@ -65,6 +67,8 @@ pub trait ContractType {
 macro_rules! integer {
     ($type:ty, $signed:literal, $bits:literal) => {
         impl ContractType for $type {
+            const NEEDS_PLAN: bool = false;
+
             type Crossing = crossing::Serde;
 
             fn type_ref() -> TypeRef {
@@ -89,6 +93,8 @@ integer!(i64, true, 64);
 integer!(isize, true, 64);
 
 impl ContractType for () {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -97,6 +103,8 @@ impl ContractType for () {
 }
 
 impl ContractType for bool {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -105,6 +113,8 @@ impl ContractType for bool {
 }
 
 impl ContractType for f32 {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -113,6 +123,8 @@ impl ContractType for f32 {
 }
 
 impl ContractType for f64 {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -121,6 +133,8 @@ impl ContractType for f64 {
 }
 
 impl ContractType for String {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -129,6 +143,8 @@ impl ContractType for String {
 }
 
 impl ContractType for str {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -159,6 +175,8 @@ impl ContractType for NaiveDate {
 // alloy's Serde writes each of these as a `0x` hex string.
 #[cfg(feature = "alloy")]
 impl ContractType for alloy_primitives::Address {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -168,6 +186,8 @@ impl ContractType for alloy_primitives::Address {
 
 #[cfg(feature = "alloy")]
 impl<const N: usize> ContractType for alloy_primitives::FixedBytes<N> {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -179,6 +199,8 @@ impl<const N: usize> ContractType for alloy_primitives::FixedBytes<N> {
 // signed ones, such as `I256`, in decimal.
 #[cfg(feature = "alloy")]
 impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::Uint<BITS, LIMBS> {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -188,6 +210,8 @@ impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::U
 
 #[cfg(feature = "alloy")]
 impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::Signed<BITS, LIMBS> {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -197,6 +221,8 @@ impl<const BITS: usize, const LIMBS: usize> ContractType for alloy_primitives::S
 
 #[cfg(feature = "alloy")]
 impl ContractType for alloy_primitives::Bytes {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -215,6 +241,8 @@ impl ContractType for DateTime<FixedOffset> {
 }
 
 impl ContractType for Value {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -370,6 +398,8 @@ impl<T: ContractType + ?Sized> ContractType for &T {
 
 // Serde writes a path as its text, and refuses to write one that is not UTF-8.
 impl ContractType for Path {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -378,6 +408,8 @@ impl ContractType for Path {
 }
 
 impl ContractType for PathBuf {
+    const NEEDS_PLAN: bool = false;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -548,16 +580,33 @@ mod tests {
         assert!(has_rules::<Box<Ruled>>());
     }
 
+    struct Custom;
+
+    impl ContractType for Custom {
+        type Crossing = crossing::Serde;
+
+        fn type_ref() -> TypeRef {
+            TypeRef::Date
+        }
+    }
+
     #[test]
     fn needs_plan_propagates_through_containers() {
         fn needs_plan<T: ContractType>() -> bool {
             T::NEEDS_PLAN
         }
 
+        assert!(!needs_plan::<()>());
+        assert!(!needs_plan::<bool>());
         assert!(!needs_plan::<u32>());
+        assert!(!needs_plan::<f64>());
         assert!(!needs_plan::<String>());
+        assert!(!needs_plan::<Value>());
+        assert!(!needs_plan::<PathBuf>());
         assert!(!needs_plan::<Vec<String>>());
         assert!(!needs_plan::<BTreeMap<String, Option<(u8, String)>>>());
+        assert!(needs_plan::<Custom>());
+        assert!(needs_plan::<Vec<Custom>>());
         assert!(needs_plan::<DateTime<Utc>>());
         assert!(needs_plan::<NaiveDate>());
         assert!(needs_plan::<Duration>());

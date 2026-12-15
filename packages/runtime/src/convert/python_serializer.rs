@@ -8,7 +8,6 @@ use std::fmt::{self, Display, Write as _};
 
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 use serde::ser::{self, Serialize};
@@ -430,124 +429,52 @@ enum ItemPlan<'a> {
     Each(&'a [Plan]),
 }
 
-/// Output container for [`Items`]. Known-length lists write directly into a
-/// pre-allocated `PyList`, avoiding an intermediate `Vec` and second pass.
-enum SequenceTarget<'py> {
-    PreallocList {
-        list: Bound<'py, PyList>,
-        len: usize,
-        index: usize,
-    },
-    GrowList(Bound<'py, PyList>),
-    Tuple(Vec<Bound<'py, PyAny>>),
-    TupleVariant {
-        variant: &'static str,
-        items: Vec<Bound<'py, PyAny>>,
-    },
-    Bytes(Vec<Bound<'py, PyAny>>),
-}
-
-impl<'py> SequenceTarget<'py> {
-    fn prealloc_list(py: Python<'py>, len: usize) -> Result<Self> {
-        if len == 0 {
-            return Ok(Self::GrowList(PyList::empty(py)));
-        }
-        let Ok(size) = ffi::Py_ssize_t::try_from(len) else {
-            return Ok(Self::GrowList(PyList::empty(py)));
-        };
-        // SAFETY: `py` holds the GIL and `size` is positive. `PyList_New`
-        // allocates a `PyList` with NULL-initialized slots (or returns NULL
-        // with an exception set), and CPython's `list_dealloc` uses
-        // `Py_XDECREF`, so dropping before every slot is filled is safe.
-        // Avoiding an intermediate `Vec` removes a heap allocation and a
-        // second copy pass over every list returned to Python.
-        let list = unsafe {
-            let ptr = ffi::PyList_New(size);
-            Bound::from_owned_ptr_or_err(py, ptr)?.cast_into_unchecked::<PyList>()
-        };
-        Ok(Self::PreallocList {
-            list,
-            len,
-            index: 0,
-        })
-    }
-
-    fn current_len(&self) -> usize {
-        match self {
-            Self::PreallocList { index, .. } => *index,
-            Self::GrowList(list) => list.len(),
-            Self::Tuple(items) | Self::TupleVariant { items, .. } | Self::Bytes(items) => {
-                items.len()
-            }
-        }
-    }
+/// Output container kind for [`Items`].
+enum SequenceKind {
+    List,
+    Tuple,
+    TupleVariant(&'static str),
+    Bytes,
 }
 
 /// The items of a list, a tuple, a tuple variant, or bytes.
 pub(crate) struct Items<'a, 'py> {
     py: Python<'py>,
     item_plan: ItemPlan<'a>,
-    target: SequenceTarget<'py>,
+    kind: SequenceKind,
+    items: Vec<Bound<'py, PyAny>>,
 }
 
 impl<'a, 'py> Items<'a, 'py> {
     fn seq(serializer: Serializer<'a, 'py>, length: Option<usize>) -> Result<Self> {
-        let (item_plan, target) = match serializer.plan {
-            Plan::Plain => (
-                ItemPlan::Same(&Plan::Plain),
-                match length {
-                    Some(len) => SequenceTarget::prealloc_list(serializer.py, len)?,
-                    None => SequenceTarget::GrowList(PyList::empty(serializer.py)),
-                },
-            ),
-            Plan::List(item) => (
-                ItemPlan::Same(item),
-                match length {
-                    Some(len) => SequenceTarget::prealloc_list(serializer.py, len)?,
-                    None => SequenceTarget::GrowList(PyList::empty(serializer.py)),
-                },
-            ),
-            Plan::Tuple(items) => (
-                ItemPlan::Each(items),
-                SequenceTarget::Tuple(Vec::with_capacity(length.unwrap_or(0))),
-            ),
-            Plan::Bytes => (
-                ItemPlan::Same(&Plan::Plain),
-                SequenceTarget::Bytes(Vec::with_capacity(length.unwrap_or(0))),
-            ),
+        let (item_plan, kind) = match serializer.plan {
+            Plan::Plain => (ItemPlan::Same(&Plan::Plain), SequenceKind::List),
+            Plan::List(item) => (ItemPlan::Same(item), SequenceKind::List),
+            Plan::Tuple(items) => (ItemPlan::Each(items), SequenceKind::Tuple),
+            Plan::Bytes => (ItemPlan::Same(&Plan::Plain), SequenceKind::Bytes),
             _ => return Err(serializer.mismatch("a sequence")),
         };
         Ok(Self {
             py: serializer.py,
             item_plan,
-            target,
+            kind,
+            items: Vec::with_capacity(length.unwrap_or(0)),
         })
     }
 
     fn tuple(serializer: Serializer<'a, 'py>, length: usize) -> Result<Self> {
-        let (item_plan, target) = match serializer.plan {
-            Plan::Plain => (
-                ItemPlan::Same(&Plan::Plain),
-                SequenceTarget::Tuple(Vec::with_capacity(length)),
-            ),
-            Plan::Tuple(items) => (
-                ItemPlan::Each(items),
-                SequenceTarget::Tuple(Vec::with_capacity(length)),
-            ),
-            Plan::List(item) => (
-                ItemPlan::Same(item),
-                SequenceTarget::prealloc_list(serializer.py, length)?,
-            ),
-            Plan::Bytes => (
-                ItemPlan::Same(&Plan::Plain),
-                SequenceTarget::Bytes(Vec::with_capacity(length)),
-            ),
+        let (item_plan, kind) = match serializer.plan {
+            Plan::Plain => (ItemPlan::Same(&Plan::Plain), SequenceKind::Tuple),
+            Plan::Tuple(items) => (ItemPlan::Each(items), SequenceKind::Tuple),
+            Plan::List(item) => (ItemPlan::Same(item), SequenceKind::List),
+            Plan::Bytes => (ItemPlan::Same(&Plan::Plain), SequenceKind::Bytes),
             _ => return Err(serializer.mismatch("a sequence")),
         };
         Ok(Self {
             py: serializer.py,
             item_plan,
-            target,
+            kind,
+            items: Vec::with_capacity(length),
         })
     }
 
@@ -562,10 +489,8 @@ impl<'a, 'py> Items<'a, 'py> {
         Ok(Self {
             py: serializer.py,
             item_plan: ItemPlan::Same(&Plan::Plain),
-            target: SequenceTarget::TupleVariant {
-                variant,
-                items: Vec::with_capacity(length),
-            },
+            kind: SequenceKind::TupleVariant(variant),
+            items: Vec::with_capacity(length),
         })
     }
 
@@ -581,64 +506,27 @@ impl<'a, 'py> Items<'a, 'py> {
     #[inline(never)]
     fn next_tuple_plan(&self, plans: &'a [Plan]) -> Result<&'a Plan> {
         plans
-            .get(self.target.current_len())
+            .get(self.items.len())
             .ok_or_else(|| custom("a tuple has more items than its type"))
-    }
-
-    #[inline]
-    fn push_value(&mut self, value: Bound<'py, PyAny>) -> Result<()> {
-        match &mut self.target {
-            SequenceTarget::PreallocList { list, len, index } if *index < *len => {
-                let slot = *index as ffi::Py_ssize_t;
-                *index += 1;
-                // SAFETY: `list` is a `PyList` of length `*len`, `slot` is in
-                // bounds and NULL-initialized, and `PyList_SetItem` steals
-                // `value`'s owned reference without refcount churn.
-                let status = unsafe { ffi::PyList_SetItem(list.as_ptr(), slot, value.into_ptr()) };
-                if status != 0 {
-                    return Err(PyErr::fetch(self.py).into());
-                }
-                Ok(())
-            }
-            _ => self.push_value_slow(value),
-        }
-    }
-
-    #[inline(never)]
-    fn push_value_slow(&mut self, value: Bound<'py, PyAny>) -> Result<()> {
-        match &mut self.target {
-            SequenceTarget::PreallocList { list, .. } | SequenceTarget::GrowList(list) => {
-                list.append(value)?;
-            }
-            SequenceTarget::Tuple(items)
-            | SequenceTarget::TupleVariant { items, .. }
-            | SequenceTarget::Bytes(items) => items.push(value),
-        }
-        Ok(())
     }
 
     fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
         let plan = self.next_plan()?;
-        let item = to_python_inner(self.py, plan, value)?;
-        self.push_value(item)
+        self.items.push(to_python_inner(self.py, plan, value)?);
+        Ok(())
     }
 
     fn finish(self) -> Result<Bound<'py, PyAny>> {
-        Ok(match self.target {
-            SequenceTarget::PreallocList { list, len, index } => {
-                if index < len {
-                    list.del_slice(index, len)?;
-                }
-                list.into_any()
-            }
-            SequenceTarget::GrowList(list) => list.into_any(),
-            SequenceTarget::Tuple(items) => PyTuple::new(self.py, items)?.into_any(),
-            SequenceTarget::TupleVariant { variant, items } => {
-                let tuple = PyTuple::new(self.py, items)?.into_any();
+        Ok(match self.kind {
+            SequenceKind::List => PyList::new(self.py, self.items)?.into_any(),
+            SequenceKind::Tuple => PyTuple::new(self.py, self.items)?.into_any(),
+            SequenceKind::TupleVariant(variant) => {
+                let tuple = PyTuple::new(self.py, self.items)?.into_any();
                 return wrap_variant_dict(self.py, variant, tuple);
             }
-            SequenceTarget::Bytes(items) => {
-                let bytes: Vec<u8> = items
+            SequenceKind::Bytes => {
+                let bytes: Vec<u8> = self
+                    .items
                     .iter()
                     .map(|item| item.extract::<u8>())
                     .collect::<PyResult<_>>()?;
