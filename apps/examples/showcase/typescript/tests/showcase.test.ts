@@ -10,13 +10,21 @@ import { describe as suite, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  Decimal,
+  Dictionary,
   Float64,
+  Int32,
   RecordBatch,
   RecordBatchReader,
   Schema,
   Table,
+  Utf8,
   Vector,
+  makeBuilder,
+  makeData,
+  makeVector,
   tableFromArrays,
+  tableFromIPC,
   tableToIPC,
   vectorFromArray,
 } from "apache-arrow";
@@ -498,6 +506,126 @@ suite("errors", () => {
     const untyped = new Error("empty\nthe text is empty");
     assert.equal(runtime.nativeError(untyped, ParseError), untyped);
   });
+
+  it("keeps working after a getter throws partway through a large argument", () => {
+    const big: Point[] = Array.from({ length: 65_000 }, (_, index) => ({ x: index, y: index + 1 }));
+    big.push({
+      get x(): number {
+        throw new RangeError("getter boom");
+      },
+      y: 0,
+    });
+    assert.throws(
+      () => routeLength(big),
+      (error: unknown) => error instanceof RangeError && error.message === "getter boom",
+    );
+    assert.equal(routeLength([{ x: 0, y: 0 }, { x: 6, y: 8 }]), 10);
+    using ledger = Ledger.withBalance("Ada", 5n);
+    ledger.deposit(2n);
+    assert.deepEqual(ledger.history(), [
+      { amount: 5n, balance: 5n },
+      { amount: 2n, balance: 7n },
+    ]);
+    assert.deepEqual(ledger.statement(), { owner: "Ada", balance: 7n, entries: 2 });
+    assert.deepEqual(corners([2, 1]), [
+      { x: 0, y: 0 },
+      { x: 2, y: 0 },
+      { x: 2, y: 1 },
+      { x: 0, y: 1 },
+    ]);
+    assert.deepEqual(bounds([3, -1, 7]), [-1, 7]);
+  });
+
+  it("handles reentrant getters that call exports and grow memory", () => {
+    const reentrant = {
+      version: "v1" as const,
+      get theme() {
+        const inner = reverse(new Uint8Array(256 * 1024));
+        assert.equal(inner.length, 256 * 1024);
+        assert.equal(routeLength([{ x: 0, y: 0 }, { x: 3, y: 4 }]), 5);
+        return "light";
+      },
+    };
+    assert.equal(echoSettings(reentrant).theme, "light");
+    assert.equal(themeOf(reentrant), "light");
+  });
+
+  it("ignores extra throwing fields on structs and survives throwing getters on read fields", () => {
+    const withExtraThrow = {
+      version: "v1",
+      get junk(): unknown {
+        throw new Error("extra field should not fail");
+      },
+    };
+    assert.equal(echoSettings(withExtraThrow as never).version, "v1");
+
+    const withReadThrow = {
+      get version(): string {
+        throw new SyntaxError("version getter failed");
+      },
+    };
+    assert.throws(
+      () => echoSettings(withReadThrow as never),
+      (error: unknown) => error instanceof SyntaxError && error.message === "version getter failed",
+    );
+    assert.equal(echoSettings({ version: "v1" }).version, "v1");
+  });
+
+  it("reads non-enumerable own struct properties and bare optional variants", () => {
+    const hidden: Record<string, unknown> = { x: 3 };
+    Object.defineProperty(hidden, "y", { value: 4, enumerable: false });
+    assert.equal(routeLength([{ x: 0, y: 0 }, hidden as unknown as Point]), 5);
+
+    assert.deepEqual(retrace(["pause" as unknown as Stroke]), [{ pause: null }]);
+  });
+
+  it("formats numeric, BigInt, Object, and ArrayBuffer errors identically across hosts", () => {
+    assert.throws(
+      () =>
+        echoNumbers({
+          flag: true,
+          tiny: -1,
+          small: 0,
+          medium: 0,
+          signed: 0,
+          large: 0n,
+          signedLarge: 0n,
+          single: 0,
+          double: 0,
+        }),
+      /invalid type: floating point `-1\.0`, expected u8/,
+    );
+    assert.throws(
+      () =>
+        echoNumbers({
+          flag: true,
+          tiny: Infinity,
+          small: 0,
+          medium: 0,
+          signed: 0,
+          large: 0n,
+          signedLarge: 0n,
+          single: 0,
+          double: 0,
+        }),
+      /invalid type: floating point `inf`, expected u8/,
+    );
+    assert.throws(
+      () => routeLength([{ x: 1n, y: 0 }] as never),
+      /invalid type: JsValue\(BigInt\), expected f64/,
+    );
+    assert.throws(
+      () => routeLength([{ x: { a: 1 }, y: 0 }] as never),
+      /invalid type: JsValue\(Object\(\{"a":1\}\)\), expected f64/,
+    );
+    assert.throws(
+      () => echoRecord(record({ checksum: new ArrayBuffer(3) as never })),
+      /invalid type: JsValue\(ArrayBuffer\), expected a sequence/,
+    );
+    const sampleBatch = tableFromArrays({ n: new Int32Array([1]) }).batches[0]!;
+    assert.throws(() => split(sampleBatch, -1), /invalid type: floating point `-1\.0`, expected u32/);
+    assert.throws(() => split(sampleBatch, Infinity), /invalid type: floating point `inf`, expected u32/);
+  });
 });
 
 suite("namespaces", () => {
@@ -541,6 +669,13 @@ suite("resources", () => {
     const labeled = ledger.labelOwnerAtOnce((owner) => `${owner}?`);
     assert.equal(await settlesInMicrotasks(labeled), !addon);
     assert.equal(await labeled, "Ada?");
+
+    const customApply = Object.assign((owner: string) => `${owner}!`, {
+      apply() {
+        throw new Error("custom .apply must not be called");
+      },
+    });
+    assert.equal(await ledger.labelOwnerAtOnce(customApply), "Ada!");
   });
 
   it("offer extra constructors and constructor errors", () => {
@@ -740,6 +875,66 @@ suite("arrow", () => {
       (error: unknown) => error instanceof TypeError && error.message === "Expected an apache-arrow Vector",
     );
   });
+
+  it("handles empty columns, empty slices, and zero-length Decimal128", async () => {
+    const emptyFloats = scaleColumn(vectorFromArray([], new Float64()), 2);
+    assert.equal(emptyFloats.length, 0);
+
+    const emptyInts = tableFromArrays({ i: new Int32Array(0) });
+    assert.equal(await countRows(emptyInts), 0n);
+
+    const emptySlice = prices().slice(1, 1);
+    assert.equal(await countRows(emptySlice), 0n);
+
+    const emptyDecimal = makeData({
+      type: new Decimal(2, 10, 128),
+      length: 0,
+      nullCount: 0,
+      data: new Uint32Array(0),
+    });
+    assert.equal(await countRows(new Table({ d: makeVector(emptyDecimal) })), 0n);
+  });
+
+  it("preserves dictionary ordering and handles chunked and delta dictionaries", async () => {
+    const orderedType = new Dictionary(new Utf8(), new Int32(), 0, true);
+    const builder = makeBuilder({ type: orderedType });
+    builder.append("alpha");
+    builder.append("beta");
+    const first = builder.toVector();
+    builder.append("gamma");
+    builder.append("alpha");
+    const second = builder.toVector();
+    assert.equal(second.data[0]!.dictionary!.data.length, 2);
+
+    // Single-batch chunked dictionary (flushed builder keeps accumulated dictionary chunks).
+    const singleTable = new Table({ label: second });
+    assert.equal(await countRows(singleTable), 2n);
+
+    // Multi-batch table with a delta dictionary across batches.
+    const table = new Table({ label: makeVector([first.data[0]!, second.data[0]!]) });
+    assert.equal(await countRows(table), 4n);
+
+    // Schema metadata and dictionary ordering survive both schema and stream round-trips.
+    const noted = withNote(table.schema, "ordered");
+    assert.equal((noted.fields[0]!.type as Dictionary).isOrdered, true);
+
+    const outBatches: RecordBatch[] = [];
+    for await (const batch of batches(table)) {
+      outBatches.push(batch);
+    }
+    const roundTripped = new Table(outBatches);
+    assert.equal((roundTripped.schema.fields[0]!.type as Dictionary).isOrdered, true);
+    assert.deepEqual(roundTripped.getChild("label")?.toJSON(), ["alpha", "beta", "gamma", "alpha"]);
+
+    // Delta dictionaries decoded through IPC also cross cleanly.
+    const fromIpc = tableFromIPC(tableToIPC(table));
+    assert.equal(await countRows(fromIpc), 4n);
+    const ipcBatches: RecordBatch[] = [];
+    for await (const batch of batches(fromIpc)) {
+      ipcBatches.push(batch);
+    }
+    assert.deepEqual(new Table(ipcBatches).getChild("label")?.toJSON(), ["alpha", "beta", "gamma", "alpha"]);
+  });
 });
 
 suite("arrow streams", () => {
@@ -889,5 +1084,10 @@ suite("arrow streams", () => {
       name: "TypeError",
       message: "An empty source has no schema: pass a Table, or an apache-arrow RecordBatchReader",
     });
+  });
+
+  it("handles a stream containing an empty batch", async () => {
+    const emptyBatch = tableFromArrays({ price: new Float64Array(0) }).batches[0]!;
+    assert.equal(await sumColumn([emptyBatch], "price"), 0);
   });
 });

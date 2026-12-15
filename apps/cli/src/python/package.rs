@@ -459,6 +459,7 @@ mod tests {
                 TypeRef::Int {
                     bits: 32,
                     signed: true,
+                    pointer_sized: false,
                 },
             )],
         );

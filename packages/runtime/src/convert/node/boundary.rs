@@ -11,18 +11,72 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use super::{de, ser};
+use crate::convert::js_wire::{self, FastOut, FastScalar, WireError};
 use crate::convert::parameter;
 pub use crate::convert::parameter::Parameter;
 use crate::owned::Owned;
-use crate::runtime::node::{self, Element, Env, Error, Value};
+use crate::runtime::node::{
+    self, BigIntValue, Element, Env, Error, Kind, PreparedArguments, Value,
+};
 use crate::runtime::{
     Callback, ContractError, ReachedResources, Resource, ResourceError, ValueError, rules,
 };
 use crate::{ContractType, crossing};
 
-/// Deserialize a JavaScript argument through Serde, as the Wasm module does,
-/// and check its field rules.
+/// Decode a JavaScript value through `js_wire`, reading primitives directly
+/// from Node-API so scalar values skip invoking the JS wire encoder.
+fn decode_value_from_host<T: DeserializeOwned>(value: Value<'_>) -> Result<T, Error> {
+    match value.kind()? {
+        Kind::Null => js_wire::from_bytes(&js_wire::encode_in_null()).map_err(Error::from),
+        Kind::Undefined => {
+            js_wire::from_bytes(&js_wire::encode_in_undefined()).map_err(Error::from)
+        }
+        Kind::Boolean => {
+            let boolean = value.try_bool()?.expect("Kind::Boolean is a boolean");
+            js_wire::from_bytes(&js_wire::encode_in_bool(boolean)).map_err(Error::from)
+        }
+        Kind::Number => {
+            let number = value.try_f64()?.expect("Kind::Number is a number");
+            js_wire::from_bytes(&js_wire::encode_in_f64(number)).map_err(Error::from)
+        }
+        Kind::BigInt => {
+            if let BigIntValue::Value(integer) = value.try_i64()? {
+                return js_wire::from_bytes(&js_wire::encode_in_i64(integer)).map_err(Error::from);
+            }
+            if let BigIntValue::Value(integer) = value.try_u64()? {
+                return js_wire::from_bytes(&js_wire::encode_in_u64(integer)).map_err(Error::from);
+            }
+            value.env().wire_encode_and_read(value, js_wire::from_bytes)
+        }
+        Kind::String => {
+            let text = value.try_string()?.expect("Kind::String is a string");
+            if u32::try_from(text.len()).is_ok() {
+                js_wire::from_str_value(&text).map_err(Error::from)
+            } else {
+                value.env().wire_encode_and_read(value, js_wire::from_bytes)
+            }
+        }
+        _ => value.env().wire_encode_and_read(value, js_wire::from_bytes),
+    }
+}
+
+/// Construct a primitive JavaScript value directly through Node-API.
+fn fast_scalar_to_node<'env>(env: Env<'env>, scalar: FastScalar<'_>) -> Result<Value<'env>, Error> {
+    match scalar {
+        FastScalar::Null => env.null(),
+        FastScalar::Bool(boolean) => env.boolean(boolean),
+        FastScalar::I32(integer) => env.int32(integer),
+        FastScalar::U32(integer) => env.uint32(integer),
+        FastScalar::F32(number) => env.number(f64::from(number)),
+        FastScalar::F64(number) => env.number(number),
+        FastScalar::I64(integer) => env.bigint_i64(integer),
+        FastScalar::U64(integer) => env.bigint_u64(integer),
+        FastScalar::Str(text) => env.string(text),
+    }
+}
+
+/// Deserialize a JavaScript argument through the shared binary wire codec, and
+/// check its field rules.
 ///
 /// # Errors
 ///
@@ -33,12 +87,289 @@ pub fn from_host<T: DeserializeOwned + ContractType>(
     value: Value<'_>,
     parameter: &Parameter,
 ) -> Result<T, Error> {
-    let decoded: T = de::from_value(value).map_err(|error| map_de_error(parameter, error))?;
+    let decoded: T =
+        decode_value_from_host(value).map_err(|error| map_de_error(parameter, error))?;
     if T::HAS_RULES {
         rules::checked(decoded).map_err(|violation| map_rule_error(parameter, &violation))
     } else {
         Ok(decoded)
     }
+}
+
+#[inline]
+fn is_safe_integer(value: f64) -> bool {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    value.is_finite() && value.trunc() == value && value.abs() <= MAX_SAFE_INTEGER
+}
+
+/// Decode a boolean argument directly through Node-API, falling back to
+/// [`from_host`] on type mismatch so error messages stay identical.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn bool_from_host(value: Value<'_>, parameter: &Parameter) -> Result<bool, Error> {
+    if let Some(boolean) = value.try_bool()? {
+        return Ok(boolean);
+    }
+    from_host(value, parameter)
+}
+
+/// Decode an `f32` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn f32_from_host(value: Value<'_>, parameter: &Parameter) -> Result<f32, Error> {
+    if let Some(number) = value.try_f64()? {
+        return Ok(number as f32);
+    }
+    from_host(value, parameter)
+}
+
+/// Decode an `f64` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn f64_from_host(value: Value<'_>, parameter: &Parameter) -> Result<f64, Error> {
+    if let Some(number) = value.try_f64()? {
+        return Ok(number);
+    }
+    from_host(value, parameter)
+}
+
+/// Decode a `String` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn string_from_host(value: Value<'_>, parameter: &Parameter) -> Result<String, Error> {
+    if let Some(text) = value.try_string()? {
+        return Ok(text);
+    }
+    from_host(value, parameter)
+}
+
+/// Decode a narrow signed integer (`i8`, `i16`, `i32`) directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn signed_from_host<T>(value: Value<'_>, parameter: &Parameter) -> Result<T, Error>
+where
+    T: TryFrom<i64> + DeserializeOwned + ContractType,
+{
+    if let Some(number) = value.try_f64()?
+        && is_safe_integer(number)
+        && let Ok(converted) = T::try_from(number as i64)
+    {
+        return Ok(converted);
+    }
+    from_host(value, parameter)
+}
+
+/// Decode a narrow unsigned integer (`u8`, `u16`, `u32`) directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn unsigned_from_host<T>(value: Value<'_>, parameter: &Parameter) -> Result<T, Error>
+where
+    T: TryFrom<u64> + DeserializeOwned + ContractType,
+{
+    if let Some(number) = value.try_f64()?
+        && is_safe_integer(number)
+        && number >= 0.0
+        && let Ok(converted) = T::try_from(number as u64)
+    {
+        return Ok(converted);
+    }
+    from_host(value, parameter)
+}
+
+/// Decode an `i64` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn i64_from_host(value: Value<'_>, parameter: &Parameter) -> Result<i64, Error> {
+    match value.try_i64()? {
+        BigIntValue::Value(integer) => Ok(integer),
+        BigIntValue::OutOfRange => Err(Error::Type(parameter.javascript_message(
+            "Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds",
+        ))),
+        BigIntValue::NotBigInt => {
+            if let Some(number) = value.try_f64()?
+                && is_safe_integer(number)
+            {
+                return Ok(number as i64);
+            }
+            from_host(value, parameter)
+        }
+    }
+}
+
+/// Decode a `u64` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn u64_from_host(value: Value<'_>, parameter: &Parameter) -> Result<u64, Error> {
+    match value.try_u64()? {
+        BigIntValue::Value(integer) => Ok(integer),
+        BigIntValue::OutOfRange => Err(Error::Type(parameter.javascript_message(
+            "Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds",
+        ))),
+        BigIntValue::NotBigInt => {
+            if let Some(number) = value.try_f64()?
+                && is_safe_integer(number)
+                && number >= 0.0
+            {
+                return Ok(number as u64);
+            }
+            from_host(value, parameter)
+        }
+    }
+}
+
+/// Decode an `isize` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn isize_from_host(value: Value<'_>, parameter: &Parameter) -> Result<isize, Error> {
+    match value.try_i64()? {
+        BigIntValue::Value(integer) => {
+            if let Ok(converted) = isize::try_from(integer) {
+                return Ok(converted);
+            }
+        }
+        BigIntValue::OutOfRange => {
+            return Err(Error::Type(parameter.javascript_message(
+                "Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds",
+            )));
+        }
+        BigIntValue::NotBigInt => {
+            if let Some(number) = value.try_f64()?
+                && is_safe_integer(number)
+                && let Ok(converted) = isize::try_from(number as i64)
+            {
+                return Ok(converted);
+            }
+        }
+    }
+    from_host(value, parameter)
+}
+
+/// Decode a `usize` argument directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the errors of [`from_host`].
+#[inline]
+pub fn usize_from_host(value: Value<'_>, parameter: &Parameter) -> Result<usize, Error> {
+    match value.try_u64()? {
+        BigIntValue::Value(integer) => {
+            if let Ok(converted) = usize::try_from(integer) {
+                return Ok(converted);
+            }
+        }
+        BigIntValue::OutOfRange => {
+            return Err(Error::Type(parameter.javascript_message(
+                "Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds",
+            )));
+        }
+        BigIntValue::NotBigInt => {
+            if let Some(number) = value.try_f64()?
+                && is_safe_integer(number)
+                && number >= 0.0
+                && let Ok(converted) = usize::try_from(number as u64)
+            {
+                return Ok(converted);
+            }
+        }
+    }
+    from_host(value, parameter)
+}
+
+/// Encode a boolean directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn bool_to_host(env: Env<'_>, value: bool) -> Result<Value<'_>, Error> {
+    env.boolean(value)
+}
+
+/// Encode a 32-bit signed integer directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn i32_to_host(env: Env<'_>, value: i32) -> Result<Value<'_>, Error> {
+    env.int32(value)
+}
+
+/// Encode a 32-bit unsigned integer directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn u32_to_host(env: Env<'_>, value: u32) -> Result<Value<'_>, Error> {
+    env.uint32(value)
+}
+
+/// Encode a 64-bit signed integer as a JavaScript `BigInt` directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn i64_to_host(env: Env<'_>, value: i64) -> Result<Value<'_>, Error> {
+    env.bigint_i64(value)
+}
+
+/// Encode a 64-bit unsigned integer as a JavaScript `BigInt` directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn u64_to_host(env: Env<'_>, value: u64) -> Result<Value<'_>, Error> {
+    env.bigint_u64(value)
+}
+
+/// Encode a floating-point number directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn f64_to_host(env: Env<'_>, value: f64) -> Result<Value<'_>, Error> {
+    env.number(value)
+}
+
+/// Encode a string directly through Node-API.
+///
+/// # Errors
+///
+/// Returns the error of Node-API, which is pending.
+#[inline]
+pub fn str_to_host<'env>(env: Env<'env>, value: &str) -> Result<Value<'env>, Error> {
+    env.string(value)
 }
 
 #[cold]
@@ -115,7 +446,7 @@ pub fn buffer_to_host<'env, T: Element>(env: Env<'env>, value: &[T]) -> Value<'e
 }
 
 /// Check the field rules of what `callable` returned, and serialize it into
-/// JavaScript through Serde, as the Wasm module does.
+/// JavaScript through the shared binary wire codec.
 ///
 /// # Errors
 ///
@@ -129,7 +460,22 @@ pub fn to_host<'env, T: Serialize + ContractType>(
     if T::HAS_RULES {
         rules::checked_return(value, callable).map_err(Error::Message)?;
     }
-    value.serialize(&ser::Serializer::new(env))
+    js_wire::with_serialized(value, |bytes| {
+        if let Some(FastOut::Scalar(scalar)) = js_wire::inspect_fast_out(bytes) {
+            fast_scalar_to_node(env, scalar)
+        } else {
+            env.wire_decode(bytes)
+        }
+    })
+}
+
+impl From<WireError> for Error {
+    fn from(error: WireError) -> Self {
+        match error {
+            WireError::Message(message) => Self::Message(message),
+            WireError::Thrown(_) => Self::Message("a JavaScript getter threw".to_owned()),
+        }
+    }
 }
 
 /// Convert a typed contract error into the payload that the generated wrapper
@@ -498,12 +844,29 @@ where
 fn prepare_arguments<'env, A: Serialize>(
     env: Env<'env>,
     arguments: &A,
-) -> Result<Value<'env>, Error> {
-    arguments.serialize(&ser::Serializer::new(env))
+) -> Result<PreparedArguments<'env>, Error> {
+    js_wire::with_serialized(arguments, |bytes| match js_wire::inspect_fast_out(bytes) {
+        Some(FastOut::Scalar(FastScalar::Null)) => Ok(PreparedArguments::empty()),
+        Some(FastOut::ScalarArray(items, count)) => {
+            let mut values = [None; 8];
+            for (slot, item) in values.iter_mut().zip(items.into_iter().take(count)) {
+                *slot = Some(fast_scalar_to_node(
+                    env,
+                    item.expect("ScalarArray count matches populated entries"),
+                )?);
+            }
+            Ok(PreparedArguments::from_inline(values, count))
+        }
+        _ => PreparedArguments::from_js_array(env.wire_decode(bytes)?),
+    })
 }
 
 /// Convert a callback's result, and check its field rules.
 fn decode_result<R: DeserializeOwned + ContractType>(value: Value<'_>) -> Result<R, Error> {
-    let decoded: R = de::from_value(value)?;
-    rules::checked(decoded).map_err(|violation| Error::Message(violation.to_string()))
+    let decoded: R = decode_value_from_host(value)?;
+    if R::HAS_RULES {
+        rules::checked(decoded).map_err(|violation| Error::Message(violation.to_string()))
+    } else {
+        Ok(decoded)
+    }
 }

@@ -322,6 +322,7 @@ mod tests {
                 TypeRef::Int {
                     signed: false,
                     bits: 64,
+                    pointer_sized: false,
                 },
                 ScalarValue::I64(5),
             ),
@@ -330,6 +331,7 @@ mod tests {
                 TypeRef::Int {
                     signed: true,
                     bits: 32,
+                    pointer_sized: false,
                 },
                 ScalarValue::I64(-1),
             ),

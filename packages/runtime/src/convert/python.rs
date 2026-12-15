@@ -12,10 +12,10 @@ use std::{mem, ptr, slice};
 use bimetal_ir::{BufferElement, DefinitionId};
 use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::exceptions::{PyBufferError, PyException, PyRuntimeError, PyTypeError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyList, PyString, PyTuple};
+use pyo3::{Borrowed, ffi, intern};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -148,6 +148,476 @@ fn read_plain<T: DeserializeOwned + ContractType>(value: &Bound<'_, PyAny>) -> P
 #[inline(never)]
 fn reject_str_sequence(sequence: &str) -> PyErr {
     PyTypeError::new_err(format!("must be {sequence}, not str"))
+}
+
+/// Read a Python truthy/falsy argument directly as `bool`.
+///
+/// # Errors
+///
+/// Returns any exception raised by `__bool__` or `__len__`, naming the
+/// parameter.
+#[inline]
+pub fn bool_from_host(value: &Bound<'_, PyAny>, parameter: &Parameter) -> PyResult<bool> {
+    value
+        .is_truthy()
+        .map_err(|error| parameter.error(value.py(), error))
+}
+
+/// Read a Python integer argument directly as `i64`.
+///
+/// # Errors
+///
+/// Returns `TypeError` for non-integers and `ValueError` for out-of-range
+/// values, naming the parameter.
+#[inline]
+pub fn i64_from_host(value: &Bound<'_, PyAny>, parameter: &Parameter) -> PyResult<i64> {
+    let py = value.py();
+    // SAFETY: `value` is a live Python object under the GIL.
+    if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        // SAFETY: `value` is an exact `PyLong` under the GIL.
+        let number = unsafe { ffi::PyLong_AsLongLong(value.as_ptr()) };
+        if !(number == -1 && PyErr::occurred(py)) {
+            return Ok(number);
+        }
+        // Clear CPython's overflow error so `extract` reports PyO3's message.
+        let _ = PyErr::fetch(py);
+    }
+    value
+        .extract::<i64>()
+        .map_err(|error| parameter.error(py, error))
+}
+
+/// Read a Python integer argument directly as `u64`.
+///
+/// # Errors
+///
+/// Returns `TypeError` for non-integers and `ValueError` for out-of-range
+/// values, naming the parameter.
+#[inline]
+pub fn u64_from_host(value: &Bound<'_, PyAny>, parameter: &Parameter) -> PyResult<u64> {
+    let py = value.py();
+    // SAFETY: `value` is a live Python object under the GIL.
+    if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        // SAFETY: `value` is an exact `PyLong` under the GIL.
+        let number = unsafe { ffi::PyLong_AsUnsignedLongLong(value.as_ptr()) };
+        if !(number == u64::MAX && PyErr::occurred(py)) {
+            return Ok(number);
+        }
+        // Clear CPython's overflow error so `extract` reports PyO3's message.
+        let _ = PyErr::fetch(py);
+    }
+    value
+        .extract::<u64>()
+        .map_err(|error| parameter.error(py, error))
+}
+
+/// Read a Python float or numeric argument directly as `f64`.
+///
+/// # Errors
+///
+/// Returns `TypeError` for non-numbers, naming the parameter.
+#[inline]
+pub fn f64_from_host(value: &Bound<'_, PyAny>, parameter: &Parameter) -> PyResult<f64> {
+    let py = value.py();
+    // SAFETY: `value` is a live Python object under the GIL.
+    if unsafe { ffi::PyFloat_CheckExact(value.as_ptr()) } != 0 {
+        // SAFETY: `value` is an exact `PyFloat` under the GIL.
+        return Ok(unsafe { ffi::PyFloat_AsDouble(value.as_ptr()) });
+    }
+    value
+        .extract::<f64>()
+        .map_err(|error| parameter.error(py, error))
+}
+
+/// Read a Python scalar argument directly through PyO3's `extract`.
+///
+/// # Errors
+///
+/// Returns `TypeError` or `ValueError` naming the parameter on mismatch.
+#[inline]
+pub fn scalar_from_host<'a, 'py, T>(
+    value: &'a Bound<'py, PyAny>,
+    parameter: &Parameter,
+) -> PyResult<T>
+where
+    T: FromPyObject<'a, 'py>,
+    T::Error: Into<PyErr>,
+{
+    value
+        .extract::<T>()
+        .map_err(|error| parameter.error(value.py(), error.into()))
+}
+
+/// Read a Python `str` argument directly into a Rust `String`.
+///
+/// # Errors
+///
+/// Returns `TypeError` when `value` is not a `str`, or `ValueError` for
+/// unpaired surrogates, naming the parameter.
+#[inline]
+pub fn string_from_host(value: &Bound<'_, PyAny>, parameter: &Parameter) -> PyResult<String> {
+    let py = value.py();
+    let text = value
+        .cast::<PyString>()
+        .map_err(|error| parameter.error(py, PyErr::from(error)))?;
+    text.to_cow()
+        .map(|cow| cow.into_owned())
+        .map_err(|error| parameter.error(py, error))
+}
+
+/// Return a `bool` to Python without going through Serde.
+///
+/// # Errors
+///
+/// Never; matches the fallible boundary conversion signature.
+#[inline]
+pub fn bool_to_host(py: Python<'_>, value: bool) -> PyResult<Py<PyAny>> {
+    Ok(PyBool::new(py, value).to_owned().into_any().unbind())
+}
+
+/// Return an `i64` to Python directly through `PyLong_FromLongLong`.
+///
+/// # Errors
+///
+/// Returns a Python exception if allocation fails.
+#[inline]
+pub fn i64_to_host(py: Python<'_>, value: i64) -> PyResult<Py<PyAny>> {
+    // SAFETY: the GIL is held; `PyLong_FromLongLong` returns a new reference
+    // or null with an exception set.
+    unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyLong_FromLongLong(value)) }.map(Bound::unbind)
+}
+
+/// Return a `u64` to Python directly through `PyLong_FromUnsignedLongLong`.
+///
+/// # Errors
+///
+/// Returns a Python exception if allocation fails.
+#[inline]
+pub fn u64_to_host(py: Python<'_>, value: u64) -> PyResult<Py<PyAny>> {
+    // SAFETY: the GIL is held; `PyLong_FromUnsignedLongLong` returns a new
+    // reference or null with an exception set.
+    unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyLong_FromUnsignedLongLong(value)) }
+        .map(Bound::unbind)
+}
+
+/// Return an `f64` to Python directly through `PyFloat_FromDouble`.
+///
+/// # Errors
+///
+/// Returns a Python exception if allocation fails.
+#[inline]
+pub fn f64_to_host(py: Python<'_>, value: f64) -> PyResult<Py<PyAny>> {
+    // SAFETY: the GIL is held; `PyFloat_FromDouble` returns a new reference
+    // or null with an exception set.
+    unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyFloat_FromDouble(value)) }.map(Bound::unbind)
+}
+
+/// Return a `&str` to Python directly as a `PyString`.
+///
+/// # Errors
+///
+/// Never; matches the fallible boundary conversion signature.
+#[inline]
+pub fn str_to_host(py: Python<'_>, value: &str) -> PyResult<Py<PyAny>> {
+    Ok(PyString::new(py, value).into_any().unbind())
+}
+
+/// A primitive or `String` element read from or written to a Python `list`
+/// directly through CPython's C-API without Serde.
+#[doc(hidden)]
+pub trait PythonListElement: sealed::Sealed + Sized + DeserializeOwned + ContractType {
+    /// Read one borrowed list element pointer without changing its refcount.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be a valid non-null `PyObject` pointer under the GIL.
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self>;
+
+    /// Allocate a new Python object for `self`, returning an owned pointer.
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject>;
+}
+
+impl sealed::Sealed for String {}
+
+impl PythonListElement for i64 {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyLong_CheckExact(pointer) } != 0 {
+            // SAFETY: `pointer` is an exact `PyLong` under the GIL.
+            let number = unsafe { ffi::PyLong_AsLongLong(pointer) };
+            if !(number == -1 && PyErr::occurred(py)) {
+                return Ok(number);
+            }
+            // Clear CPython's overflow error so `extract` reports PyO3's message.
+            let _ = PyErr::fetch(py);
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; taking a
+        // strong reference keeps the element alive if a dunder method mutates the list.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned.extract()
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: the GIL is held.
+        let pointer = unsafe { ffi::PyLong_FromLongLong(*self) };
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(pointer)
+        }
+    }
+}
+
+impl PythonListElement for u64 {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyLong_CheckExact(pointer) } != 0 {
+            // SAFETY: `pointer` is an exact `PyLong` under the GIL.
+            let number = unsafe { ffi::PyLong_AsUnsignedLongLong(pointer) };
+            if !(number == Self::MAX && PyErr::occurred(py)) {
+                return Ok(number);
+            }
+            // Clear CPython's overflow error so `extract` reports PyO3's message.
+            let _ = PyErr::fetch(py);
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; taking a
+        // strong reference keeps the element alive if a dunder method mutates the list.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned.extract()
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: the GIL is held.
+        let pointer = unsafe { ffi::PyLong_FromUnsignedLongLong(*self) };
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(pointer)
+        }
+    }
+}
+
+impl PythonListElement for i32 {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyLong_CheckExact(pointer) } != 0 {
+            // SAFETY: `pointer` is an exact `PyLong` under the GIL.
+            let number = unsafe { ffi::PyLong_AsLongLong(pointer) };
+            if !(number == -1 && PyErr::occurred(py))
+                && let Ok(fitted) = Self::try_from(number)
+            {
+                return Ok(fitted);
+            }
+            // Clear any overflow error so `extract` reports the exact PyO3 error.
+            if PyErr::occurred(py) {
+                let _ = PyErr::fetch(py);
+            }
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; taking a
+        // strong reference keeps the element alive if a dunder method mutates the list.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned.extract()
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: the GIL is held.
+        let pointer = unsafe { ffi::PyLong_FromLongLong(i64::from(*self)) };
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(pointer)
+        }
+    }
+}
+
+impl PythonListElement for u32 {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyLong_CheckExact(pointer) } != 0 {
+            // SAFETY: `pointer` is an exact `PyLong` under the GIL.
+            let number = unsafe { ffi::PyLong_AsUnsignedLongLong(pointer) };
+            if !(number == u64::MAX && PyErr::occurred(py))
+                && let Ok(fitted) = Self::try_from(number)
+            {
+                return Ok(fitted);
+            }
+            if PyErr::occurred(py) {
+                let _ = PyErr::fetch(py);
+            }
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; taking a
+        // strong reference keeps the element alive if a dunder method mutates the list.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned.extract()
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: the GIL is held.
+        let pointer = unsafe { ffi::PyLong_FromUnsignedLongLong(u64::from(*self)) };
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(pointer)
+        }
+    }
+}
+
+impl PythonListElement for f64 {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyFloat_CheckExact(pointer) } != 0 {
+            // SAFETY: `pointer` is an exact `PyFloat` under the GIL.
+            return Ok(unsafe { ffi::PyFloat_AsDouble(pointer) });
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; taking a
+        // strong reference keeps the element alive if `__float__` mutates the list.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned.extract()
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: the GIL is held.
+        let pointer = unsafe { ffi::PyFloat_FromDouble(*self) };
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(pointer)
+        }
+    }
+}
+
+impl PythonListElement for f32 {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyFloat_CheckExact(pointer) } != 0 {
+            // SAFETY: `pointer` is an exact `PyFloat` under the GIL.
+            let value = unsafe { ffi::PyFloat_AsDouble(pointer) };
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "matches PyO3's f64-to-f32 extraction from Python float"
+            )]
+            return Ok(value as Self);
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; taking a
+        // strong reference keeps the element alive if `__float__` mutates the list.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned.extract()
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: the GIL is held.
+        let pointer = unsafe { ffi::PyFloat_FromDouble(f64::from(*self)) };
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(pointer)
+        }
+    }
+}
+
+impl PythonListElement for String {
+    #[inline]
+    unsafe fn from_py_ptr(py: Python<'_>, pointer: *mut ffi::PyObject) -> PyResult<Self> {
+        // SAFETY: caller guarantees `pointer` is a live `PyObject` under the GIL.
+        if unsafe { ffi::PyUnicode_CheckExact(pointer) } != 0 {
+            // SAFETY: checked exact `PyUnicode` type above; immutable built-in `str`
+            // runs no user code while copied to UTF-8.
+            let text = unsafe { Borrowed::from_ptr(py, pointer).cast_unchecked::<PyString>() };
+            return text.to_cow().map(|cow| cow.into_owned());
+        }
+        // SAFETY: caller guarantees `pointer` is live under the GIL; hold a strong
+        // reference before downcasting non-exact objects.
+        let owned = unsafe { Bound::from_borrowed_ptr(py, pointer) };
+        owned
+            .cast::<PyString>()
+            .map_err(PyErr::from)?
+            .to_cow()
+            .map(|cow| cow.into_owned())
+    }
+
+    #[inline]
+    fn to_py_ptr(&self, py: Python<'_>) -> PyResult<*mut ffi::PyObject> {
+        Ok(PyString::new(py, self).into_ptr())
+    }
+}
+
+/// Read a Python sequence of built-in primitive or string elements into a
+/// `Vec<T>`, using a zero-refcount loop for exact `list` inputs and falling
+/// back to the plain deserializer for other sequences and errors.
+///
+/// # Errors
+///
+/// Returns `TypeError` or `ValueError` naming the parameter on mismatch.
+pub fn vec_from_host<T: PythonListElement>(
+    value: &Bound<'_, PyAny>,
+    parameter: &Parameter,
+) -> PyResult<Vec<T>> {
+    let py = value.py();
+    if value.is_exact_instance_of::<PyList>() {
+        let list_ptr = value.as_ptr();
+        // SAFETY: `value` is an exact `PyList` under the GIL.
+        let initial_len = unsafe { ffi::PyList_Size(list_ptr) };
+        let count = usize::try_from(initial_len).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        let mut index: ffi::Py_ssize_t = 0;
+        // Re-check the live length on every step so mutating the list inside a
+        // dunder method stops at the new end, matching Python's `list_iter`.
+        // SAFETY: `value` is a live exact `PyList` under the GIL.
+        while index < unsafe { ffi::PyList_Size(list_ptr) } {
+            // SAFETY: `index < PyList_Size(list_ptr)` for a live `PyList` under
+            // the GIL; `PyList_GetItem` returns a borrowed reference or null.
+            let item = unsafe { ffi::PyList_GetItem(list_ptr, index) };
+            if item.is_null() {
+                return Err(parameter.error(py, PyErr::fetch(py)));
+            }
+            // SAFETY: `item` is a valid non-null borrowed pointer under the GIL.
+            let decoded =
+                unsafe { T::from_py_ptr(py, item) }.map_err(|error| parameter.error(py, error))?;
+            out.push(decoded);
+            index += 1;
+        }
+        return Ok(out);
+    }
+    read_plain::<Vec<T>>(value).map_err(|error| parameter.error(py, error))
+}
+
+/// Build a Python `list` directly from a slice of built-in primitive or string
+/// elements using `PyList_New` and `PyList_SetItem`.
+///
+/// # Errors
+///
+/// Returns a Python exception if allocating the list or an element fails.
+pub fn vec_to_host<T: PythonListElement>(py: Python<'_>, values: &[T]) -> PyResult<Py<PyAny>> {
+    let len = ffi::Py_ssize_t::try_from(values.len())
+        .map_err(|_| PyValueError::new_err("sequence length exceeds Python limits"))?;
+    // SAFETY: the GIL is held; `PyList_New` returns a new reference to a `list`
+    // with zero-initialized slots, which CPython's `list_dealloc` safely cleans
+    // up if an element fails midway.
+    let list = unsafe {
+        Bound::from_owned_ptr_or_err(py, ffi::PyList_New(len))?.cast_into_unchecked::<PyList>()
+    };
+    let list_ptr = list.as_ptr();
+    for (slot, value) in (0..len).zip(values) {
+        let item = value.to_py_ptr(py)?;
+        // SAFETY: `list_ptr` is a freshly allocated `PyList`, `slot < len`, and
+        // `PyList_SetItem` steals the owned reference `item`.
+        if unsafe { ffi::PyList_SetItem(list_ptr, slot, item) } != 0 {
+            return Err(PyErr::fetch(py));
+        }
+    }
+    Ok(list.into_any().unbind())
 }
 
 /// Copy a Python bytes argument into Rust-owned memory.

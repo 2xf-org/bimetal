@@ -65,7 +65,7 @@ pub trait ContractType {
 }
 
 macro_rules! integer {
-    ($type:ty, $signed:literal, $bits:literal) => {
+    ($type:ty, $signed:literal, $bits:literal, $pointer_sized:literal) => {
         impl ContractType for $type {
             const NEEDS_PLAN: bool = false;
 
@@ -75,22 +75,23 @@ macro_rules! integer {
                 TypeRef::Int {
                     signed: $signed,
                     bits: $bits,
+                    pointer_sized: $pointer_sized,
                 }
             }
         }
     };
 }
 
-integer!(u8, false, 8);
-integer!(u16, false, 16);
-integer!(u32, false, 32);
-integer!(u64, false, 64);
-integer!(usize, false, 64);
-integer!(i8, true, 8);
-integer!(i16, true, 16);
-integer!(i32, true, 32);
-integer!(i64, true, 64);
-integer!(isize, true, 64);
+integer!(u8, false, 8, false);
+integer!(u16, false, 16, false);
+integer!(u32, false, 32, false);
+integer!(u64, false, 64, false);
+integer!(usize, false, 64, true);
+integer!(i8, true, 8, false);
+integer!(i16, true, 16, false);
+integer!(i32, true, 32, false);
+integer!(i64, true, 64, false);
+integer!(isize, true, 64, true);
 
 impl ContractType for () {
     const NEEDS_PLAN: bool = false;

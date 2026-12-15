@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Display, Write as _};
+use std::ptr;
 
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 use serde::ser::{self, Serialize};
@@ -381,6 +383,21 @@ fn prepare_external_value<'a, 'py>(
     Ok((model, index, dict))
 }
 
+#[inline]
+fn dict_set_item(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    key: *mut ffi::PyObject,
+    value: *mut ffi::PyObject,
+) -> Result<()> {
+    // SAFETY: `dict`, `key`, and `value` are live Python objects under the GIL.
+    if unsafe { ffi::PyDict_SetItem(dict.as_ptr(), key, value) } == 0 {
+        Ok(())
+    } else {
+        Err(PyErr::fetch(py).into())
+    }
+}
+
 fn finish_external_value<'py>(
     py: Python<'py>,
     model: &ModelPlan,
@@ -388,7 +405,12 @@ fn finish_external_value<'py>(
     dict: Bound<'py, PyDict>,
     value: Bound<'py, PyAny>,
 ) -> Result<Bound<'py, PyAny>> {
-    dict.set_item(model.fields[index].attribute.bind(py), value)?;
+    dict_set_item(
+        py,
+        &dict,
+        model.fields[index].attribute.as_ptr(),
+        value.as_ptr(),
+    )?;
     Ok(model.finish(py, dict, 1, |slot| slot == index)?)
 }
 
@@ -422,6 +444,10 @@ fn external_model<'a>(
         .ok_or_else(|| custom(format!("`{variant}` is no variant of its enum")))
 }
 
+/// Maximum hinted length to pre-allocate directly in `PyList_New`, bounding
+/// allocation on malformed custom `Serialize` length hints.
+const MAX_PREALLOC_HINT: usize = 1 << 20;
+
 /// How each item's plan is selected while building a sequence.
 #[derive(Clone, Copy)]
 enum ItemPlan<'a> {
@@ -429,52 +455,118 @@ enum ItemPlan<'a> {
     Each(&'a [Plan]),
 }
 
-/// Output container kind for [`Items`].
-enum SequenceKind {
-    List,
-    Tuple,
-    TupleVariant(&'static str),
-    Bytes,
+/// Direct Python container or fallback buffer backing [`Items`].
+enum ItemsStorage<'py> {
+    List {
+        list: Bound<'py, PyList>,
+        len: usize,
+        capacity: usize,
+    },
+    Tuple {
+        tuple: Bound<'py, PyTuple>,
+        len: usize,
+        capacity: usize,
+        variant: Option<&'static str>,
+    },
+    BufferedTuple(Vec<Bound<'py, PyAny>>),
+    Bytes(Vec<u8>),
 }
 
 /// The items of a list, a tuple, a tuple variant, or bytes.
 pub(crate) struct Items<'a, 'py> {
     py: Python<'py>,
     item_plan: ItemPlan<'a>,
-    kind: SequenceKind,
-    items: Vec<Bound<'py, PyAny>>,
+    storage: ItemsStorage<'py>,
 }
 
 impl<'a, 'py> Items<'a, 'py> {
+    fn new_list(py: Python<'py>, length: Option<usize>) -> Result<ItemsStorage<'py>> {
+        let capacity = length.unwrap_or(0).min(MAX_PREALLOC_HINT);
+        let size = ffi::Py_ssize_t::try_from(capacity)
+            .map_err(|_| custom("sequence length exceeds Python limits"))?;
+        // SAFETY: the GIL is held; `PyList_New` returns a new reference to a
+        // `list` (with zero-initialized slots) or null with an exception set.
+        let list = unsafe {
+            Bound::from_owned_ptr_or_err(py, ffi::PyList_New(size))?.cast_into_unchecked::<PyList>()
+        };
+        Ok(ItemsStorage::List {
+            list,
+            len: 0,
+            capacity,
+        })
+    }
+
+    fn new_tuple(
+        py: Python<'py>,
+        length: usize,
+        variant: Option<&'static str>,
+    ) -> Result<ItemsStorage<'py>> {
+        let size = ffi::Py_ssize_t::try_from(length)
+            .map_err(|_| custom("tuple length exceeds Python limits"))?;
+        // SAFETY: the GIL is held; `PyTuple_New` returns a new reference to a
+        // `tuple` (with zero-initialized slots) or null with an exception set.
+        let tuple = unsafe {
+            Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(size))?
+                .cast_into_unchecked::<PyTuple>()
+        };
+        Ok(ItemsStorage::Tuple {
+            tuple,
+            len: 0,
+            capacity: length,
+            variant,
+        })
+    }
+
     fn seq(serializer: Serializer<'a, 'py>, length: Option<usize>) -> Result<Self> {
-        let (item_plan, kind) = match serializer.plan {
-            Plan::Plain => (ItemPlan::Same(&Plan::Plain), SequenceKind::List),
-            Plan::List(item) => (ItemPlan::Same(item), SequenceKind::List),
-            Plan::Tuple(items) => (ItemPlan::Each(items), SequenceKind::Tuple),
-            Plan::Bytes => (ItemPlan::Same(&Plan::Plain), SequenceKind::Bytes),
+        let (item_plan, storage) = match serializer.plan {
+            Plan::Plain => (
+                ItemPlan::Same(&Plan::Plain),
+                Self::new_list(serializer.py, length)?,
+            ),
+            Plan::List(item) => (ItemPlan::Same(item), Self::new_list(serializer.py, length)?),
+            Plan::Tuple(items) => (
+                ItemPlan::Each(items),
+                ItemsStorage::BufferedTuple(Vec::with_capacity(length.unwrap_or(0))),
+            ),
+            Plan::Bytes => (
+                ItemPlan::Same(&Plan::Plain),
+                ItemsStorage::Bytes(Vec::with_capacity(
+                    length.unwrap_or(0).min(MAX_PREALLOC_HINT),
+                )),
+            ),
             _ => return Err(serializer.mismatch("a sequence")),
         };
         Ok(Self {
             py: serializer.py,
             item_plan,
-            kind,
-            items: Vec::with_capacity(length.unwrap_or(0)),
+            storage,
         })
     }
 
     fn tuple(serializer: Serializer<'a, 'py>, length: usize) -> Result<Self> {
-        let (item_plan, kind) = match serializer.plan {
-            Plan::Plain => (ItemPlan::Same(&Plan::Plain), SequenceKind::Tuple),
-            Plan::Tuple(items) => (ItemPlan::Each(items), SequenceKind::Tuple),
-            Plan::List(item) => (ItemPlan::Same(item), SequenceKind::List),
-            Plan::Bytes => (ItemPlan::Same(&Plan::Plain), SequenceKind::Bytes),
+        let (item_plan, storage) = match serializer.plan {
+            Plan::Plain => (
+                ItemPlan::Same(&Plan::Plain),
+                Self::new_tuple(serializer.py, length, None)?,
+            ),
+            Plan::Tuple(items) => (
+                ItemPlan::Each(items),
+                Self::new_tuple(serializer.py, length, None)?,
+            ),
+            Plan::List(item) => (
+                ItemPlan::Same(item),
+                Self::new_list(serializer.py, Some(length))?,
+            ),
+            Plan::Bytes => (
+                ItemPlan::Same(&Plan::Plain),
+                ItemsStorage::Bytes(Vec::with_capacity(length.min(MAX_PREALLOC_HINT))),
+            ),
             _ => return Err(serializer.mismatch("a sequence")),
         };
         Ok(Self {
             py: serializer.py,
             item_plan,
-            kind,
-            items: Vec::with_capacity(length),
+            storage,
         })
     }
 
@@ -489,9 +581,17 @@ impl<'a, 'py> Items<'a, 'py> {
         Ok(Self {
             py: serializer.py,
             item_plan: ItemPlan::Same(&Plan::Plain),
-            kind: SequenceKind::TupleVariant(variant),
-            items: Vec::with_capacity(length),
+            storage: Self::new_tuple(serializer.py, length, Some(variant))?,
         })
+    }
+
+    #[inline]
+    fn current_len(&self) -> usize {
+        match &self.storage {
+            ItemsStorage::List { len, .. } | ItemsStorage::Tuple { len, .. } => *len,
+            ItemsStorage::BufferedTuple(items) => items.len(),
+            ItemsStorage::Bytes(bytes) => bytes.len(),
+        }
     }
 
     #[inline]
@@ -506,33 +606,100 @@ impl<'a, 'py> Items<'a, 'py> {
     #[inline(never)]
     fn next_tuple_plan(&self, plans: &'a [Plan]) -> Result<&'a Plan> {
         plans
-            .get(self.items.len())
+            .get(self.current_len())
             .ok_or_else(|| custom("a tuple has more items than its type"))
     }
 
     fn push<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
         let plan = self.next_plan()?;
-        self.items.push(to_python_inner(self.py, plan, value)?);
+        let item = to_python_inner(self.py, plan, value)?;
+        match &mut self.storage {
+            ItemsStorage::List {
+                list,
+                len,
+                capacity,
+            } => {
+                if *len < *capacity {
+                    let index = ffi::Py_ssize_t::try_from(*len)
+                        .expect("list index fits within pre-allocated Py_ssize_t capacity");
+                    // SAFETY: `list` is a newly created `PyList`, `index < capacity`,
+                    // and `PyList_SetItem` steals the reference from `into_ptr()`.
+                    if unsafe { ffi::PyList_SetItem(list.as_ptr(), index, item.into_ptr()) } != 0 {
+                        return Err(PyErr::fetch(self.py).into());
+                    }
+                } else {
+                    // SAFETY: `list` and `item` are live under the GIL;
+                    // `PyList_Append` increments `item`'s refcount without stealing.
+                    if unsafe { ffi::PyList_Append(list.as_ptr(), item.as_ptr()) } != 0 {
+                        return Err(PyErr::fetch(self.py).into());
+                    }
+                }
+                *len += 1;
+            }
+            ItemsStorage::Tuple {
+                tuple,
+                len,
+                capacity,
+                ..
+            } => {
+                if *len >= *capacity {
+                    return Err(custom("a tuple wrote more items than declared"));
+                }
+                let index = ffi::Py_ssize_t::try_from(*len)
+                    .expect("tuple index fits within pre-allocated Py_ssize_t capacity");
+                // SAFETY: `tuple` is uniquely owned here, `index < capacity`,
+                // and `PyTuple_SetItem` steals the reference from `into_ptr()`.
+                if unsafe { ffi::PyTuple_SetItem(tuple.as_ptr(), index, item.into_ptr()) } != 0 {
+                    return Err(PyErr::fetch(self.py).into());
+                }
+                *len += 1;
+            }
+            ItemsStorage::BufferedTuple(items) => items.push(item),
+            ItemsStorage::Bytes(bytes) => bytes.push(item.extract::<u8>()?),
+        }
         Ok(())
     }
 
     fn finish(self) -> Result<Bound<'py, PyAny>> {
-        Ok(match self.kind {
-            SequenceKind::List => PyList::new(self.py, self.items)?.into_any(),
-            SequenceKind::Tuple => PyTuple::new(self.py, self.items)?.into_any(),
-            SequenceKind::TupleVariant(variant) => {
-                let tuple = PyTuple::new(self.py, self.items)?.into_any();
-                return wrap_variant_dict(self.py, variant, tuple);
+        match self.storage {
+            ItemsStorage::List {
+                list,
+                len,
+                capacity,
+            } => {
+                if len < capacity {
+                    let start =
+                        ffi::Py_ssize_t::try_from(len).expect("written length fits in Py_ssize_t");
+                    let end = ffi::Py_ssize_t::try_from(capacity)
+                        .expect("pre-allocated capacity fits in Py_ssize_t");
+                    // SAFETY: `list` is live under the GIL; passing null to
+                    // `PyList_SetSlice` deletes the unfilled trailing slots.
+                    if unsafe { ffi::PyList_SetSlice(list.as_ptr(), start, end, ptr::null_mut()) }
+                        != 0
+                    {
+                        return Err(PyErr::fetch(self.py).into());
+                    }
+                }
+                Ok(list.into_any())
             }
-            SequenceKind::Bytes => {
-                let bytes: Vec<u8> = self
-                    .items
-                    .iter()
-                    .map(|item| item.extract::<u8>())
-                    .collect::<PyResult<_>>()?;
-                PyBytes::new(self.py, &bytes).into_any()
+            ItemsStorage::Tuple {
+                tuple,
+                len,
+                capacity,
+                variant,
+            } => {
+                if len != capacity {
+                    return Err(custom("a tuple wrote fewer items than declared"));
+                }
+                let tuple = tuple.into_any();
+                match variant {
+                    Some(variant) => wrap_variant_dict(self.py, variant, tuple),
+                    None => Ok(tuple),
+                }
             }
-        })
+            ItemsStorage::BufferedTuple(items) => Ok(PyTuple::new(self.py, items)?.into_any()),
+            ItemsStorage::Bytes(bytes) => Ok(PyBytes::new(self.py, &bytes).into_any()),
+        }
     }
 }
 
@@ -602,8 +769,7 @@ impl<'py> Entries<'_, 'py> {
             .key
             .take()
             .ok_or_else(|| custom("a map's value came before its key"))?;
-        self.dict.set_item(key, value)?;
-        Ok(())
+        dict_set_item(self.py, &self.dict, key.as_ptr(), value.as_ptr())
     }
 }
 
@@ -772,7 +938,12 @@ impl<'a, 'py> Fields<'a, 'py> {
                 },
                 FieldSlot::Model(index),
             ) => {
-                dict.set_item(model.fields[index].attribute.bind(*py), serialized)?;
+                dict_set_item(
+                    *py,
+                    dict,
+                    model.fields[index].attribute.as_ptr(),
+                    serialized.as_ptr(),
+                )?;
                 if written.mark(index) {
                     *written_count += 1;
                 }
@@ -804,7 +975,12 @@ impl<'a, 'py> Fields<'a, 'py> {
                     ..
                 } = &mut fields
                 {
-                    dict.set_item(variant.fields[index].attribute.bind(py), serialized)?;
+                    dict_set_item(
+                        py,
+                        dict,
+                        variant.fields[index].attribute.as_ptr(),
+                        serialized.as_ptr(),
+                    )?;
                     if written.mark(index) {
                         *written_count += 1;
                     }

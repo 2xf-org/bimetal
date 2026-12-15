@@ -147,12 +147,15 @@ pub enum TypeRef {
     Unit,
     /// A Boolean value.
     Bool,
-    /// A fixed-width signed or unsigned integer.
+    /// A fixed-width or pointer-sized signed or unsigned integer.
     Int {
         /// Whether the integer is signed.
         signed: bool,
         /// Width in bits.
         bits: u16,
+        /// Whether the Rust type is `isize` or `usize`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pointer_sized: bool,
     },
     /// An IEEE-754 floating-point value.
     Float {
@@ -207,8 +210,8 @@ pub enum TypeRef {
         /// Primitive buffer element type.
         element: BufferElement,
     },
-    /// An Apache Arrow value using the Arrow C Data Interface in Python and an
-    /// Arrow IPC stream in Wasm.
+    /// An Apache Arrow value using the Arrow C Data Interface in Python and
+    /// binary column buffers in JavaScript.
     Arrow {
         /// Which Arrow value crosses the boundary.
         value: ArrowKind,

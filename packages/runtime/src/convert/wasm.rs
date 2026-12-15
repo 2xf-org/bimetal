@@ -17,7 +17,7 @@
 
 use std::any::Any;
 use std::borrow::Borrow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt::Display;
 use std::future::{self, Future};
 use std::ops::Deref;
@@ -31,6 +31,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsError, JsValue};
 use wasm_bindgen_futures::js_sys::{Array, Function, Object, Reflect};
 
+use super::js_wire::{self, WireError};
 pub use super::parameter::Parameter;
 #[cfg(feature = "arrow-api")]
 pub use super::wasm_arrow::{arrow_from_host, arrow_to_host};
@@ -59,32 +60,279 @@ extern "C" {
     fn new(message: &str) -> JsRangeError;
 }
 
-/// Deserialize a JavaScript argument through Serde, and check its field
-/// rules.
+#[wasm_bindgen(raw_module = "../wire.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = decodeWire)]
+    fn decode_wire(ptr: u32, len: u32) -> JsValue;
+
+    #[wasm_bindgen(js_name = encodeWire)]
+    fn encode_wire(value: &JsValue) -> u32;
+
+    #[wasm_bindgen(js_name = finishThrownWire)]
+    fn finish_thrown_wire(rethrow_id: i32) -> JsValue;
+}
+
+/// High bit set by `encodeWire` when at least one JavaScript exception was
+/// deferred in `wire.js`'s thrown-error table.
+const WIRE_HAS_THROWN: u32 = 0x8000_0000;
+
+/// Bit set by `encodeWire` when the payload exceeded [`WIRE_FIXED_CAPACITY`]
+/// and was copied into `WIRE_IN_LARGE`.
+const WIRE_LARGE_BUF: u32 = 0x4000_0000;
+
+/// Payload byte-length mask for the value returned by `encodeWire`.
+const WIRE_LEN_MASK: u32 = 0x3fff_ffff;
+
+/// Fixed inbound linear-memory buffer capacity cached permanently by `wire.js`.
+const WIRE_FIXED_CAPACITY: usize = 65_536;
+
+thread_local! {
+    /// Fixed 64 KiB inbound buffer whose linear-memory pointer never moves.
+    static WIRE_IN_FIXED: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };
+    /// On-demand inbound buffer for payloads larger than 64 KiB, freed after each call.
+    static WIRE_IN_LARGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reserve inbound wire linear memory for `capacity` bytes and return its base
+/// pointer: the permanent 64 KiB buffer when `capacity <= 65_536`, or the
+/// temporary large buffer otherwise.
+#[must_use]
+pub fn wire_reserve(capacity: usize) -> usize {
+    if capacity <= WIRE_FIXED_CAPACITY {
+        return WIRE_IN_FIXED.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let buf =
+                slot.get_or_insert_with(|| vec![0_u8; WIRE_FIXED_CAPACITY].into_boxed_slice());
+            buf.as_mut_ptr() as usize
+        });
+    }
+    WIRE_IN_LARGE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < capacity {
+            buf.resize(capacity, 0);
+        }
+        buf.as_mut_ptr() as usize
+    })
+}
+
+/// Outcome of decoding a JavaScript value through `wire.js`.
+enum DecodeFailure {
+    /// A Serde type or shape mismatch message to wrap with parameter context.
+    Message(String),
+    /// An original JavaScript exception raised while reading the value.
+    Thrown(JsValue),
+}
+
+fn decode_from_js<T: DeserializeOwned>(value: &JsValue) -> Result<T, DecodeFailure> {
+    let encoded = encode_wire(value);
+    let has_thrown = (encoded & WIRE_HAS_THROWN) != 0;
+    let is_large = (encoded & WIRE_LARGE_BUF) != 0;
+    let len = (encoded & WIRE_LEN_MASK) as usize;
+    let result = if is_large {
+        WIRE_IN_LARGE.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let decoded = js_wire::from_bytes(&buf[..len]);
+            *buf = Vec::new();
+            decoded
+        })
+    } else {
+        WIRE_IN_FIXED.with(|cell| {
+            let slot = cell.borrow();
+            let buf = slot
+                .as_ref()
+                .expect("encodeWire reserved WIRE_IN_FIXED before returning");
+            js_wire::from_bytes(&buf[..len])
+        })
+    };
+    match result {
+        Ok(decoded) => {
+            if has_thrown {
+                let _ = finish_thrown_wire(-1);
+            }
+            Ok(decoded)
+        }
+        Err(WireError::Thrown(id)) => {
+            let rethrow_id = i32::try_from(id).unwrap_or(-1);
+            Err(DecodeFailure::Thrown(finish_thrown_wire(rethrow_id)))
+        }
+        Err(WireError::Message(message)) => {
+            if has_thrown {
+                let _ = finish_thrown_wire(-1);
+            }
+            Err(DecodeFailure::Message(message))
+        }
+    }
+}
+
+fn encode_to_js<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsValue> {
+    js_wire::with_serialized(value, |bytes| {
+        let ptr = u32::try_from(bytes.as_ptr() as usize)
+            .map_err(|_| WireError::message("pointer exceeds 32-bit Wasm address space"))?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| WireError::message("wire payload exceeds 4 GiB"))?;
+        Ok::<_, WireError>(decode_wire(ptr, len))
+    })
+    .map_err(|error| runtime_error(&error))
+}
+
+/// Deserialize a JavaScript argument through the shared binary wire codec, and
+/// check its field rules.
 ///
 /// # Errors
 ///
 /// Returns a JavaScript `TypeError` when the value does not match `T`, and a
-/// `RangeError` when it breaks a field rule; both name the parameter.
+/// `RangeError` when it breaks a field rule; both name the parameter. An
+/// exception thrown by JavaScript while reading a needed field passes through.
 pub fn from_host<T: DeserializeOwned + ContractType>(
     value: JsValue,
     parameter: &Parameter,
 ) -> Result<T, JsValue> {
-    let decoded: T = serde_wasm_bindgen::from_value(value).map_err(|error| {
-        let text = error.to_string();
-        // serde-wasm-bindgen wraps each message in an `Error`, which `String()`
-        // prefixes with its name.
-        argument_error(&parameter.javascript_message(text.strip_prefix("Error: ").unwrap_or(&text)))
+    let decoded: T = decode_from_js(&value).map_err(|failure| match failure {
+        DecodeFailure::Message(message) => argument_error(&parameter.javascript_message(&message)),
+        DecodeFailure::Thrown(exception) => exception,
     })?;
-    rules::checked(decoded).map_err(|violation| {
-        JsRangeError::new(&parameter.javascript_message(&violation.to_string())).into()
-    })
+    if T::HAS_RULES {
+        rules::checked(decoded).map_err(|violation| {
+            JsRangeError::new(&parameter.javascript_message(&violation.to_string())).into()
+        })
+    } else {
+        Ok(decoded)
+    }
 }
 
 /// Convert an argument of the wrong shape into a JavaScript `TypeError`.
 #[must_use]
 pub(super) fn argument_error(message: &str) -> JsValue {
     JsTypeError::new(message).into()
+}
+
+/// A narrow Rust integer that crosses WebAssembly as an `f64` and checks its
+/// safe-integer range in Rust.
+#[doc(hidden)]
+pub trait WasmInt: Sized {
+    /// Convert a JavaScript `number` (`f64`) to `Self`, matching Serde's exact
+    /// type and range errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns a JavaScript `TypeError` naming `parameter` when `value` is not
+    /// a safe integer in `Self`'s range.
+    fn from_js_f64(value: f64, parameter: &Parameter) -> Result<Self, JsValue>;
+}
+
+macro_rules! impl_signed_wasm_int {
+    ($($ty:ty => $name:literal),+ $(,)?) => {
+        $(
+            impl WasmInt for $ty {
+                #[inline]
+                fn from_js_f64(value: f64, parameter: &Parameter) -> Result<Self, JsValue> {
+                    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+                    if value.is_finite() && value.trunc() == value && value.abs() <= MAX_SAFE_INTEGER {
+                        let integer = value as i64;
+                        if let Ok(converted) = Self::try_from(integer) {
+                            return Ok(converted);
+                        }
+                        let error: WireError = serde::de::Error::invalid_value(
+                            serde::de::Unexpected::Signed(integer),
+                            &$name,
+                        );
+                        return Err(argument_error(
+                            &parameter.javascript_message(&error.to_string()),
+                        ));
+                    }
+                    let error: WireError = serde::de::Error::invalid_type(
+                        serde::de::Unexpected::Float(value),
+                        &$name,
+                    );
+                    Err(argument_error(
+                        &parameter.javascript_message(&error.to_string()),
+                    ))
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_unsigned_wasm_int {
+    ($($ty:ty => $name:literal),+ $(,)?) => {
+        $(
+            impl WasmInt for $ty {
+                #[inline]
+                fn from_js_f64(value: f64, parameter: &Parameter) -> Result<Self, JsValue> {
+                    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+                    if value.is_finite()
+                        && value.trunc() == value
+                        && (0.0..=MAX_SAFE_INTEGER).contains(&value)
+                    {
+                        let integer = value as u64;
+                        if let Ok(converted) = Self::try_from(integer) {
+                            return Ok(converted);
+                        }
+                        let error: WireError = serde::de::Error::invalid_value(
+                            serde::de::Unexpected::Unsigned(integer),
+                            &$name,
+                        );
+                        return Err(argument_error(
+                            &parameter.javascript_message(&error.to_string()),
+                        ));
+                    }
+                    let error: WireError = serde::de::Error::invalid_type(
+                        serde::de::Unexpected::Float(value),
+                        &$name,
+                    );
+                    Err(argument_error(
+                        &parameter.javascript_message(&error.to_string()),
+                    ))
+                }
+            }
+        )+
+    };
+}
+
+impl_signed_wasm_int!(i8 => "i8", i16 => "i16", i32 => "i32");
+impl_unsigned_wasm_int!(u8 => "u8", u16 => "u16", u32 => "u32");
+
+/// Decode a narrow integer argument that crossed WebAssembly as an `f64`.
+///
+/// # Errors
+///
+/// Returns a JavaScript `TypeError` naming `parameter` when `value` is not a
+/// safe integer in `T`'s range.
+#[inline]
+pub fn int_from_f64<T: WasmInt>(value: f64, parameter: &Parameter) -> Result<T, JsValue> {
+    T::from_js_f64(value, parameter)
+}
+
+/// Convert a 64-bit signed integer parameter to `isize` on `wasm32`.
+///
+/// # Errors
+///
+/// Returns a JavaScript `TypeError` naming `parameter` when `value` falls
+/// outside `isize`'s 32-bit range on `wasm32`.
+#[inline]
+pub fn isize_from_i64(value: i64, parameter: &Parameter) -> Result<isize, JsValue> {
+    isize::try_from(value).map_err(|_| {
+        argument_error(
+            &parameter
+                .javascript_message(&format!("invalid value: integer `{value}`, expected isize")),
+        )
+    })
+}
+
+/// Convert a 64-bit unsigned integer parameter to `usize` on `wasm32`.
+///
+/// # Errors
+///
+/// Returns a JavaScript `TypeError` naming `parameter` when `value` falls
+/// outside `usize`'s 32-bit range on `wasm32`.
+#[inline]
+pub fn usize_from_u64(value: u64, parameter: &Parameter) -> Result<usize, JsValue> {
+    usize::try_from(value).map_err(|_| {
+        argument_error(
+            &parameter
+                .javascript_message(&format!("invalid value: integer `{value}`, expected usize")),
+        )
+    })
 }
 
 /// Take a byte argument of exactly `N` bytes as a Rust array.
@@ -102,23 +350,21 @@ pub fn fixed_bytes_from_host<const N: usize>(
 }
 
 /// Check the field rules of what `callable` returned, and serialize it into
-/// JavaScript through Serde.
+/// JavaScript through the shared binary wire codec.
 ///
-/// Maps become JavaScript `Map`s, which the generated `restoreHost` turns
-/// into plain objects with an own property for each key. Assigning the keys
-/// to an object here would lose a key such as `__proto__`, because the
-/// assignment sets the object's prototype instead.
+/// Objects, arrays, and maps arrive frozen, with `__proto__` defined as an
+/// own property so `restoreHost` can return values whose schema only freezes
+/// unchanged.
 ///
 /// # Errors
 ///
 /// Returns a JavaScript `Error` when the value breaks a field rule, which is
 /// a bug of the Rust code, or when Serde cannot represent the value.
 pub fn to_host<T: Serialize + ContractType>(value: &T, callable: &str) -> Result<JsValue, JsValue> {
-    rules::checked_return(value, callable).map_err(|message| runtime_error(&message))?;
-    let serializer = serde_wasm_bindgen::Serializer::new()
-        .serialize_missing_as_null(true)
-        .serialize_large_number_types_as_bigints(true);
-    value.serialize(&serializer).map_err(JsValue::from)
+    if T::HAS_RULES {
+        rules::checked_return(value, callable).map_err(|message| runtime_error(&message))?;
+    }
+    encode_to_js(value)
 }
 
 /// Convert a typed contract error into the payload that the generated wrapper
@@ -551,19 +797,23 @@ fn call_javascript<A: Serialize, R: DeserializeOwned + ContractType>(
     function: &Function,
     arguments: &A,
 ) -> Result<R, JsValue> {
-    let serializer = serde_wasm_bindgen::Serializer::new()
-        .serialize_missing_as_null(true)
-        .serialize_large_number_types_as_bigints(true);
-    let arguments = arguments.serialize(&serializer).map_err(JsValue::from)?;
+    let arguments = encode_to_js(arguments)?;
     // A tuple of no items serializes as `null`.
     let arguments: Array = if arguments.is_null() || arguments.is_undefined() {
         Array::new()
     } else {
         arguments.unchecked_into()
     };
-    let result = function.apply(&JsValue::UNDEFINED, &arguments)?;
-    let decoded: R = serde_wasm_bindgen::from_value(result).map_err(JsValue::from)?;
-    rules::checked(decoded).map_err(|violation| runtime_error(&violation))
+    let result = Reflect::apply(function, &JsValue::UNDEFINED, &arguments)?;
+    let decoded: R = decode_from_js(&result).map_err(|failure| match failure {
+        DecodeFailure::Message(message) => runtime_error(&message),
+        DecodeFailure::Thrown(exception) => exception,
+    })?;
+    if R::HAS_RULES {
+        rules::checked(decoded).map_err(|violation| runtime_error(&violation))
+    } else {
+        Ok(decoded)
+    }
 }
 
 /// Return what `String(error)` says of a JavaScript exception, or its message

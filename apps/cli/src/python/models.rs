@@ -642,6 +642,7 @@ mod tests {
                 TypeRef::Int {
                     signed: false,
                     bits: 32,
+                    pointer_sized: false,
                 },
             )],
         );
@@ -699,6 +700,7 @@ mod tests {
         let int = || TypeRef::Int {
             signed: true,
             bits: 32,
+            pointer_sized: false,
         };
         let listing = definition(
             "Listing",

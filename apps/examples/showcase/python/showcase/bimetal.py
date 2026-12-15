@@ -31,7 +31,7 @@ except ImportError as error:
 # module and name of each error's class by the error's key, which the extension
 # raises a typed error as, and the packages of the applications that this one
 # imports from, whose classes the extension makes too.
-CONTRACT = "e7977b9d956d22fd"
+CONTRACT = "635488ddd28e02a4"
 NATIVE_SCHEMAS: list[typing.Any] = []
 NATIVE_ERRORS: dict[str, tuple[str, str]] = {
     "showcase::showcase::LockedError": ("showcase.api", "LockedError"),

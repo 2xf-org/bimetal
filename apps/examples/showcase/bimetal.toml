@@ -12,10 +12,10 @@ additional_packages = ["showcase-geometry"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "cc90feab7a86356ddf9ca6ce3047ca97"
+source_fingerprint = "65e233f0c5617afb53fdff3bfbace4e3"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "2713496966dbed5d4d770f3e72883b70"
+output_fingerprint = "f01223a7fb1d1df4e58da517a54b3c39"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.
@@ -24,6 +24,7 @@ inputs = [
     "../../../packages/ir/src/disambiguate.rs",
     "../../../packages/ir/src/discovery.rs",
     "../../../packages/ir/src/hash.rs",
+    "../../../packages/ir/src/js_wire.js",
     "../../../packages/ir/src/lib.rs",
     "../../../packages/ir/src/manifest.rs",
     "../../../packages/ir/src/namespace.rs",
@@ -60,7 +61,8 @@ inputs = [
     "../../../packages/runtime/src/arrow/table.rs",
     "../../../packages/runtime/src/contract_type.rs",
     "../../../packages/runtime/src/convert.rs",
-    "../../../packages/runtime/src/convert/arrow_ipc.rs",
+    "../../../packages/runtime/src/convert/arrow_wire.rs",
+    "../../../packages/runtime/src/convert/js_wire.rs",
     "../../../packages/runtime/src/convert/parameter.rs",
     "../../../packages/runtime/src/convert/wasm.rs",
     "../../../packages/runtime/src/convert/wasm_arrow.rs",
@@ -191,6 +193,7 @@ files = [
     "showcase/text/index.js",
     "showcase/text/models.d.ts",
     "showcase/text/models.js",
+    "showcase/wire.js",
 ]
 
 # Packages that the generated code imports; package.json must list them in

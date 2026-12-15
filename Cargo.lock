@@ -210,34 +210,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrow-ipc"
-version = "59.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5dd1afadda2eb821aaf851bb4c0adef60c30cc0f1a29bd02fb99dd07fb9f58d"
-dependencies = [
- "arrow-array 59.3.2",
- "arrow-buffer 59.3.2",
- "arrow-data 59.3.2",
- "arrow-schema 59.3.2",
- "arrow-select 59.3.2",
- "flatbuffers",
-]
-
-[[package]]
-name = "arrow-ipc"
-version = "60.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f3e766bccf5a0cb57a5de52a4cba450dea5171547c2cb5939b486d08887cba"
-dependencies = [
- "arrow-array 60.1.0",
- "arrow-buffer 60.1.0",
- "arrow-data 60.1.0",
- "arrow-schema 60.1.0",
- "arrow-select 60.1.0",
- "flatbuffers",
-]
-
-[[package]]
 name = "arrow-schema"
 version = "59.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,15 +270,15 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "bimetal"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "alloy-primitives",
  "arrow-array 59.3.2",
  "arrow-array 60.1.0",
  "arrow-buffer 59.3.2",
  "arrow-buffer 60.1.0",
- "arrow-ipc 59.3.2",
- "arrow-ipc 60.1.0",
+ "arrow-data 59.3.2",
+ "arrow-data 60.1.0",
  "arrow-schema 59.3.2",
  "arrow-schema 60.1.0",
  "arrow-select 59.3.2",
@@ -322,7 +294,6 @@ dependencies = [
  "napi-sys",
  "pyo3",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "thiserror",
  "tokio",
@@ -332,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-cli"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "anyhow",
  "bimetal-ir",
@@ -349,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-ir"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -357,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-macros"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "bimetal",
  "bimetal-ir",
@@ -679,16 +650,6 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
-
-[[package]]
-name = "flatbuffers"
-version = "25.12.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f6839d7b3b98adde531effaf34f0c2badc6f4735d26fe74709d8e513a96ef3"
-dependencies = [
- "bitflags",
- "rustc_version",
-]
 
 [[package]]
 name = "foldhash"
@@ -1348,17 +1309,6 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
 ]
 
 [[package]]

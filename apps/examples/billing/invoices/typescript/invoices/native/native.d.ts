@@ -15,19 +15,20 @@ export function __bimetal_function_tax_d16fc2430acda4a6(amount: any, rate: any):
 
 export function bimetal_on_panic(listener: any): void;
 
+export function bimetal_wire_reserve(capacity: number): number;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly bimetal_initialize: () => void;
     readonly bimetal_on_panic: (a: any) => void;
+    readonly bimetal_wire_reserve: (a: number) => number;
     readonly __bimetal_function_invoices_508e97a43dee2663: (a: any) => [number, number, number];
     readonly __bimetal_function_invoices_522a94bd200e2c25: (a: any, b: any) => [number, number, number];
     readonly __bimetal_function_invoices_bf3386ae2cec2e99: (a: any, b: any) => [number, number, number];
     readonly __bimetal_function_money_d512981392882c1a: (a: any, b: any) => [number, number, number];
     readonly __bimetal_function_tax_d16fc2430acda4a6: (a: any, b: any) => [number, number, number];
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

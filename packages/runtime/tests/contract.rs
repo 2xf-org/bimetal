@@ -329,10 +329,12 @@ fn context_fields_cover_supported_composite_types() {
                 TypeRef::Int {
                     signed: true,
                     bits: 32,
+                    pointer_sized: false,
                 },
                 TypeRef::Int {
                     signed: true,
                     bits: 32,
+                    pointer_sized: false,
                 },
             ],
         }
@@ -349,6 +351,7 @@ fn context_fields_cover_supported_composite_types() {
             item: Box::new(TypeRef::Int {
                 signed: false,
                 bits: 8,
+                pointer_sized: false,
             }),
         }
     );
@@ -420,6 +423,7 @@ fn durations_arrays_and_paths_cross_as_serde_writes_them() {
     let byte = TypeRef::Int {
         signed: false,
         bits: 8,
+        pointer_sized: false,
     };
     assert_eq!(
         field_named(window, "hours").ty,

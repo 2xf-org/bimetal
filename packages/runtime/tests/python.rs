@@ -164,6 +164,27 @@ mod sequences {
             fail_at,
         }
     }
+
+    /// Return a list of floats unchanged.
+    #[bimetal::export]
+    #[must_use]
+    pub fn echo_f64_list(values: Vec<f64>) -> Vec<f64> {
+        values
+    }
+
+    /// Return a 64-bit signed integer unchanged.
+    #[bimetal::export]
+    #[must_use]
+    pub fn echo_i64(value: i64) -> i64 {
+        value
+    }
+
+    /// Return a list of 64-bit signed integers unchanged.
+    #[bimetal::export]
+    #[must_use]
+    pub fn echo_i64_list(values: Vec<i64>) -> Vec<i64> {
+        values
+    }
 }
 
 use std::collections::BTreeMap;
@@ -1415,4 +1436,81 @@ for _ in range(100):
 #[test]
 fn sequence_serialization_handles_hints_and_errors() -> PyResult<()> {
     python::run_scenario(HINTED_LIST_SCENARIO, &["hintedList"], &[])
+}
+
+/// Mutating a `list` inside `__float__` or `__index__` while `vec_from_host`
+/// reads it must neither free the active element nor read past the new end.
+const LIST_MUTATION_SCENARIO: &CStr = cr#"
+class ClearOnFloat:
+    def __init__(self, container, value):
+        self.container = container
+        self.value = value
+
+    def __float__(self):
+        self.container.clear()
+        return self.value
+
+
+class ClearOnIndex:
+    def __init__(self, container, value):
+        self.container = container
+        self.value = value
+
+    def __index__(self):
+        self.container.clear()
+        return self.value
+
+
+for _ in range(50):
+    floats = []
+    floats.append(ClearOnFloat(floats, 1.5))
+    floats.append(2.5)
+    assert echo_f64_list(floats) == [1.5]
+
+    ints = []
+    ints.append(ClearOnIndex(ints, 42))
+    ints.append(99)
+    assert echo_i64_list(ints) == [42]
+"#;
+
+#[test]
+fn vec_from_host_survives_list_mutation_in_dunder_methods() -> PyResult<()> {
+    python::run_scenario(LIST_MUTATION_SCENARIO, &["echoF64List", "echoI64List"], &[])
+}
+
+/// Overflowing `i64` on both the direct scalar path and the `Vec<i64>` path
+/// reports the same PyO3 error text as plain `extract::<i64>()`.
+#[test]
+fn i64_overflow_matches_pyo3_extract_message() -> PyResult<()> {
+    python::with_registered_module(|py, module, manifest| {
+        let huge = py.eval(c"1 << 100", None, None)?;
+        let expected = huge
+            .extract::<i64>()
+            .expect_err("1 << 100 overflows i64")
+            .value(py)
+            .to_string();
+
+        let echo_i64 = &lookup::function(manifest, "echoI64").native_name;
+        let scalar_err = module
+            .getattr(echo_i64)?
+            .call1((&huge,))
+            .expect_err("scalar i64 overflow must fail");
+        let (_, scalar_message) = exception(py, &scalar_err)?;
+        assert!(
+            scalar_message.ends_with(&expected),
+            "expected scalar error `{scalar_message}` to end with `{expected}`"
+        );
+
+        let echo_i64_list = &lookup::function(manifest, "echoI64List").native_name;
+        let list_err = module
+            .getattr(echo_i64_list)?
+            .call1((vec![huge],))
+            .expect_err("list i64 overflow must fail");
+        let (_, list_message) = exception(py, &list_err)?;
+        assert!(
+            list_message.ends_with(&expected),
+            "expected list error `{list_message}` to end with `{expected}`"
+        );
+        Ok(())
+    })
 }
