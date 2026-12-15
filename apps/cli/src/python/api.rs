@@ -1345,6 +1345,7 @@ mod tests {
         let int = || TypeRef::Int {
             signed: false,
             bits: 32,
+            pointer_sized: false,
         };
         let mut manifest = fixtures::recorder_manifest();
         manifest.types.push(model("Point", "x", int()));
@@ -1452,6 +1453,7 @@ mod tests {
                     TypeRef::Int {
                         signed: false,
                         bits: 8,
+                        pointer_sized: false,
                     },
                 ),
             ],
@@ -1495,6 +1497,7 @@ mod tests {
             TypeRef::Int {
                 signed: false,
                 bits: 32,
+                pointer_sized: false,
             },
         )];
 
@@ -1626,6 +1629,7 @@ mod tests {
         let int = || TypeRef::Int {
             signed: true,
             bits: 64,
+            pointer_sized: false,
         };
         let brief = |name: &str, params: Vec<ParamDef>, returns: TypeRef| {
             let mut function = function(name, params, returns);

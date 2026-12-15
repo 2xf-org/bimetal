@@ -36,7 +36,7 @@ extern crate arrow_array_59 as arrow_array;
 #[cfg(all(feature = "arrow-59", not(feature = "arrow")))]
 extern crate arrow_buffer_59 as arrow_buffer;
 #[cfg(all(feature = "arrow-59", not(feature = "arrow")))]
-extern crate arrow_ipc_59 as arrow_ipc;
+extern crate arrow_data_59 as arrow_data;
 #[cfg(all(feature = "arrow-59", not(feature = "arrow")))]
 extern crate arrow_schema_59 as arrow_schema;
 #[cfg(all(feature = "arrow-59", not(feature = "arrow")))]

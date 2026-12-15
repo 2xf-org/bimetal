@@ -7,15 +7,16 @@ export function __bimetal_function_money_d512981392882c1a(left: any, right: any)
 
 export function bimetal_on_panic(listener: any): void;
 
+export function bimetal_wire_reserve(capacity: number): number;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly bimetal_initialize: () => void;
     readonly bimetal_on_panic: (a: any) => void;
+    readonly bimetal_wire_reserve: (a: number) => number;
     readonly __bimetal_function_money_d512981392882c1a: (a: any, b: any) => [number, number, number];
-    readonly __wbindgen_malloc: (a: number, b: number) => number;
-    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;

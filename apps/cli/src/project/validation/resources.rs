@@ -267,7 +267,7 @@ fn default_problem(label: &str, param: &ParamDef) -> String {
 fn default_fits(default: &Value, reference: &TypeRef, contract: &Contract<'_>) -> Result<bool> {
     Ok(match reference {
         TypeRef::Bool => default.is_boolean(),
-        TypeRef::Int { signed, bits } => {
+        TypeRef::Int { signed, bits, .. } => {
             let fits = default
                 .as_i64()
                 .map(i128::from)
@@ -436,6 +436,7 @@ mod tests {
         let int = TypeRef::Int {
             signed: false,
             bits: 32,
+            pointer_sized: false,
         };
         let cases = [
             (
@@ -501,6 +502,7 @@ mod tests {
             TypeRef::Int {
                 signed: false,
                 bits: 32,
+                pointer_sized: false,
             },
         );
         len.callable.is_async = true;
@@ -558,6 +560,7 @@ mod tests {
                 TypeRef::Int {
                     signed: false,
                     bits: 32,
+                    pointer_sized: false,
                 },
             ),
             fixtures::method("length", "length"),
@@ -591,6 +594,7 @@ mod tests {
         let byte = TypeRef::Int {
             signed: false,
             bits: 8,
+            pointer_sized: false,
         };
         for (ty, default, fits) in [
             (byte.clone(), serde_json::json!(255), true),

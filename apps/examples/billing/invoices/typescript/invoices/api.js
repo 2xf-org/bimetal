@@ -8,7 +8,6 @@ const $spec0 = ["list", ["named", 0]];
 const $spec1 = ["named", 3];
 const $spec2 = ["named", 4];
 const $spec3 = ["named", 1];
-const $spec4 = ["named", 5];
 
 export class InvoiceError extends globalThis.Error {
   constructor(code, message) {
@@ -33,7 +32,7 @@ export function subtotal(lines) {
   $checkNative();
   $checkArgument(lines, "array", "subtotal(): argument `lines`");
   try {
-    return $restoreHost($native["__bimetal_function_invoices_508e97a43dee2663"]($prepareHost(lines, $spec0)), $spec3);
+    return $native["__bimetal_function_invoices_508e97a43dee2663"]($prepareHost(lines, $spec0));
   } catch ($error) {
     throw $nativeError($error, api_ext_6f7df10f.MoneyError);
   }
@@ -44,7 +43,7 @@ export function taxed(amount, rate) {
   $checkArgument(amount, "object", "taxed(): argument `amount`");
   $checkArgument(rate, "object", "taxed(): argument `rate`");
   try {
-    return $restoreHost($native["__bimetal_function_invoices_522a94bd200e2c25"]($prepareHost(amount, $spec3), $prepareHost(rate, $spec1)), $spec4);
+    return $native["__bimetal_function_invoices_522a94bd200e2c25"]($prepareHost(amount, $spec3), $prepareHost(rate, $spec1));
   } catch ($error) {
     throw $nativeError($error, api_ext_4448d63a.TaxError);
   }

@@ -72,6 +72,83 @@ struct Conversions<A, R, P, D> {
     signature: PhantomData<fn(&A) -> R>,
 }
 
+/// Positional arguments prepared to invoke a JavaScript callback directly
+/// through `napi_call_function`.
+pub(crate) struct PreparedArguments<'env> {
+    inline: [sys::napi_value; 8],
+    overflow: Vec<sys::napi_value>,
+    count: usize,
+    lifetime: PhantomData<Env<'env>>,
+}
+
+impl<'env> PreparedArguments<'env> {
+    /// Zero positional arguments.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            inline: [std::ptr::null_mut(); 8],
+            overflow: Vec::new(),
+            count: 0,
+            lifetime: PhantomData,
+        }
+    }
+
+    /// Up to eight positional arguments stored inline without heap allocation.
+    pub(crate) fn from_inline(items: [Option<Value<'env>>; 8], count: usize) -> Self {
+        let mut inline = [std::ptr::null_mut(); 8];
+        for (slot, item) in inline.iter_mut().zip(items.into_iter().take(count)) {
+            *slot = item.expect("inline count matches populated entries").raw;
+        }
+        Self {
+            inline,
+            overflow: Vec::new(),
+            count,
+            lifetime: PhantomData,
+        }
+    }
+
+    /// Unpack a wire-decoded JavaScript argument array (or `null` for `()`)
+    /// into positional handles so callbacks always invoke through
+    /// `napi_call_function` instead of reading `.apply`.
+    pub(crate) fn from_js_array(arguments: Value<'env>) -> Result<Self, Error> {
+        if arguments.is_nullish()? {
+            return Ok(Self::empty());
+        }
+        let len = arguments.array_length()? as usize;
+        if len <= 8 {
+            let mut inline = [std::ptr::null_mut(); 8];
+            for (index, slot) in inline.iter_mut().enumerate().take(len) {
+                let index = u32::try_from(index).expect("inline index fits u32");
+                *slot = arguments.element(index)?.raw;
+            }
+            return Ok(Self {
+                inline,
+                overflow: Vec::new(),
+                count: len,
+                lifetime: PhantomData,
+            });
+        }
+        let mut overflow = Vec::with_capacity(len);
+        for index in 0..len {
+            let index = u32::try_from(index).expect("array length fits u32");
+            overflow.push(arguments.element(index)?.raw);
+        }
+        Ok(Self {
+            inline: [std::ptr::null_mut(); 8],
+            overflow,
+            count: len,
+            lifetime: PhantomData,
+        })
+    }
+
+    fn as_slice(&self) -> &[sys::napi_value] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.count]
+        } else {
+            &self.overflow
+        }
+    }
+}
+
 /// Keep the JavaScript function `value` as a [`Callback`], which converts its
 /// arguments with `prepare` and its result with `decode`.
 pub(crate) fn callback<A, R, P, D>(
@@ -82,7 +159,10 @@ pub(crate) fn callback<A, R, P, D>(
 where
     A: Send + 'static,
     R: Send + 'static,
-    P: for<'call> Fn(Env<'call>, &A) -> Result<Value<'call>, Error> + Send + Sync + 'static,
+    P: for<'call> Fn(Env<'call>, &A) -> Result<PreparedArguments<'call>, Error>
+        + Send
+        + Sync
+        + 'static,
     D: Fn(Value<'_>) -> Result<R, Error> + Send + Sync + 'static,
 {
     let env = value.env();
@@ -143,21 +223,23 @@ fn call<A, R, P, D>(
     arguments: &A,
 ) -> Result<R, CallbackError>
 where
-    P: for<'call> Fn(Env<'call>, &A) -> Result<Value<'call>, Error>,
+    P: for<'call> Fn(Env<'call>, &A) -> Result<PreparedArguments<'call>, Error>,
     D: Fn(Value<'_>) -> Result<R, Error>,
 {
     let scope = napi!(env, napi_open_handle_scope() -> out).map_err(|error| failure(env, error))?;
     let result = (|| {
         let function = env.reference(function.reference)?;
         let arguments = (conversions.prepare)(env, arguments)?;
-        // A tuple of no items serializes as `null`.
-        let arguments = if arguments.is_nullish()? {
-            env.array()?
-        } else {
-            arguments
-        };
-        let apply = function.named(c"apply")?;
-        let result = apply.call(function, [env.undefined(), arguments])?;
+        let raw = arguments.as_slice();
+        let result = napi!(
+            env,
+            napi_call_function(
+                env.undefined().raw,
+                function.raw,
+                raw.len(),
+                raw.as_ptr()
+            ) -> value
+        )?;
         (conversions.decode)(result)
     })()
     .map_err(|error| failure(env, error));

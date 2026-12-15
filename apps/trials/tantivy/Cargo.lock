@@ -45,7 +45,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bimetal"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "bimetal-ir",
  "bimetal-macros",
@@ -57,7 +57,6 @@ dependencies = [
  "napi-sys",
  "pyo3",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
  "thiserror",
  "tokio",
@@ -67,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-ir"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -75,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-macros"
-version = "202612.15.0"
+version = "202612.15.1"
 dependencies = [
  "bimetal-ir",
  "heck",
@@ -872,17 +871,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a04d0ebe0de77d7d445bb729a895dcb0a288854b267ca85f030ce51cdc578c82"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
 ]
 
 [[package]]

@@ -15,13 +15,13 @@
 use std::fmt::{self, Display};
 
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::iter::BoundDictIterator;
 use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator, PyList, PyMapping,
     PySequence, PySet, PyString, PyTuple,
 };
+use pyo3::{ffi, intern};
 use serde::de::{self, DeserializeOwned, DeserializeSeed, Unexpected, Visitor};
 
 use super::python_plan::{ExternalForm, ExternalVariant, ModelPlan, NamedPlan, Plan};
@@ -253,17 +253,16 @@ impl<'a, 'py> Reader<'a, 'py> {
             ReaderSource::Native(value, Plan::Named(named)) => {
                 let py = value.py();
                 match named.plan(py)? {
-                    NamedPlan::Model(model) if value.get_type().is(model.class.bind(py)) => {
+                    NamedPlan::Model(model) if model.is_exact(&value) => {
                         let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
                         Ok(AnyValue::Map(PythonMap::Fields(Fields::of(
                             &value, model, depth,
                         )?)))
                     }
                     NamedPlan::Tagged { variants, .. } => {
-                        let class = value.get_type();
                         let model = variants
                             .values()
-                            .find(|model| class.is(model.class.bind(py)))
+                            .find(|model| model.is_exact(&value))
                             .ok_or(Error::Revalidate)?;
                         let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
                         Ok(AnyValue::Map(PythonMap::Fields(Fields::of(
@@ -271,10 +270,9 @@ impl<'a, 'py> Reader<'a, 'py> {
                         )?)))
                     }
                     NamedPlan::External(variants) => {
-                        let class = value.get_type();
                         let (wire_name, variant) = variants
                             .iter()
-                            .find(|(_, variant)| class.is(variant.model.class.bind(py)))
+                            .find(|(_, variant)| variant.model.is_exact(&value))
                             .ok_or(Error::Revalidate)?;
                         match variant.form {
                             ExternalForm::Unit => Ok(AnyValue::StaticStr(wire_name.as_str())),
@@ -339,7 +337,6 @@ impl<'a, 'py> Reader<'a, 'py> {
         }
     }
 
-    #[inline(never)]
     fn prepare_str(self) -> Result<StrValue<'a, 'py>, Error> {
         match self.source {
             ReaderSource::StaticStr(text) => Ok(StrValue::Static(text)),
@@ -397,7 +394,6 @@ impl<'a, 'py> Reader<'a, 'py> {
         }
     }
 
-    #[inline(never)]
     fn prepare_seq(self, expected_len: Option<usize>) -> Result<SeqValue<'a, 'py>, Error> {
         match self.source {
             ReaderSource::Plain(value) => {
@@ -458,7 +454,6 @@ impl<'a, 'py> Reader<'a, 'py> {
         }
     }
 
-    #[inline(never)]
     fn prepare_struct(self) -> Result<PythonMap<'a, 'py>, Error> {
         match self.source {
             ReaderSource::Plain(value) => {
@@ -474,15 +469,14 @@ impl<'a, 'py> Reader<'a, 'py> {
             ReaderSource::Native(value, Plan::Named(named)) => {
                 let py = value.py();
                 match named.plan(py)? {
-                    NamedPlan::Model(model) if value.get_type().is(model.class.bind(py)) => {
+                    NamedPlan::Model(model) if model.is_exact(&value) => {
                         let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
                         Ok(PythonMap::Fields(Fields::of(&value, model, depth)?))
                     }
                     NamedPlan::Tagged { variants, .. } => {
-                        let class = value.get_type();
                         let model = variants
                             .values()
-                            .find(|model| class.is(model.class.bind(py)))
+                            .find(|model| model.is_exact(&value))
                             .ok_or(Error::Revalidate)?;
                         let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
                         Ok(PythonMap::Fields(Fields::of(&value, model, depth)?))
@@ -511,10 +505,9 @@ impl<'a, 'py> Reader<'a, 'py> {
                         Ok(EnumAccess::Unit(text))
                     }
                     NamedPlan::External(external) => {
-                        let class = value.get_type();
                         let (wire_name, variant) = external
                             .iter()
-                            .find(|(_, variant)| class.is(variant.model.class.bind(py)))
+                            .find(|(_, variant)| variant.model.is_exact(&value))
                             .ok_or(Error::Revalidate)?;
                         let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
                         Ok(EnumAccess::External {
@@ -852,7 +845,7 @@ enum PythonMap<'a, 'py> {
 }
 
 impl<'a, 'py> PythonMap<'a, 'py> {
-    #[inline(never)]
+    #[inline]
     fn next_key_reader(&mut self) -> Result<Option<Reader<'a, 'py>>, Error> {
         match self {
             Self::Fields(fields) => Ok(fields.next_field_name()?.map(|name| Reader {
@@ -871,7 +864,7 @@ impl<'a, 'py> PythonMap<'a, 'py> {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     fn next_value_reader(&mut self) -> Result<Reader<'a, 'py>, Error> {
         match self {
             Self::Fields(fields) => fields.next_value_reader(),
@@ -1043,14 +1036,23 @@ impl<'py> SeqItems<'py> {
             if *index >= *len {
                 return Ok(None);
             }
-            let item = list.get_item(*index)?;
+            let py = list.py();
+            let slot =
+                ffi::Py_ssize_t::try_from(*index).expect("list index fits within PyList length");
+            // SAFETY: `list` is a live `PyList` under the GIL; `PyList_GetItem`
+            // returns a borrowed reference or null with an exception set.
+            let pointer = unsafe { ffi::PyList_GetItem(list.as_ptr(), slot) };
+            if pointer.is_null() {
+                return Err(PyErr::fetch(py).into());
+            }
+            // SAFETY: `pointer` is a valid borrowed reference under the GIL.
+            let item = unsafe { Bound::from_borrowed_ptr(py, pointer) };
             *index += 1;
             return Ok(Some(item));
         }
         self.next_item_other(index)
     }
 
-    #[inline(never)]
     fn next_item_other(&mut self, index: &mut usize) -> Result<Option<Bound<'py, PyAny>>, Error> {
         match self {
             Self::List { .. } => unreachable!("List handled in next_item"),
@@ -1058,7 +1060,17 @@ impl<'py> SeqItems<'py> {
                 if *index >= *len {
                     return Ok(None);
                 }
-                let item = tuple.get_item(*index)?;
+                let py = tuple.py();
+                let slot = ffi::Py_ssize_t::try_from(*index)
+                    .expect("tuple index fits within PyTuple length");
+                // SAFETY: `tuple` is a live `PyTuple` under the GIL;
+                // `PyTuple_GetItem` returns a borrowed reference or null on error.
+                let pointer = unsafe { ffi::PyTuple_GetItem(tuple.as_ptr(), slot) };
+                if pointer.is_null() {
+                    return Err(PyErr::fetch(py).into());
+                }
+                // SAFETY: `pointer` is a valid borrowed reference under the GIL.
+                let item = unsafe { Bound::from_borrowed_ptr(py, pointer) };
                 *index += 1;
                 Ok(Some(item))
             }
@@ -1358,8 +1370,8 @@ struct Fields<'a, 'py> {
 
 impl<'a, 'py> Fields<'a, 'py> {
     fn of(instance: &Bound<'py, PyAny>, model: &'a ModelPlan, depth: usize) -> Result<Self, Error> {
-        let dict = instance
-            .getattr(intern!(instance.py(), "__dict__"))?
+        let dict = model
+            .instance_dict(instance)?
             .cast_into::<PyDict>()
             .map_err(|_| Error::Revalidate)?;
         Ok(Self {
@@ -1371,17 +1383,31 @@ impl<'a, 'py> Fields<'a, 'py> {
         })
     }
 
+    #[inline]
     fn next_field_name(&mut self) -> Result<Option<&'a str>, Error> {
+        let py = self.dict.py();
+        let dict_ptr = self.dict.as_ptr();
         while let Some(field) = self.model.fields.get(self.index) {
             self.index += 1;
-            if let Some(value) = self.dict.get_item(field.attribute.bind(self.dict.py()))? {
+            // SAFETY: `dict_ptr` is a live `PyDict` and `field.attribute` is a
+            // live `PyString` under the GIL; `PyDict_GetItemWithError` returns
+            // a borrowed pointer or null.
+            let pointer =
+                unsafe { ffi::PyDict_GetItemWithError(dict_ptr, field.attribute.as_ptr()) };
+            if !pointer.is_null() {
+                // SAFETY: `pointer` is a valid borrowed reference under the GIL.
+                let value = unsafe { Bound::from_borrowed_ptr(py, pointer) };
                 self.pending = Some((value, &field.plan));
                 return Ok(Some(field.wire_name.as_str()));
+            }
+            if PyErr::occurred(py) {
+                return Err(PyErr::fetch(py).into());
             }
         }
         Ok(None)
     }
 
+    #[inline]
     fn next_value_reader(&mut self) -> Result<Reader<'a, 'py>, Error> {
         let (value, plan) = self.pending.take().ok_or(Error::Revalidate)?;
         Ok(Reader {
@@ -1398,13 +1424,21 @@ fn external_value_payload<'a, 'py>(
     model: &'a ModelPlan,
 ) -> Result<(Bound<'py, PyAny>, &'a Plan), Error> {
     let field = model.fields.first().ok_or(Error::Revalidate)?;
-    let dict = instance
-        .getattr(intern!(instance.py(), "__dict__"))?
+    let dict = model
+        .instance_dict(instance)?
         .cast_into::<PyDict>()
         .map_err(|_| Error::Revalidate)?;
-    let value = dict
-        .get_item(field.attribute.bind(dict.py()))?
-        .ok_or(Error::Revalidate)?;
+    let py = dict.py();
+    // SAFETY: `dict` and `field.attribute` are live under the GIL.
+    let pointer = unsafe { ffi::PyDict_GetItemWithError(dict.as_ptr(), field.attribute.as_ptr()) };
+    if pointer.is_null() {
+        if PyErr::occurred(py) {
+            return Err(PyErr::fetch(py).into());
+        }
+        return Err(Error::Revalidate);
+    }
+    // SAFETY: `pointer` is a valid borrowed reference under the GIL.
+    let value = unsafe { Bound::from_borrowed_ptr(py, pointer) };
     Ok((value, &field.plan))
 }
 

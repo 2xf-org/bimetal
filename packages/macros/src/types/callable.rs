@@ -87,7 +87,7 @@ pub(crate) struct Returns<'syntax> {
     /// Whether the direct value is inside an `Option`.
     pub(crate) optional: bool,
     /// The successful value, or `None` for `()`.
-    pub(crate) value: Option<ReturnValue>,
+    pub(crate) value: Option<ReturnValue<'syntax>>,
     /// The `ContractType::Crossing` of a successful value that is not direct,
     /// read from the item of an `Option` or a `Vec`, so that an option or a
     /// list of resources crosses as resources; `None` for `()` and a direct
@@ -98,9 +98,11 @@ pub(crate) struct Returns<'syntax> {
 }
 
 /// The successful value of a callable.
-pub(crate) struct ReturnValue {
+pub(crate) struct ReturnValue<'syntax> {
     /// Whether the callable returns a reference to it.
     pub(crate) borrowed: bool,
+    /// The returned value's type, without its outermost `&` when `borrowed`.
+    pub(crate) ty: &'syntax SynType,
 }
 
 impl<'syntax> Signature<'syntax> {
@@ -309,7 +311,7 @@ impl<'syntax> Param<'syntax> {
     }
 }
 
-impl ReturnValue {
+impl ReturnValue<'_> {
     /// Return the call's successful value, `__bimetal_value`, as a reference.
     pub(crate) fn reference(&self) -> TokenStream2 {
         if self.borrowed {
@@ -394,8 +396,15 @@ impl<'syntax> Returns<'syntax> {
         };
         let success = success
             .filter(|success| !matches!(success, SynType::Tuple(tuple) if tuple.elems.is_empty()));
-        let value = success.map(|success| ReturnValue {
-            borrowed: matches!(success, SynType::Reference(_)),
+        let value = success.map(|success| match success {
+            SynType::Reference(reference) => ReturnValue {
+                borrowed: true,
+                ty: reference.elem.as_ref(),
+            },
+            ty => ReturnValue {
+                borrowed: false,
+                ty,
+            },
         });
         let crossing = success.filter(|_| direct.is_none()).map(|success| {
             let item = type_ref::option_item(success)

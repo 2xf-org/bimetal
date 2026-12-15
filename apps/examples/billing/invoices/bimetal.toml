@@ -11,10 +11,10 @@ dependencies = ["../money", "../tax"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "306cfb54496ed5e5801b83e8fbe13ce8"
+source_fingerprint = "2c0f5903e56011c4ec99b79d285fe6d4"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "872e01f79cfedc91261ccd84d82a7223"
+output_fingerprint = "389c17e3eca09741173897c328c2b66a"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.
@@ -23,6 +23,7 @@ inputs = [
     "../../../packages/ir/src/disambiguate.rs",
     "../../../packages/ir/src/discovery.rs",
     "../../../packages/ir/src/hash.rs",
+    "../../../packages/ir/src/js_wire.js",
     "../../../packages/ir/src/lib.rs",
     "../../../packages/ir/src/manifest.rs",
     "../../../packages/ir/src/namespace.rs",
@@ -55,6 +56,7 @@ inputs = [
     "../../../packages/macros/src/types/validation.rs",
     "../../../packages/runtime/src/contract_type.rs",
     "../../../packages/runtime/src/convert.rs",
+    "../../../packages/runtime/src/convert/js_wire.rs",
     "../../../packages/runtime/src/convert/parameter.rs",
     "../../../packages/runtime/src/convert/wasm.rs",
     "../../../packages/runtime/src/lib.rs",
@@ -122,6 +124,7 @@ files = [
     "invoices/native/native_bg.wasm",
     "invoices/runtime.d.ts",
     "invoices/runtime.js",
+    "invoices/wire.js",
 ]
 
 # Packages that the generated code imports; package.json must list them in

@@ -28,6 +28,7 @@ use super::render;
 /// Arrow values.
 pub(crate) const RUNTIME_MODULE: &str = "runtime";
 pub(super) const ARROW_MODULE: &str = "arrow";
+pub(super) const WIRE_MODULE: &str = "wire";
 
 /// The stems of the modules that each namespace's directory holds besides
 /// `index`.
@@ -56,6 +57,34 @@ pub(crate) const NODE_ADDON: &str = "native.node";
 
 /// The Arrow adapters, which only the generated JavaScript imports.
 const ARROW_SOURCE: &str = include_str!("arrow.js");
+
+/// Wasm glue appended after [`bimetal_ir::JS_WIRE_CODEC`] in `wire.js`.
+const WASM_WIRE_BINDINGS: &str = "
+let wasmMemory = null;
+let reserveFn = null;
+let codec = null;
+
+export function bindWire(memory, reserve) {
+  wasmMemory = memory;
+  reserveFn = reserve;
+  codec = createWireCodec(
+    () => wasmMemory.buffer,
+    (len) => reserveFn(len) >>> 0,
+  );
+}
+
+export function decodeWire(ptr, len) {
+  return codec.decode(ptr >>> 0, len >>> 0);
+}
+
+export function encodeWire(value) {
+  return codec.encode(value);
+}
+
+export function finishThrownWire(rethrowId) {
+  return codec.finishThrown(rethrowId);
+}
+";
 
 const TYPESCRIPT_INDEX: &str = "export * from \"./models.js\";\nexport * from \"./api.js\";\n";
 
@@ -89,7 +118,16 @@ pub(crate) fn emit_modules(
     let mut staged = StagedHost::default();
     let package = PathBuf::from(directory);
     let (loader, declarations, close) = match native {
-        Native::Wasm => (WASM_LOADER.to_owned(), WASM_DECLARATIONS, WASM_CLOSE),
+        Native::Wasm => {
+            staged.write(
+                package.join(format!("{WIRE_MODULE}.js")),
+                module::generated_typescript(&format!(
+                    "{}{WASM_WIRE_BINDINGS}",
+                    bimetal_ir::JS_WIRE_CODEC
+                )),
+            )?;
+            (WASM_LOADER.to_owned(), WASM_DECLARATIONS, WASM_CLOSE)
+        }
         // The loader checks the addon's contract, as the Python package
         // checks its extension's.
         Native::Node { contract_hash } => (
@@ -304,9 +342,8 @@ mod tests {
     #[test]
     fn wasm_guard_rejects_direct_exports_after_abort_and_silences_host_callbacks() {
         assert!(
-            WASM_LOADER.contains(
-                "    if (nativeAborted !== undefined) {\n      if (isHostCallback) return 0;\n      throw nativeUnusable();\n    }"
-            ),
+            WASM_LOADER.contains("if (isHostCallback) return 0;\n    throw nativeUnusable();")
+                && WASM_LOADER.contains("if (nativeAborted !== undefined) return rejectAborted();"),
             "guardExport must return 0 only for host callbacks after an abort"
         );
     }

@@ -5,7 +5,7 @@ members = ["apps/cli", "packages/ir", "packages/macros", "packages/runtime"]
 exclude = ["apps/examples"]
 
 [workspace.package]
-version = "202612.15.0"
+version = "202612.15.1"
 edition = "2024"
 rust-version = "1.94"
 license = "BUSL-1.1"
@@ -17,23 +17,23 @@ categories = ["api-bindings", "development-tools::ffi", "wasm"]
 [workspace.dependencies]
 # The four crates release together, so each names the others at exactly the
 # workspace's version.
-bimetal = { path = "packages/runtime", version = "=202612.15.0" }
-bimetal-ir = { path = "packages/ir", version = "=202612.15.0" }
-bimetal-macros = { path = "packages/macros", version = "=202612.15.0" }
+bimetal = { path = "packages/runtime", version = "=202612.15.1" }
+bimetal-ir = { path = "packages/ir", version = "=202612.15.1" }
+bimetal-macros = { path = "packages/macros", version = "=202612.15.1" }
 
 anyhow = "1.0"
 # The arrow-rs crates share one version, which applications reach through
 # `bimetal::arrow` so that their Arrow types are the runtime's.
 arrow-array = { version = "60.1", default-features = false }
 arrow-buffer = { version = "60.1", default-features = false }
-arrow-ipc = { version = "60.1", default-features = false }
+arrow-data = { version = "60.1", default-features = false }
 arrow-schema = { version = "60.1", default-features = false }
 arrow-select = { version = "60.1", default-features = false }
 # The same crates in the older version that the `arrow-59` feature chooses, for
 # applications whose other dependencies, such as DataFusion 55, use it.
 arrow-array-59 = { package = "arrow-array", version = "59.2", default-features = false }
 arrow-buffer-59 = { package = "arrow-buffer", version = "59.2", default-features = false }
-arrow-ipc-59 = { package = "arrow-ipc", version = "59.2", default-features = false }
+arrow-data-59 = { package = "arrow-data", version = "59.2", default-features = false }
 arrow-schema-59 = { package = "arrow-schema", version = "59.2", default-features = false }
 arrow-select-59 = { package = "arrow-select", version = "59.2", default-features = false }
 alloy-primitives = { version = "1", default-features = false }
@@ -62,7 +62,6 @@ pyo3 = { version = "=0.29.3", features = ["abi3-py311"] }
 quote = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde-wasm-bindgen = "0.6.5"
 syn = { version = "3.0", features = ["full", "visit-mut"] }
 tempfile = "3.27"
 thiserror = "2.0"

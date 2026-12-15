@@ -16,6 +16,7 @@
 //! The wrappers name JavaScript's globals through `globalThis`, which no
 //! export can shadow.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use anyhow::Result;
@@ -324,16 +325,32 @@ fn emit_typescript_native_call(
     };
     let _ = writeln!(source, "{indent}{}();", context.runtime("checkNative"));
     for param in params {
+        let name = render::parameter_name(param);
+        let argument_label = typescript_names::argument_label(label, &name);
+        if let Some((signed, pointer_sized)) = exact_int64(&param.ty, context.contract)? {
+            let check = if signed { "checkI64" } else { "checkU64" };
+            let expected = match (signed, pointer_sized) {
+                (true, true) => ", \"isize\"",
+                (false, true) => ", \"usize\"",
+                (_, false) => "",
+            };
+            let _ = writeln!(
+                source,
+                "{indent}{name} = {}({name}, {}{expected});",
+                context.runtime(check),
+                literal::quoted(&argument_label)
+            );
+            continue;
+        }
         let Some(kind) = argument_kind(&param.ty, context.contract)? else {
             continue;
         };
-        let name = render::parameter_name(param);
         let _ = writeln!(
             source,
             "{indent}{}({name}, {}, {});",
             context.runtime("checkArgument"),
             literal::quoted(&kind),
-            literal::quoted(&typescript_names::argument_label(label, &name))
+            literal::quoted(&argument_label)
         );
     }
     // The sources of stream arguments that a failed call never started.
@@ -711,7 +728,7 @@ fn host_arguments(params: &[ParamDef], label: &str, context: &TypeScriptContext<
                 ),
                 TypeRef::Arrow { value } => format!(
                     "{}({name}, {})",
-                    context.arrow("arrowToIpc"),
+                    context.arrow("arrowToHost"),
                     literal::quoted(contract::arrow_spelling(*value).key)
                 ),
                 // Once `checkArgument` checked its outer type, the module reads such
@@ -784,7 +801,13 @@ fn host_object_argument(
                 .expect("a callback's signature ends with its return");
             let params = params
                 .iter()
-                .map(|param| render::spec_literal(&context.schema(param)))
+                .map(|param| {
+                    if returns_directly(param, context.contract) {
+                        "null".to_owned()
+                    } else {
+                        render::spec_literal(&context.schema(param))
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!(
@@ -820,8 +843,64 @@ fn wrapped_resources(value: &str, returns: &TypeRef, context: &TypeScriptContext
     }
 }
 
+/// Whether the wire decoder already returns `reference` as its final,
+/// deep-frozen JavaScript representation, requiring no `restoreHost` pass.
+fn returns_directly(reference: &TypeRef, contract: &Contract<'_>) -> bool {
+    fn check(
+        reference: &TypeRef,
+        contract: &Contract<'_>,
+        seen: &mut HashSet<DefinitionId>,
+    ) -> bool {
+        match reference {
+            TypeRef::Unit
+            | TypeRef::Bool
+            | TypeRef::Int { .. }
+            | TypeRef::Float { .. }
+            | TypeRef::String
+            | TypeRef::DateTime
+            | TypeRef::Date => true,
+            TypeRef::Option { item } | TypeRef::List { item } => check(item, contract, seen),
+            TypeRef::Map { value } => check(value, contract, seen),
+            TypeRef::Tuple { items } => items.iter().all(|item| check(item, contract, seen)),
+            TypeRef::Named { identity } => {
+                if !seen.insert(identity.clone()) {
+                    return true;
+                }
+                contract
+                    .type_definition(identity)
+                    .is_ok_and(|definition| match &definition.shape {
+                        TypeShape::StringEnum { .. } => true,
+                        TypeShape::Alias { target } => check(target, contract, seen),
+                        TypeShape::Struct { fields } => {
+                            fields.iter().all(|field| check(&field.ty, contract, seen))
+                        }
+                        TypeShape::TaggedEnum { variants, .. } => variants.iter().all(|variant| {
+                            variant
+                                .fields
+                                .iter()
+                                .all(|field| check(&field.ty, contract, seen))
+                        }),
+                        TypeShape::ExternalEnum { variants } => variants
+                            .iter()
+                            .all(|variant| variant.type_refs().all(|ty| check(ty, contract, seen))),
+                    })
+            }
+            TypeRef::Duration
+            | TypeRef::Json
+            | TypeRef::Bytes
+            | TypeRef::FixedBytes { .. }
+            | TypeRef::Buffer { .. }
+            | TypeRef::Arrow { .. }
+            | TypeRef::Resource { .. }
+            | TypeRef::Callback { .. } => false,
+        }
+    }
+
+    check(reference, contract, &mut HashSet::new())
+}
+
 /// Render the value that a wrapper returns from `call`, a native value of
-/// `returns`: restored by its schema, decoded from an Arrow IPC stream, or as
+/// `returns`: restored by its schema, decoded from Arrow wire buffers, or as
 /// it is.
 #[must_use]
 fn host_result(call: &str, returns: &TypeRef, context: &TypeScriptContext<'_>) -> String {
@@ -838,6 +917,9 @@ fn host_result(call: &str, returns: &TypeRef, context: &TypeScriptContext<'_>) -
             "(($native) => $native == null ? null : {})({call})",
             arrow_result("$native", *value, context)
         );
+    }
+    if returns_directly(returns, context.contract) {
+        return call.to_owned();
     }
     let spec = context.schema(returns);
     // wasm-bindgen returns an empty `Option` of bytes or a buffer as `undefined`.
@@ -863,16 +945,35 @@ fn host_result(call: &str, returns: &TypeRef, context: &TypeScriptContext<'_>) -
 }
 
 /// Render the Arrow value of `kind` that `native` holds: a stream that reads
-/// it, or the value that its IPC stream decodes to.
+/// it, or the value that its binary wire payload decodes to.
 fn arrow_result(native: &str, kind: ArrowKind, context: &TypeScriptContext<'_>) -> String {
     if kind == ArrowKind::Stream {
         return format!("{}({native})", context.arrow("arrowStreamFromHost"));
     }
     format!(
         "{}({native}, {})",
-        context.arrow("arrowFromIpc"),
+        context.arrow("arrowFromHost"),
         literal::quoted(contract::arrow_spelling(kind).key)
     )
+}
+
+/// Return `Some((signed, pointer_sized))` when `reference` is a non-optional
+/// 64-bit integer (including through type aliases), so the wrapper validates
+/// and normalizes safe integer numbers into `BigInt` before calling the native
+/// export.
+fn exact_int64(reference: &TypeRef, contract: &Contract<'_>) -> Result<Option<(bool, bool)>> {
+    match reference {
+        TypeRef::Int {
+            bits: 64,
+            signed,
+            pointer_sized,
+        } => Ok(Some((*signed, *pointer_sized))),
+        TypeRef::Named { identity } => match &contract.type_definition(identity)?.shape {
+            TypeShape::Alias { target } => exact_int64(target, contract),
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// Return the kind of value that the runtime's `checkArgument` requires of an
@@ -970,10 +1071,10 @@ mod tests {
 
         assert!(module.javascript.starts_with(concat!(
             "import { checkNative as $checkNative, native as $native } from \"./runtime.js\";\n",
-            "import { arrowFromIpc as $arrowFromIpc, arrowToIpc as $arrowToIpc } from \"./arrow.js\";\n",
+            "import { arrowFromHost as $arrowFromHost, arrowToHost as $arrowToHost } from \"./arrow.js\";\n",
         )));
         assert!(module.javascript.contains(
-            "return $arrowFromIpc($native[\"native_summarize\"]($arrowToIpc(table, \"table\")), \"recordBatch\");"
+            "return $arrowFromHost($native[\"native_summarize\"]($arrowToHost(table, \"table\")), \"recordBatch\");"
         ));
         assert!(
             module
@@ -1070,7 +1171,7 @@ mod tests {
             "Load a value.\n\n# Arguments\n\n- `package` - The package to load from.".to_owned(),
         );
         load.returns = TypeRef::Map {
-            value: Box::new(TypeRef::String),
+            value: Box::new(TypeRef::Duration),
         };
         manifest.functions.push(load);
         manifest.resources[0].factories[0].params = vec![string("value"), string("default")];
@@ -1080,7 +1181,7 @@ mod tests {
         assert!(
             module
                 .javascript
-                .contains("\nconst $spec0 = [\"map\", null];\n")
+                .contains("\nconst $spec0 = [\"map\", [\"duration\"]];\n")
         );
         assert!(module.javascript.contains(concat!(
             "export function load(package_, native, prepareHost, error) {\n",
@@ -1143,6 +1244,7 @@ mod tests {
                     target: TypeRef::Int {
                         signed: false,
                         bits: 8,
+                        pointer_sized: false,
                     },
                 },
             ),
@@ -1158,6 +1260,7 @@ mod tests {
                         TypeRef::Int {
                             signed: true,
                             bits: 64,
+                            pointer_sized: false,
                         },
                     ),
                     fixtures::typed_param(
@@ -1199,7 +1302,7 @@ mod tests {
         assert!(module.javascript.contains(concat!(
             "  record(total, note, samples, checksum, at, priority, score, tags, when, extra) {\n",
             "    $checkNative();\n",
-            "    $checkArgument(total, \"bigint\", \"Recorder.record(): argument `total`\");\n",
+            "    total = $checkI64(total, \"Recorder.record(): argument `total`\");\n",
             "    $checkArgument(note, \"string?\", \"Recorder.record(): argument `note`\");\n",
             "    $checkArgument(samples, \"float32\", \"Recorder.record(): argument `samples`\");\n",
             "    $checkArgument(checksum, \"uint8\", \"Recorder.record(): argument `checksum`\");\n",
@@ -1224,6 +1327,7 @@ mod tests {
                 value: Box::new(TypeRef::Int {
                     bits: 32,
                     signed: false,
+                    pointer_sized: false,
                 }),
             },
             value: serde_json::json!({ "__proto__": 1 }),

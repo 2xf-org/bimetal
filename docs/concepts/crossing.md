@@ -29,12 +29,12 @@ Arrow arrays, batches, tables and schemas cross as Arrow, and this is where the 
 | Host | Into Rust | Out of Rust | How |
 | --- | --- | --- | --- |
 | Python | No copy | No copy | The Arrow PyCapsule interface, around the C Data Interface |
-| Wasm | A stream and one copy | A stream and one copy | An Arrow IPC stream |
-| Node.js addon | A stream and one copy | A stream and one copy | An Arrow IPC stream |
+| Wasm | Direct buffers and one copy | Direct buffers and one copy | Direct binary column buffers |
+| Node.js addon | Direct buffers and one copy | Direct buffers and one copy | Direct binary column buffers |
 
-A [`RecordBatchStream`](../guides/arrow.md#streams) crosses one batch at a time, each batch as one of these values: without a copy in Python, and as an IPC stream with one copy in JavaScript.
+A [`RecordBatchStream`](../guides/arrow.md#streams) crosses one batch at a time, each batch as one of these values: without a copy in Python, and as direct binary column buffers with one copy in JavaScript.
 
-JavaScript can't share here. It can't keep a view into Wasm memory, since growing it detaches views, and apache-arrow has no C Data Interface for the addon. [Arrow](../guides/arrow.md) has the details. On a laptop, passing a batch of two fixed-width columns in and out took about 5 µs in Python, from 1,000 to 4,000,000 rows, and about 2 ms in JavaScript at a million rows, which grows with the batch.
+JavaScript can't share here. It can't keep a view into Wasm memory, since growing it detaches views, and apache-arrow has no C Data Interface for the addon. [Arrow](../guides/arrow.md) has the details. On a laptop, passing a batch of two fixed-width columns in and out took about 5 µs in Python, from 1,000 to 4,000,000 rows, while in JavaScript the time grows with the batch because each direction copies the column buffers.
 
 ## Counting copies
 

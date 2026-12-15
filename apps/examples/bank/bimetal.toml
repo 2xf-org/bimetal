@@ -18,10 +18,10 @@ backend = "node"                  # a native Node.js addon; "wasm" by default
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "9902ab64af93412b4d951e49a60b1aa7"
+source_fingerprint = "bfbb399aa233cbcdb9316ee8f48bef85"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "03c3f6359946fae102bb8074c93acb5e"
+output_fingerprint = "56233dbc7945367814d6ef5e3ee8b66c"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.
@@ -30,6 +30,7 @@ inputs = [
     "../../../packages/ir/src/disambiguate.rs",
     "../../../packages/ir/src/discovery.rs",
     "../../../packages/ir/src/hash.rs",
+    "../../../packages/ir/src/js_wire.js",
     "../../../packages/ir/src/lib.rs",
     "../../../packages/ir/src/manifest.rs",
     "../../../packages/ir/src/namespace.rs",

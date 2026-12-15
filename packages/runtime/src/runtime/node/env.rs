@@ -8,13 +8,12 @@
 //! has released.
 
 use std::array;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void};
-use std::fmt::Write as _;
+use std::ffi::{c_char, c_void};
 use std::marker::PhantomData;
 use std::sync::OnceLock;
-use std::{mem, ptr};
+use std::{mem, ptr, slice};
 
 use bimetal_ir::typescript_names;
 use napi_sys as sys;
@@ -22,6 +21,7 @@ use napi_sys as sys;
 use super::courier::Station;
 use super::error::Error;
 use super::value::{Element, Value};
+use crate::convert::js_wire::WireError;
 use crate::runtime::executor;
 
 /// Call the Node-API function `$function` with the environment `$env`, an
@@ -116,36 +116,51 @@ pub struct Env<'env> {
     scope: PhantomData<&'env ()>,
 }
 
+/// Size in bytes of the fixed shared wire `ArrayBuffer`.
+const INITIAL_WIRE_CAPACITY: usize = 65_536;
+
+/// Persistent `ArrayBuffer` backing store kept alive by a `napi_ref` in [`State`].
+#[derive(Clone, Copy)]
+struct WireBuffer {
+    reference: sys::napi_ref,
+    data: *mut u8,
+    capacity: usize,
+}
+
+/// Restores [`State::wire_busy`] when a wire crossing returns or unwinds.
+struct WireBusyGuard<'state> {
+    busy: &'state Cell<bool>,
+    previous: bool,
+}
+
+impl<'state> WireBusyGuard<'state> {
+    fn enter(busy: &'state Cell<bool>) -> Self {
+        let previous = busy.replace(true);
+        Self { busy, previous }
+    }
+}
+
+impl Drop for WireBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.busy.set(self.previous);
+    }
+}
+
 /// The values that conversions use in every call, which one environment
 /// keeps from its module initializer on, and each class's constructor.
 pub(crate) struct State {
-    /// `Map`, `Map.prototype.set`, and `Symbol`.
-    map: sys::napi_ref,
-    map_set: sys::napi_ref,
-    symbol: sys::napi_ref,
-    /// The functions that make a frozen array of their arguments, and a
-    /// frozen object of their arguments taken as keys and values in turn.
-    array_of: sys::napi_ref,
-    map_of: sys::napi_ref,
-    /// For each list of keys, the function that makes a frozen object with
-    /// those keys, in order, from as many arguments, compiled at its first use.
-    objects: RefCell<HashMap<Box<[&'static str]>, sys::napi_ref>>,
+    /// Compiled `js_wire.js` codec entrypoints (`encode`, `decode`, `finishThrown`).
+    wire_encode: sys::napi_ref,
+    wire_decode: sys::napi_ref,
+    wire_finish_thrown: sys::napi_ref,
+    /// Fixed 64 KiB shared `ArrayBuffer` used for non-reentrant binary wire crossings.
+    wire_buffer: WireBuffer,
+    /// Whether the shared `wire_buffer` is currently in use on the JS stack.
+    wire_busy: Cell<bool>,
     /// The constructor of each class, keyed by its static descriptor address.
     pub(super) classes: HashMap<usize, sys::napi_ref>,
     /// The thread-safe function that carries jobs from other threads here.
     pub(super) station: Station,
-}
-
-impl State {
-    /// Return whether `value` is a `Map`.
-    pub(crate) fn is_map<'env>(&self, env: Env<'env>, value: Value<'env>) -> Result<bool, Error> {
-        value.instance_of(env.reference(self.map)?)
-    }
-
-    /// Return `Symbol.iterator`.
-    pub(crate) fn iterator_symbol<'env>(&self, env: Env<'env>) -> Result<Value<'env>, Error> {
-        env.reference(self.symbol)?.named(c"iterator")
-    }
 }
 
 /// A function that Node.js calls through Bimetal: an exported function, or a
@@ -472,10 +487,6 @@ impl<'env> Env<'env> {
         napi!(self, napi_get_null() -> value)
     }
 
-    pub(crate) fn global(self) -> Result<Value<'env>, Error> {
-        napi!(self, napi_get_global() -> value)
-    }
-
     /// Return a JavaScript boolean.
     ///
     /// # Errors
@@ -512,84 +523,152 @@ impl<'env> Env<'env> {
         napi!(self, napi_create_bigint_uint64(value) -> value)
     }
 
-    /// Return the bigint with this sign and these 64-bit words, the least
-    /// significant first.
-    pub(crate) fn bigint_words(self, negative: bool, words: &[u64]) -> Result<Value<'env>, Error> {
-        napi!(
-            self,
-            napi_create_bigint_words(c_int::from(negative), words.len(), words.as_ptr()) -> value
-        )
-    }
-
     /// Return a new plain object.
     pub(crate) fn object(self) -> Result<Value<'env>, Error> {
         napi!(self, napi_create_object() -> value)
-    }
-
-    pub(crate) fn array(self) -> Result<Value<'env>, Error> {
-        napi!(self, napi_create_array() -> value)
     }
 
     pub(crate) fn array_with_length(self, length: usize) -> Result<Value<'env>, Error> {
         napi!(self, napi_create_array_with_length(length) -> value)
     }
 
-    /// Return a new `Map`, and its `set` method.
-    pub(crate) fn map(self) -> Result<(Value<'env>, Value<'env>), Error> {
+    /// Decode an outbound binary wire payload in JavaScript, reusing the
+    /// environment's fixed 64 KiB shared `ArrayBuffer` when idle and large
+    /// enough, or passing a one-shot `Uint8Array` when nested or oversized.
+    pub(crate) fn wire_decode(self, bytes: &[u8]) -> Result<Value<'env>, Error> {
         let state = self.state()?;
-        let map = self.reference(state.map)?.construct([])?;
-        Ok((map, self.reference(state.map_set)?))
+        if state.wire_busy.get() || bytes.len() > state.wire_buffer.capacity {
+            let array = self.typed_array(bytes)?;
+            return self
+                .reference(state.wire_decode)?
+                .call(self.undefined(), [array]);
+        }
+        let _busy = WireBusyGuard::enter(&state.wire_busy);
+        if !bytes.is_empty() {
+            // SAFETY: `wire_buffer.data` is backed by the fixed `ArrayBuffer`
+            // kept by `wire_buffer.reference`, `bytes.len() <= capacity`, and
+            // `wire_busy` prevents nested calls from writing into it.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), state.wire_buffer.data, bytes.len());
+            }
+        }
+        let length = u32::try_from(bytes.len())
+            .map_err(|_| Error::Message("wire payload exceeds 4 GiB".to_owned()))?;
+        self.reference(state.wire_decode)?
+            .call(self.undefined(), [self.uint32(length)?])
     }
 
-    /// Return the function that makes a frozen array of its arguments.
-    pub(crate) fn array_of(self) -> Result<Value<'env>, Error> {
-        self.reference(self.state()?.array_of)
-    }
-
-    /// Return the function that makes a frozen object of its arguments, taken
-    /// as keys and values in turn. `Object.fromEntries` defines an own
-    /// property for every key, also `__proto__`, which assigning would treat
-    /// as the prototype.
-    pub(crate) fn map_of(self) -> Result<Value<'env>, Error> {
-        self.reference(self.state()?.map_of)
-    }
-
-    /// Return the function that makes a frozen object with `keys`, in order,
-    /// from as many arguments. A literal of fixed keys gives every object one
-    /// shape, which costs less than adding its properties one at a time.
-    pub(crate) fn object_of(self, keys: &[&'static str]) -> Result<Value<'env>, Error> {
+    /// Encode a JavaScript value into the shared binary wire buffer (or a
+    /// temporary `Uint8Array` on overflow or re-entrancy) and run `read` on
+    /// the resulting byte slice without copying.
+    pub(crate) fn wire_encode_and_read<R>(
+        self,
+        value: Value<'env>,
+        read: impl FnOnce(&[u8]) -> Result<R, WireError>,
+    ) -> Result<R, Error> {
         let state = self.state()?;
-        if let Some(&function) = state.objects.borrow().get(keys) {
-            return self.reference(function);
+        let _busy = WireBusyGuard::enter(&state.wire_busy);
+        let result = self
+            .reference(state.wire_encode)?
+            .call(self.undefined(), [value])?;
+        if let Some(length) = result.try_u32()? {
+            let buffer = state.wire_buffer;
+            let length = length as usize;
+            if length > buffer.capacity {
+                return Err(Error::Message(
+                    "wire encoder returned length beyond buffer capacity".to_owned(),
+                ));
+            }
+            // SAFETY: `buffer.data` is backed by the fixed `ArrayBuffer` kept
+            // by `buffer.reference`, `wire_busy` prevented nested writes into
+            // it, and `read` is pure Rust deserialization.
+            let bytes = unsafe { slice::from_raw_parts(buffer.data, length) };
+            return read(bytes).map_err(Error::from);
         }
-        let mut source = String::from("(function (");
-        for index in 0..keys.len() {
-            let _ = write!(source, "{}value{index}", if index == 0 { "" } else { ", " });
-        }
-        source.push_str(") { return Object.freeze({");
-        for (index, key) in keys.iter().enumerate() {
-            let quoted =
-                serde_json::to_string(key).map_err(|error| Error::Message(error.to_string()))?;
-            // A literal's `__proto__` key sets the prototype, and a computed
-            // one defines the property.
-            let key = if *key == "__proto__" {
-                format!("[{quoted}]")
-            } else {
-                quoted
+        let (payload, has_thrown) = if result.is_array()? {
+            (result.element(0)?, true)
+        } else {
+            (result, false)
+        };
+        let decoded = if let Some(length) = payload.try_u32()? {
+            let buffer = state.wire_buffer;
+            let length = length as usize;
+            if length > buffer.capacity {
+                if has_thrown {
+                    let _ = self.finish_thrown_wire(state, -1);
+                }
+                return Err(Error::Message(
+                    "wire encoder returned length beyond buffer capacity".to_owned(),
+                ));
+            }
+            // SAFETY: `buffer.data` is backed by the fixed `ArrayBuffer` kept
+            // by `buffer.reference`, `wire_busy` prevented nested writes into
+            // it, and `read` is pure Rust deserialization.
+            let bytes = unsafe { slice::from_raw_parts(buffer.data, length) };
+            read(bytes)
+        } else {
+            let Some((kind, length, data)) = payload.typed_array()? else {
+                if has_thrown {
+                    let _ = self.finish_thrown_wire(state, -1);
+                }
+                return Err(Error::Message(
+                    "wire encoder returned an unexpected result".to_owned(),
+                ));
             };
-            let _ = write!(
-                source,
-                "{}{key}: value{index}",
-                if index == 0 { " " } else { ", " }
-            );
+            if kind != u8::TYPE {
+                if has_thrown {
+                    let _ = self.finish_thrown_wire(state, -1);
+                }
+                return Err(Error::Message(
+                    "wire encoder returned a non-byte typed array".to_owned(),
+                ));
+            }
+            // SAFETY: `payload` is a live `Uint8Array` handle in this scope,
+            // and `read` runs no JavaScript that could detach its buffer.
+            let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), length) };
+            read(bytes)
+        };
+        match decoded {
+            Ok(value) => {
+                if has_thrown {
+                    self.finish_thrown_wire(state, -1)?;
+                }
+                Ok(value)
+            }
+            Err(WireError::Thrown(id)) => {
+                let rethrow_id = i32::try_from(id).unwrap_or(-1);
+                let thrown = self.finish_thrown_wire(state, rethrow_id)?;
+                let _ = napi!(self, napi_throw(thrown.raw));
+                Err(Error::Pending)
+            }
+            Err(WireError::Message(message)) => {
+                if has_thrown {
+                    let _ = self.finish_thrown_wire(state, -1);
+                }
+                Err(Error::Message(message))
+            }
         }
-        source.push_str(" }); })");
-        let function = self.compile(&source)?;
-        state
-            .objects
-            .borrow_mut()
-            .insert(keys.into(), self.keep(function)?);
-        Ok(function)
+    }
+
+    fn finish_thrown_wire(self, state: &State, rethrow_id: i32) -> Result<Value<'env>, Error> {
+        self.reference(state.wire_finish_thrown)?
+            .call(self.undefined(), [self.int32(rethrow_id)?])
+    }
+
+    fn create_wire_buffer(self, capacity: usize) -> Result<(Value<'env>, WireBuffer), Error> {
+        let mut data = ptr::null_mut();
+        let mut raw = ptr::null_mut();
+        napi!(self, napi_create_arraybuffer(capacity, &mut data, &mut raw))?;
+        let value = self.value(raw);
+        let reference = self.keep(value)?;
+        Ok((
+            value,
+            WireBuffer {
+                reference,
+                data: data.cast::<u8>(),
+                capacity,
+            },
+        ))
     }
 
     /// Compile the script `source`, which this module writes, and return its
@@ -632,48 +711,45 @@ impl<'env> Env<'env> {
     }
 
     /// Start the state of this environment, which holds `classes`, with the
-    /// values that conversions use.
+    /// compiled binary wire codec and its fixed 64 KiB shared `ArrayBuffer`.
     pub(super) fn start(self, classes: HashMap<usize, sys::napi_ref>) -> Result<(), Error> {
-        let mut kept: Vec<sys::napi_ref> = Vec::with_capacity(5);
+        let mut kept: Vec<sys::napi_ref> = Vec::with_capacity(4);
         let init = (|| {
-            let global = self.global()?;
-            let map = global.named(c"Map")?;
-            let map_set = map.named(c"prototype")?.named(c"set")?;
-            let symbol = global.named(c"Symbol")?;
-            let array_of =
-                self.compile("(function (...values) { return Object.freeze(values); })")?;
-            let map_of = self.compile(
-                "(function (...entries) {\n\
-                 \x20 const object = {};\n\
-                 \x20 for (let index = 0; index < entries.length; index += 2) {\n\
-                 \x20   const key = entries[index];\n\
-                 \x20   if (key === \"__proto__\") {\n\
-                 \x20     Object.defineProperty(object, key, { value: entries[index + 1], writable: true, enumerable: true, configurable: true });\n\
-                 \x20   } else {\n\
-                 \x20     object[key] = entries[index + 1];\n\
-                 \x20   }\n\
-                 \x20 }\n\
-                 \x20 return Object.freeze(object);\n\
-                 })",
-            )?;
+            let (array_buffer, wire_buffer) = self.create_wire_buffer(INITIAL_WIRE_CAPACITY)?;
+            kept.push(wire_buffer.reference);
+            let script = format!(
+                "(function (sharedBuffer) {{\n{}\n\
+                 const codec = createWireCodec(() => sharedBuffer, null);\n\
+                 return {{\n\
+                   decode(arg) {{\n\
+                     return typeof arg === \"number\" ? codec.decode(0, arg) : codec.decode(arg);\n\
+                   }},\n\
+                   encode: codec.encode,\n\
+                   finishThrown: codec.finishThrown,\n\
+                 }};\n\
+                 }})",
+                bimetal_ir::JS_WIRE_CODEC
+            );
+            let factory = self.compile(&script)?;
+            let wire = factory.call(self.undefined(), [array_buffer])?;
+            let wire_encode = wire.named(c"encode")?;
+            let wire_decode = wire.named(c"decode")?;
+            let wire_finish_thrown = wire.named(c"finishThrown")?;
             let mut keep = |value: Value<'env>| -> Result<sys::napi_ref, Error> {
                 let reference = self.keep(value)?;
                 kept.push(reference);
                 Ok(reference)
             };
-            let map = keep(map)?;
-            let map_set = keep(map_set)?;
-            let symbol = keep(symbol)?;
-            let array_of = keep(array_of)?;
-            let map_of = keep(map_of)?;
+            let wire_encode = keep(wire_encode)?;
+            let wire_decode = keep(wire_decode)?;
+            let wire_finish_thrown = keep(wire_finish_thrown)?;
             let station = Station::start(self)?;
             Ok(State {
-                map,
-                map_set,
-                symbol,
-                array_of,
-                map_of,
-                objects: RefCell::default(),
+                wire_encode,
+                wire_decode,
+                wire_finish_thrown,
+                wire_buffer,
+                wire_busy: Cell::new(false),
                 classes: HashMap::new(),
                 station,
             })
@@ -741,14 +817,10 @@ unsafe extern "C" fn drop_state(env: sys::napi_env, data: *mut c_void, _hint: *m
 unsafe fn release_state(env: sys::napi_env, state: State) {
     // SAFETY: every reference below belongs to `env` and is deleted once.
     unsafe {
-        sys::napi_delete_reference(env, state.map);
-        sys::napi_delete_reference(env, state.map_set);
-        sys::napi_delete_reference(env, state.symbol);
-        sys::napi_delete_reference(env, state.array_of);
-        sys::napi_delete_reference(env, state.map_of);
-        for reference in state.objects.into_inner().into_values() {
-            sys::napi_delete_reference(env, reference);
-        }
+        sys::napi_delete_reference(env, state.wire_encode);
+        sys::napi_delete_reference(env, state.wire_decode);
+        sys::napi_delete_reference(env, state.wire_finish_thrown);
+        sys::napi_delete_reference(env, state.wire_buffer.reference);
         for constructor in state.classes.into_values() {
             sys::napi_delete_reference(env, constructor);
         }

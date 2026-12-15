@@ -37,6 +37,8 @@ test("defaults", () => {
 test("pointer-sized integers are bigints", () => {
   assert.equal(doubleSize(21n), 42n);
   assert.throws(() => doubleSize(-1n), TypeError);
+  assert.throws(() => doubleSize(-1 as never), /invalid type: floating point `-1\.0`, expected usize/);
+  assert.throws(() => doubleSize(Infinity as never), /invalid type: floating point `inf`, expected usize/);
 });
 
 test("getter and setter", () => {

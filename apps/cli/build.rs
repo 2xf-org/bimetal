@@ -36,6 +36,14 @@ fn main() {
             .replace("\r\n", "\n");
         records.extend(relative.bytes().chain([0]).chain(source.bytes()).chain([0]));
     }
+    let wire = bimetal_ir::JS_WIRE_CODEC.replace("\r\n", "\n");
+    records.extend(
+        b"js_wire.js\0"
+            .iter()
+            .copied()
+            .chain(wire.bytes())
+            .chain([0]),
+    );
     println!(
         "cargo:rustc-env=BIMETAL_GENERATOR_FINGERPRINT={:016x}",
         hash::fnv1a(&records)

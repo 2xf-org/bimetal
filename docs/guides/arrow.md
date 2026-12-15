@@ -3,7 +3,7 @@
 Apache Arrow values cross as Arrow values on every host. In Python, nothing is copied. Enable the `arrow` feature of `bimetal`:
 
 ```toml
-bimetal = { version = "=202612.15.0", features = ["arrow"] }
+bimetal = { version = "=202612.15.1", features = ["arrow"] }
 ```
 
 Then annotate a top-level parameter with `arrow`, or the export with `returns(arrow)`:
@@ -169,7 +169,7 @@ assert.equal(await sumColumn(RecordBatchReader.from(tableToIPC(table)), "price")
 
 JavaScript makes a source's batches asynchronously, and a synchronous call on its thread could never wait for them, so only an async export takes a stream there. `bimetal build` refuses a synchronous one when the contract has a TypeScript package, and Rust code that blocks to read such a stream gets an `Err` instead of waiting. An iterable without a `schema`, such as an array of batches, gives its first batch's, which the wrapper reads before the call, so an empty one throws a `TypeError`. Each batch takes the source's schema, whose metadata a table's batches lack. If the call fails before Rust reads the stream, the wrapper closes the source.
 
-A failure rejects that `next()` and every later one with an `Error`, whose message is the same as in Python but without arrow-rs's prefix, such as `missing_column: the batch has no such column`. A source that throws gives Rust an `Err` with its message. Each batch crosses as an IPC stream of its own, with the copies of other Arrow values. A source that waits for Rust's next request doesn't keep Node.js running.
+A failure rejects that `next()` and every later one with an `Error`, whose message is the same as in Python but without arrow-rs's prefix, such as `missing_column: the batch has no such column`. A source that throws gives Rust an `Err` with its message. Each batch crosses as direct binary column buffers, with the copies of other Arrow values. A source that waits for Rust's next request doesn't keep Node.js running.
 
 ## Choosing a version of arrow-rs
 
@@ -185,6 +185,6 @@ The project must depend on `pyarrow>=16`, the first release that allows NumPy 2,
 
 ## In TypeScript
 
-Values cross as an Arrow IPC stream, on both backends: the stream, and one copy into Rust's memory, each way. A chunked `Vector` is joined into one array. apache-arrow 21 can't read `ListView` or `RunEndEncoded` columns.
+Values cross as direct binary column buffers, on both backends: packed directly from or into apache-arrow's column buffers, with one copy into Rust's memory each way. A chunked `Vector` is joined into one array. apache-arrow 21 can't read `ListView` or `RunEndEncoded` columns.
 
 The npm package must list `apache-arrow` in `peerDependencies`, which `bimetal build` checks, so that it shares your application's copy: the apache-arrow classes recognize only their own instances. A value from another copy throws a `TypeError` that says so. Two copies usually come from a package linked with a `file:` dependency, which loads apache-arrow from its own `node_modules`, or from a bundler that doesn't deduplicate it. TypeScript checks the declarations of apache-arrow's `flatbuffers` dependency, which need TypeScript 5.7 or newer, unless `skipLibCheck` is on.

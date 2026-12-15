@@ -9,12 +9,14 @@
 
 use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::mem;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PySet, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PySet, PyString, PyType};
 use pyo3::{ffi, intern};
 
 use crate::ContractType;
@@ -374,13 +376,159 @@ fn variant_class<'py>(
         .map_err(PyErr::from)
 }
 
+/// Cached C descriptor getter for an attribute found in a type's MRO.
+#[derive(Debug)]
+pub(crate) struct SlotGetter {
+    descriptor: Py<PyAny>,
+    get: ffi::descrgetfunc,
+}
+
+impl SlotGetter {
+    /// Look up `name` in `class.__mro__` and extract its `tp_descr_get` slot.
+    pub(crate) fn require(class: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<Self> {
+        let descriptor = find_descriptor(class, name)?.ok_or_else(|| {
+            PyRuntimeError::new_err(format!("type lacks a descriptor for `{name}`"))
+        })?;
+        // SAFETY: `descriptor` is a live Python object under the GIL.
+        let slot = unsafe {
+            let descriptor_type = ffi::Py_TYPE(descriptor.as_ptr());
+            ffi::PyType_GetSlot(descriptor_type, ffi::Py_tp_descr_get)
+        };
+        if slot.is_null() {
+            return Err(PyRuntimeError::new_err(format!(
+                "descriptor for `{name}` has no C getter slot"
+            )));
+        }
+        // SAFETY: `PyType_GetSlot` for `Py_tp_descr_get` returns a
+        // `descrgetfunc` pointer when non-null.
+        let get: ffi::descrgetfunc = unsafe { mem::transmute(slot) };
+        Ok(Self {
+            descriptor: descriptor.unbind(),
+            get,
+        })
+    }
+
+    /// Invoke the cached descriptor getter on `instance` of `class`.
+    #[inline]
+    pub(crate) fn get<'py>(
+        &self,
+        py: Python<'py>,
+        instance: *mut ffi::PyObject,
+        class: *mut ffi::PyObject,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // SAFETY: the caller holds the GIL and `instance` is an exact instance
+        // of `class`, matching the type from which this descriptor was fetched.
+        let result = unsafe { (self.get)(self.descriptor.as_ptr(), instance, class) };
+        // SAFETY: `tp_descr_get` returns a new reference or null with an error.
+        unsafe { Bound::from_owned_ptr_or_err(py, result) }
+    }
+
+    /// Read a small non-negative integer attribute without creating a `Bound`.
+    #[inline]
+    pub(crate) fn get_u32(
+        &self,
+        py: Python<'_>,
+        instance: *mut ffi::PyObject,
+        class: *mut ffi::PyObject,
+    ) -> PyResult<u32> {
+        // SAFETY: the caller holds the GIL and `instance` is an exact instance
+        // of `class`.
+        let object = unsafe { (self.get)(self.descriptor.as_ptr(), instance, class) };
+        if object.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        // SAFETY: `object` is an owned reference; `PyLong_AsLong` borrows it
+        // and we release it unconditionally.
+        let value = unsafe {
+            let number = ffi::PyLong_AsLong(object);
+            ffi::Py_DecRef(object);
+            number
+        };
+        if value < 0 {
+            if PyErr::occurred(py) {
+                return Err(PyErr::fetch(py));
+            }
+            return Err(PyValueError::new_err("the date or time is out of range"));
+        }
+        u32::try_from(value).map_err(|_| PyValueError::new_err("the date or time is out of range"))
+    }
+}
+
+/// Cached C descriptor setter for an attribute found in a type's MRO.
+#[derive(Debug)]
+struct SlotSetter {
+    descriptor: Py<PyAny>,
+    set: ffi::descrsetfunc,
+}
+
+impl SlotSetter {
+    /// Look up `name` in `class.__mro__` and extract its `tp_descr_set` slot.
+    fn require(class: &Bound<'_, PyType>, name: &Bound<'_, PyString>) -> PyResult<Self> {
+        let descriptor = find_descriptor(class, name)?.ok_or_else(|| {
+            PyRuntimeError::new_err(format!("type lacks a descriptor for `{name}`"))
+        })?;
+        // SAFETY: `descriptor` is a live Python object under the GIL.
+        let slot = unsafe {
+            let descriptor_type = ffi::Py_TYPE(descriptor.as_ptr());
+            ffi::PyType_GetSlot(descriptor_type, ffi::Py_tp_descr_set)
+        };
+        if slot.is_null() {
+            return Err(PyRuntimeError::new_err(format!(
+                "descriptor for `{name}` has no C setter slot"
+            )));
+        }
+        // SAFETY: `PyType_GetSlot` for `Py_tp_descr_set` returns a
+        // `descrsetfunc` pointer when non-null.
+        let set: ffi::descrsetfunc = unsafe { mem::transmute(slot) };
+        Ok(Self {
+            descriptor: descriptor.unbind(),
+            set,
+        })
+    }
+
+    /// Invoke the cached `tp_descr_set` function pointer on `instance`.
+    #[inline]
+    fn set(&self, instance: &Bound<'_, PyAny>, value: *mut ffi::PyObject) -> PyResult<()> {
+        // SAFETY: `instance` is a freshly allocated instance of the class from
+        // which this setter was resolved; `value` is a live Python object under
+        // the GIL, which `tp_descr_set` borrows and increments.
+        let status = unsafe { (self.set)(self.descriptor.as_ptr(), instance.as_ptr(), value) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(PyErr::fetch(instance.py()))
+        }
+    }
+}
+
+/// Find the descriptor object for `name` by walking `class.__mro__`.
+fn find_descriptor<'py>(
+    class: &Bound<'py, PyType>,
+    name: &Bound<'py, PyString>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = class.py();
+    let mro = class.getattr(intern!(py, "__mro__"))?;
+    for base in mro.try_iter()? {
+        let base = base?;
+        let dict = base.getattr(intern!(py, "__dict__"))?;
+        if let Ok(descriptor) = dict.get_item(name) {
+            return Ok(Some(descriptor));
+        }
+    }
+    Ok(None)
+}
+
 /// How the extension makes an instance of one generated model class.
 #[derive(Debug)]
 pub(crate) struct ModelPlan {
     pub(crate) class: Py<PyType>,
-    /// Pre-built 1-tuple `(class,)` for `object.__new__`, avoiding a tuple
-    /// allocation per returned model instance.
-    class_arg: Py<PyTuple>,
+    /// Cached `tp_alloc` function pointer for allocating model instances.
+    alloc: ffi::allocfunc,
+    dict_getter: SlotGetter,
+    dict_setter: SlotSetter,
+    fields_set_setter: SlotSetter,
+    extra_setter: SlotSetter,
+    private_setter: SlotSetter,
     /// The class's fields, in its order.
     pub(crate) fields: Vec<FieldPlan>,
     /// Each field's attribute mapped to `None`, in the class's order: the
@@ -435,14 +583,53 @@ impl ModelPlan {
                 plan,
             });
         }
-        let class_arg = PyTuple::new(py, [class.as_any()])?.unbind();
+        // SAFETY: `class` is a live `PyType` under the GIL; `PyType_GetSlot`
+        // for `Py_tp_alloc` returns an `allocfunc` pointer when non-null.
+        let alloc = unsafe {
+            let slot = ffi::PyType_GetSlot(class.as_ptr().cast(), ffi::Py_tp_alloc);
+            if slot.is_null() {
+                return Err(PyRuntimeError::new_err("model class has no tp_alloc slot"));
+            }
+            mem::transmute::<*mut c_void, ffi::allocfunc>(slot)
+        };
+        let dict_name = intern!(py, "__dict__");
+        let dict_getter = SlotGetter::require(&class, dict_name)?;
+        let dict_setter = SlotSetter::require(&class, dict_name)?;
+        let fields_set_setter =
+            SlotSetter::require(&class, intern!(py, "__pydantic_fields_set__"))?;
+        let extra_setter = SlotSetter::require(&class, intern!(py, "__pydantic_extra__"))?;
+        let private_setter = SlotSetter::require(&class, intern!(py, "__pydantic_private__"))?;
         Ok(Self {
             class: class.unbind(),
-            class_arg,
+            alloc,
+            dict_getter,
+            dict_setter,
+            fields_set_setter,
+            extra_setter,
+            private_setter,
             fields: planned,
             every_field: PySet::new(py, blank.keys())?.unbind(),
             blank: blank.unbind(),
         })
+    }
+
+    /// Return whether `value` is an exact instance of this model class without
+    /// refcounting its type object.
+    #[inline]
+    pub(crate) fn is_exact(&self, value: &Bound<'_, PyAny>) -> bool {
+        // SAFETY: both `value` and `self.class` are live Python objects under the GIL.
+        unsafe { ffi::Py_TYPE(value.as_ptr()) == self.class.as_ptr().cast() }
+    }
+
+    /// Read the `__dict__` attribute of an exact instance of this model via its
+    /// cached descriptor getter.
+    #[inline]
+    pub(crate) fn instance_dict<'py>(
+        &self,
+        instance: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.dict_getter
+            .get(instance.py(), instance.as_ptr(), self.class.as_ptr())
     }
 
     /// Return a fresh copy of this model's pre-sized `__dict__`, ready for
@@ -488,31 +675,27 @@ impl ModelPlan {
                         (),
                         Some(options),
                     )?;
-                    dict.set_item(attribute, default)?;
+                    // SAFETY: `dict`, `attribute`, and `default` are live under the GIL.
+                    if unsafe {
+                        ffi::PyDict_SetItem(dict.as_ptr(), attribute.as_ptr(), default.as_ptr())
+                    } != 0
+                    {
+                        return Err(PyErr::fetch(py));
+                    }
                 }
             }
             set
         };
-        static OBJECT_NEW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-        let instance = OBJECT_NEW
-            .get_or_try_init(py, || {
-                py.import(intern!(py, "builtins"))?
-                    .getattr(intern!(py, "object"))?
-                    .getattr(intern!(py, "__new__"))
-                    .map(Bound::unbind)
-            })?
-            .bind(py)
-            .call(self.class_arg.bind(py), None)?;
-        let none = py.None();
-        let none = none.bind(py);
-        set_slot(&instance, intern!(py, "__dict__"), dict.as_any())?;
-        set_slot(
-            &instance,
-            intern!(py, "__pydantic_fields_set__"),
-            written.as_any(),
-        )?;
-        set_slot(&instance, intern!(py, "__pydantic_extra__"), none)?;
-        set_slot(&instance, intern!(py, "__pydantic_private__"), none)?;
+        // SAFETY: `self.alloc` is `self.class`'s `tp_alloc` slot and the GIL is held.
+        let pointer = unsafe { (self.alloc)(self.class.as_ptr().cast(), 0) };
+        // SAFETY: `tp_alloc` returns a new reference or null with an error set.
+        let instance = unsafe { Bound::from_owned_ptr_or_err(py, pointer)? };
+        // SAFETY: `Py_None()` returns a borrowed pointer to the singleton `None`.
+        let none = unsafe { ffi::Py_None() };
+        self.dict_setter.set(&instance, dict.as_ptr())?;
+        self.fields_set_setter.set(&instance, written.as_ptr())?;
+        self.extra_setter.set(&instance, none)?;
+        self.private_setter.set(&instance, none)?;
         Ok(instance)
     }
 
@@ -544,24 +727,6 @@ fn copy_set<'py>(set: &Bound<'py, PySet>) -> PyResult<Bound<'py, PySet>> {
     unsafe {
         Bound::from_owned_ptr_or_err(set.py(), ffi::PySet_New(set.as_ptr()))
             .map(|copy| copy.cast_into_unchecked())
-    }
-}
-
-/// Set an attribute as `object.__setattr__` does, past the frozen model's
-/// own `__setattr__`, which refuses every assignment.
-fn set_slot(
-    instance: &Bound<'_, PyAny>,
-    name: &Bound<'_, PyString>,
-    value: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    // SAFETY: the `Bound`s keep the three objects live and prove the interpreter
-    // lock is held; `PyObject_GenericSetAttr` only borrows them.
-    let status =
-        unsafe { ffi::PyObject_GenericSetAttr(instance.as_ptr(), name.as_ptr(), value.as_ptr()) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(PyErr::fetch(instance.py()))
     }
 }
 

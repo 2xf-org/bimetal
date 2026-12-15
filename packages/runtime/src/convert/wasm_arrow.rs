@@ -1,5 +1,5 @@
-//! Arrow values in the Wasm module, as the IPC streams of `arrow_ipc` in
-//! `Uint8Array`s.
+//! Arrow values in the Wasm module, as the binary metadata and aligned buffers
+//! of `arrow_wire` in arrays of `Uint8Array`s.
 //!
 //! A stream crosses as an object of closures, which JavaScript's garbage
 //! collector frees: a returned stream's `next` and `close`, and the feed of a
@@ -7,18 +7,19 @@
 
 use std::rc::Rc;
 
+use arrow_buffer::{Buffer, MutableBuffer};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::js_sys::{Function, Object, Reflect, Uint8Array};
+use wasm_bindgen_futures::js_sys::{Array, Function, Object, Reflect, Uint8Array};
 
-use super::arrow_ipc::{self, Encoded, Feed, NEXT, Outgoing};
+use super::arrow_wire::{self, Encoded, Feed, NEXT, Outgoing, WireParts};
 use super::wasm::{Parameter, argument_error, promise, runtime_error};
 use crate::arrow::{ArrowValue, Parts, RecordBatchStream};
 use crate::ir::ArrowKind;
 use crate::runtime::Resource;
 
-/// Decode an Arrow argument: an IPC stream in a `Uint8Array`, or, for a
-/// stream, the source that the generated JavaScript made.
+/// Decode an Arrow argument: a `[meta, ...buffers]` array of `Uint8Array`s, or,
+/// for a stream, the source that the generated JavaScript made.
 ///
 /// # Errors
 ///
@@ -29,35 +30,75 @@ pub fn arrow_from_host<T: ArrowValue>(value: JsValue, parameter: &Parameter) -> 
         let parts = Parts::Stream(stream_from_host(&value, parameter)?);
         return T::from_parts(parts).map_err(|error| runtime_error(&error));
     }
-    let stream = bytes(value, parameter)?;
-    arrow_ipc::decode(stream).map_err(|error| runtime_error(&error))
+    let parts = wire_parts_from_host(value, parameter)?;
+    arrow_wire::decode(parts).map_err(|error| runtime_error(&error))
 }
 
-/// Encode an Arrow value as an IPC stream in a `Uint8Array`, or a stream as
-/// the object that the generated JavaScript reads.
+/// Encode an Arrow value as a `[meta, ...buffers]` array of `Uint8Array`s, or
+/// a stream as the object that the generated JavaScript reads.
 ///
 /// # Errors
 ///
 /// Returns a JavaScript `Error` when the value cannot be encoded.
 pub fn arrow_to_host<T: ArrowValue>(value: T) -> Result<JsValue, JsValue> {
-    match arrow_ipc::encode(value).map_err(|error| runtime_error(&error))? {
-        Encoded::Batches(stream) => Ok(Uint8Array::from(stream.as_slice()).into()),
+    match arrow_wire::encode(value).map_err(|error| runtime_error(&error))? {
+        Encoded::Batches(parts) => Ok(wire_parts_to_host(&parts)),
         Encoded::Stream { outgoing, schema } => Ok(stream_to_host(outgoing, &schema)),
     }
 }
 
-/// Copy the bytes of a `Uint8Array` argument into Rust memory.
-fn bytes(value: JsValue, parameter: &Parameter) -> Result<Vec<u8>, JsValue> {
-    value
+/// Read `[meta, ...buffers]` from JavaScript, copying each column buffer once
+/// into 64-byte-aligned Arrow memory.
+fn wire_parts_from_host(value: JsValue, parameter: &Parameter) -> Result<WireParts, JsValue> {
+    let invalid = || argument_error(&parameter.javascript_message("must be an Arrow wire payload"));
+    let array = value.dyn_into::<Array>().map_err(|_| invalid())?;
+    let count = array.length();
+    if count == 0 {
+        return Err(invalid());
+    }
+    let meta = array
+        .get(0)
         .dyn_into::<Uint8Array>()
-        .map(|bytes| bytes.to_vec())
-        .map_err(|_| argument_error(&parameter.javascript_message("must be a Uint8Array")))
+        .map_err(|_| invalid())?
+        .to_vec();
+    let mut buffers = Vec::with_capacity((count - 1) as usize);
+    for index in 1..count {
+        let bytes = array
+            .get(index)
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| invalid())?;
+        buffers.push(copy_arrow_buffer(&bytes));
+    }
+    Ok(WireParts { meta, buffers })
+}
+
+/// Copy a JavaScript `Uint8Array` directly into a 64-byte-aligned Arrow buffer.
+fn copy_arrow_buffer(bytes: &Uint8Array) -> Buffer {
+    let length = bytes.byte_length() as usize;
+    if length == 0 {
+        return Buffer::from(MutableBuffer::new(0));
+    }
+    let mut buffer = MutableBuffer::from_len_zeroed(length);
+    bytes.copy_to(buffer.as_slice_mut());
+    Buffer::from(buffer)
+}
+
+/// Copy `[meta, ...buffers]` directly out of Wasm memory into fresh `Uint8Array`s.
+fn wire_parts_to_host(parts: &WireParts) -> JsValue {
+    let count = u32::try_from(1 + parts.buffers.len()).expect("buffer count fits u32");
+    let array = Array::new_with_length(count);
+    array.set(0, Uint8Array::from(parts.meta.as_slice()).into());
+    for (index, buffer) in parts.buffers.iter().enumerate() {
+        let slot = u32::try_from(index + 1).expect("buffer index fits u32");
+        array.set(slot, Uint8Array::from(buffer.as_slice()).into());
+    }
+    array.into()
 }
 
 /// Make the object through which JavaScript reads a returned stream: its
 /// `schema`, `next()`, which resolves with each batch or `null` at the end,
 /// and `close()`, which drops the stream once no read holds it.
-fn stream_to_host(outgoing: Outgoing, schema: &[u8]) -> JsValue {
+fn stream_to_host(outgoing: Outgoing, schema: &WireParts) -> JsValue {
     let outgoing = Resource::new(outgoing);
     let reading = outgoing.clone();
     let next = Closure::<dyn FnMut() -> JsValue>::new(move || {
@@ -65,7 +106,7 @@ fn stream_to_host(outgoing: Outgoing, schema: &[u8]) -> JsValue {
         promise(async move {
             let mut outgoing = held.map_err(|error| runtime_error(&error))?.await;
             match outgoing.next().await {
-                Ok(Some(batch)) => Ok(Uint8Array::from(batch.as_slice()).into()),
+                Ok(Some(batch)) => Ok(wire_parts_to_host(&batch)),
                 Ok(None) => Ok(JsValue::NULL),
                 Err(message) => Err(runtime_error(&message)),
             }
@@ -73,11 +114,18 @@ fn stream_to_host(outgoing: Outgoing, schema: &[u8]) -> JsValue {
     });
     let close = Closure::<dyn FnMut()>::new(move || outgoing.close());
     object(&[
-        ("schema", Uint8Array::from(schema).into()),
+        ("schema", wire_parts_to_host(schema)),
         ("next", next.into_js_value()),
         ("close", close.into_js_value()),
     ])
 }
+
+/// The argument of the feed's `write`, which only the generated JavaScript
+/// calls.
+const BATCH: Parameter = Parameter {
+    callable: "RecordBatchStream.write",
+    name: "batch",
+};
 
 /// Read a stream argument: give its `start` a feed, into which it writes each
 /// batch when Rust asks.
@@ -88,8 +136,8 @@ fn stream_from_host(value: &JsValue, parameter: &Parameter) -> Result<RecordBatc
         .ok()
         .and_then(|start| start.dyn_into::<Function>().ok())
         .ok_or_else(wrong_type)?;
-    let (feed, stream) =
-        Feed::new(bytes(schema, parameter)?).map_err(|error| runtime_error(&error))?;
+    let (feed, stream) = Feed::new(wire_parts_from_host(schema, parameter)?)
+        .map_err(|error| runtime_error(&error))?;
     let feed = Rc::new(feed);
     let asking = Rc::clone(&feed);
     let asked = Closure::<dyn FnMut() -> JsValue>::new(move || {
@@ -97,9 +145,17 @@ fn stream_from_host(value: &JsValue, parameter: &Parameter) -> Result<RecordBatc
         promise(async move { Ok(JsValue::from(asked.await)) })
     });
     let writing = Rc::clone(&feed);
-    let write = Closure::<dyn FnMut(Uint8Array)>::new(move |batch: Uint8Array| {
-        writing.write(batch.to_vec());
-    });
+    let write =
+        Closure::<dyn FnMut(JsValue)>::new(move |batch: JsValue| {
+            match wire_parts_from_host(batch, &BATCH) {
+                Ok(parts) => writing.write(parts),
+                Err(error) => writing.fail(
+                    error
+                        .as_string()
+                        .unwrap_or_else(|| "invalid Arrow batch payload".to_owned()),
+                ),
+            }
+        });
     let finishing = Rc::clone(&feed);
     let finish = Closure::<dyn FnMut()>::new(move || finishing.finish());
     let fail = Closure::<dyn FnMut(String)>::new(move |message| feed.fail(message));

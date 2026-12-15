@@ -120,6 +120,15 @@ pub(super) fn expand_application(input: ModuleInput) -> TokenStream2 {
             ::bimetal::convert::wasm::on_panic(listener);
         }
 
+        // Reserves linear memory for inbound binary wire encoding from JavaScript.
+        #[cfg(target_arch = "wasm32")]
+        #[::bimetal::__private::wasm_bindgen::prelude::wasm_bindgen(
+            wasm_bindgen = ::bimetal::__private::wasm_bindgen
+        )]
+        pub fn bimetal_wire_reserve(capacity: usize) -> usize {
+            ::bimetal::convert::wasm::wire_reserve(capacity)
+        }
+
         // A dependency may declare linker constructors. Without an explicit
         // call, wasm-ld treats the module as command-style and reruns every
         // constructor at the start of every export, including the glue's

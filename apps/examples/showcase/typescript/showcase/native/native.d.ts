@@ -7,23 +7,23 @@ export function __bimetal_function_showcase_0728f9493973744c(holiday: any): any;
 
 export function __bimetal_function_showcase_10c2fad8652be154(value: any): any;
 
-export function __bimetal_function_showcase_136c6d6e579b9c16(value: any, by: any, scale: any): any;
+export function __bimetal_function_showcase_136c6d6e579b9c16(value: number, by: number, scale: number): number;
 
 export function __bimetal_function_showcase_19d28473e10f484f(first: any, second: any): any;
 
-export function __bimetal_function_showcase_1bf8386665337577(values: any, factor: any): any;
+export function __bimetal_function_showcase_1bf8386665337577(values: any, factor: number): any;
 
 export function __bimetal_function_showcase_1c8ac8b1b7860d02(values: BigInt64Array): BigInt64Array;
 
-export function __bimetal_function_showcase_1f201a625951f028(samples: Float32Array, factor: any): Float32Array;
+export function __bimetal_function_showcase_1f201a625951f028(samples: Float32Array, factor: number): Float32Array;
 
 export function __bimetal_function_showcase_26468ee95f534500(values: any): any;
 
 export function __bimetal_function_showcase_2739c2dbfb04ad77(settings: any): any;
 
-export function __bimetal_function_showcase_2755b39851461819(items: any, index: any): any;
+export function __bimetal_function_showcase_2755b39851461819(items: any, index: number): any;
 
-export function __bimetal_function_showcase_2889a661045b720a(): any;
+export function __bimetal_function_showcase_2889a661045b720a(): void;
 
 export function __bimetal_function_showcase_2adbd68385e21351(record: any, at: any): any;
 
@@ -31,73 +31,73 @@ export function __bimetal_function_showcase_2c816d1c66866c00(records: any): any;
 
 export function __bimetal_function_showcase_2ca01b6c2d0bc39f(strokes: any): any;
 
-export function __bimetal_function_showcase_2dde32006fcffed4(point: any, origin: any): any;
+export function __bimetal_function_showcase_2dde32006fcffed4(point: any, origin: any): number;
 
-export function __bimetal_function_showcase_33b794fc2164d568(items: any, index: any): any;
+export function __bimetal_function_showcase_33b794fc2164d568(items: any, index: number): string;
 
-export function __bimetal_function_showcase_3695ae6e7c7cdabe(event: any): any;
+export function __bimetal_function_showcase_3695ae6e7c7cdabe(event: any): string;
 
 export function __bimetal_function_showcase_44a32a9489b2ee19(record: any): any;
 
 export function __bimetal_function_showcase_4771162941742abf(rows: any): any;
 
-export function __bimetal_function_showcase_49b04c62bb462bdd(text: any): any;
+export function __bimetal_function_showcase_49b04c62bb462bdd(text: string): any;
 
 export function __bimetal_function_showcase_4bb5b0f933ad7376(strokes: any, last: any): any;
 
 export function __bimetal_function_showcase_4ceaf7968fc03fea(batch: any): any;
 
-export function __bimetal_function_showcase_4f65fb4eda2ef03d(str: any, int: any): any;
+export function __bimetal_function_showcase_4f65fb4eda2ef03d(str: string, int: number): string;
 
-export function __bimetal_function_showcase_656c2307959ffa30(first: any, second: any): any;
+export function __bimetal_function_showcase_656c2307959ffa30(first: any, second: any): bigint;
 
-export function __bimetal_function_showcase_683a2b9f700db74a(rows: any, name: any): any;
+export function __bimetal_function_showcase_683a2b9f700db74a(rows: any, name: string): any;
 
-export function __bimetal_function_showcase_6e743049e47a9120(rows: any, name: any): any;
+export function __bimetal_function_showcase_6e743049e47a9120(rows: any, name: string): any;
 
 export function __bimetal_function_showcase_700f5e6376beea9e(table: any): any;
 
-export function __bimetal_function_showcase_71d2001ce562e00e(text: any): any;
+export function __bimetal_function_showcase_71d2001ce562e00e(text: string): any;
 
-export function __bimetal_function_showcase_753df9fc6ff9f074(_package: any, _class: any): any;
+export function __bimetal_function_showcase_753df9fc6ff9f074(_package: string, _class: string): string;
 
 export function __bimetal_function_showcase_769d13851752fc98(date: any): any;
 
 export function __bimetal_function_showcase_799abc456a4ee505(waits: any): any;
 
-export function __bimetal_function_showcase_7ecf66e38a5236a0(text: any): any;
+export function __bimetal_function_showcase_7ecf66e38a5236a0(text: string): any;
 
-export function __bimetal_function_showcase_973415b394613f28(depth: any): any;
+export function __bimetal_function_showcase_973415b394613f28(depth: number): any;
 
-export function __bimetal_function_showcase_99afcd0e5863f838(size: any): any;
+export function __bimetal_function_showcase_99afcd0e5863f838(size: bigint): bigint;
 
 export function __bimetal_function_showcase_a8c4807be3c5b36f(schema: any): any;
 
-export function __bimetal_function_showcase_acf984cc050cd9cc(route: any): any;
+export function __bimetal_function_showcase_acf984cc050cd9cc(route: any): number;
 
 export function __bimetal_function_showcase_ad1cb8e475b4a36b(settings: any): any;
 
 export function __bimetal_function_showcase_b295a1ff3715f93a(table: any): any;
 
-export function __bimetal_function_showcase_b312b9ab4d477737(batch: any, size: any): any;
+export function __bimetal_function_showcase_b312b9ab4d477737(batch: any, size: number): any;
 
-export function __bimetal_function_showcase_bc6c11225303a76b(): any;
+export function __bimetal_function_showcase_bc6c11225303a76b(): string;
 
 export function __bimetal_function_showcase_c0f094c49784e99b(bytes: Uint8Array): Uint8Array;
 
-export function __bimetal_function_showcase_c35ae62fc8021d6b(items: any, index: any): any;
+export function __bimetal_function_showcase_c35ae62fc8021d6b(items: any, index: number): any;
 
-export function __bimetal_function_showcase_c41f69f9c90f957c(depth: any): any;
+export function __bimetal_function_showcase_c41f69f9c90f957c(depth: number): number;
 
-export function __bimetal_function_showcase_cd0763b3819104ed(schema: any, note: any): any;
+export function __bimetal_function_showcase_cd0763b3819104ed(schema: any, note: string): any;
 
 export function __bimetal_function_showcase_d30b7d529c9e1bc7(entries: any): any;
 
-export function __bimetal_function_showcase_d687fc53129df29f(text: any): any;
+export function __bimetal_function_showcase_d687fc53129df29f(text: string): any;
 
-export function __bimetal_function_showcase_d71636c80a9e7b82(text: any): any;
+export function __bimetal_function_showcase_d71636c80a9e7b82(text: string): any;
 
-export function __bimetal_function_showcase_e236eb67bc198ae4(text: any): any;
+export function __bimetal_function_showcase_e236eb67bc198ae4(text: string): any;
 
 export function __bimetal_function_showcase_ee81e93c330546ba(data: Uint8Array): Uint8Array;
 
@@ -105,26 +105,26 @@ export function __bimetal_function_showcase_faf0faa02b839d11(size: any): any;
 
 export function __bimetal_function_showcase_fe4fdfc43028f39d(numbers: any): any;
 
-export function __bimetal_function_showcase_geometry_454d48bb338e5d76(from: any, to: any): any;
+export function __bimetal_function_showcase_geometry_454d48bb338e5d76(from: any, to: any): number;
 
 export function __bimetal_function_showcase_geometry_72526f9c125cc1b5(from: any, to: any): any;
 
 export class __bimetal_resource_showcase_0c183a113e0877c9 {
     free(): void;
     [Symbol.dispose](): void;
-    constructor(owner: any);
+    constructor(owner: string);
     __bimetal_share(): void;
-    balance(): any;
+    balance(): bigint;
     close(): void;
     closed(): boolean;
     countEntriesAtOnce(): any;
-    deposit(amount: any): any;
+    deposit(amount: bigint): bigint;
     history(): any;
     labelOwnerAtOnce(label: any): any;
-    lock(): any;
-    owner(): any;
+    lock(): void;
+    owner(): string;
     statement(): any;
-    static withBalance(owner: any, balance: any): __bimetal_resource_showcase_0c183a113e0877c9;
+    static withBalance(owner: string, balance: bigint): __bimetal_resource_showcase_0c183a113e0877c9;
 }
 
 export class __bimetal_resource_showcase_381b5e9f55b555df {
@@ -132,54 +132,54 @@ export class __bimetal_resource_showcase_381b5e9f55b555df {
     free(): void;
     [Symbol.dispose](): void;
     __bimetal_share(): void;
-    add(title: any): any;
+    add(title: string): void;
     close(): void;
     closed(): boolean;
-    commit(): any;
-    finish(failed: any): any;
+    commit(): void;
+    finish(failed: boolean): void;
 }
 
 export class __bimetal_resource_showcase_4c5f82ea59c0edd9 {
     free(): void;
     [Symbol.dispose](): void;
-    constructor(name: any, limit: any);
+    constructor(name: string, limit: number);
     __bimetal_share(): void;
-    absorb(other: any): any;
-    add(title: any): any;
+    absorb(other: any): void;
+    add(title: string): void;
     asyncSession(): any;
-    at(index: any): any;
+    at(index: number): any;
     close(): void;
     closed(): boolean;
-    copyFrom(other: any): any;
+    copyFrom(other: any): void;
     copyLater(other: any): any;
-    countWith(other: any): any;
-    describe(): any;
-    fingerprint(): any;
+    countWith(other: any): number;
+    describe(): string;
+    fingerprint(): number;
     firstBytes(): Uint8Array | undefined;
-    giveTo(other: any): any;
-    has(title: any): any;
+    giveTo(other: any): void;
+    has(title: string): boolean;
     labelAtOnce(label: any): any;
     labelLater(label: any): any;
     labeler(label: any): any;
-    matching(word: any): any;
-    name(): any;
-    occupied(): any;
-    remove(index: any): any;
-    replace(index: any, title: any): any;
-    require(wanted: any): any;
-    rewrite(transform: any): any;
-    same(other: any): any;
+    matching(word: string): any;
+    name(): string;
+    occupied(): boolean;
+    remove(index: number): void;
+    replace(index: number, title: string): void;
+    require(wanted: number): void;
+    rewrite(transform: any): void;
+    same(other: any): boolean;
     seal(): any;
     sealLater(): any;
     session(): any;
-    setName(name: any): any;
-    size(): any;
-    split(size: any): any;
-    title(): any;
+    setName(name: string): void;
+    size(): bigint;
+    split(size: number): any;
+    title(): string;
     titleStream(): any;
     titles(): any;
     trySession(): any;
-    visit(visitor: any): any;
+    visit(visitor: any): number;
 }
 
 export class __bimetal_resource_showcase_65f9606bb46ae485 {
@@ -209,7 +209,7 @@ export class __bimetal_resource_showcase_95bc35db3e109a61 {
     __bimetal_share(): void;
     close(): void;
     closed(): boolean;
-    label(name: any): any;
+    label(name: string): string;
 }
 
 export class __bimetal_resource_showcase_9d1d12f09cfc33f6 {
@@ -220,9 +220,9 @@ export class __bimetal_resource_showcase_9d1d12f09cfc33f6 {
     close(): void;
     closed(): boolean;
     static open(rows: any): any;
-    sum(name: any): any;
-    sumAtOnce(name: any): any;
-    sumNow(name: any): any;
+    sum(name: string): any;
+    sumAtOnce(name: string): any;
+    sumNow(name: string): number;
 }
 
 export class __bimetal_resource_showcase_a86681b694c8eb6c {
@@ -232,11 +232,11 @@ export class __bimetal_resource_showcase_a86681b694c8eb6c {
     __bimetal_share(): void;
     close(): void;
     closed(): boolean;
-    count(): any;
-    deliver(message: any): any;
-    static open(recipient: any): any;
-    recipient(): any;
-    search(word: any): any;
+    count(): number;
+    deliver(message: string): any;
+    static open(recipient: string): any;
+    recipient(): string;
+    search(word: string): any;
 }
 
 export class __bimetal_resource_showcase_a8bdea895f38cf72 {
@@ -244,16 +244,18 @@ export class __bimetal_resource_showcase_a8bdea895f38cf72 {
     free(): void;
     [Symbol.dispose](): void;
     __bimetal_share(): void;
-    add(title: any): any;
+    add(title: string): void;
     close(): void;
     closed(): boolean;
     commit(): any;
-    finish(failed: any): any;
+    finish(failed: boolean): any;
     open(): any;
-    opened(): any;
+    opened(): boolean;
 }
 
 export function bimetal_on_panic(listener: any): void;
+
+export function bimetal_wire_reserve(capacity: number): number;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
@@ -261,110 +263,111 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly bimetal_initialize: () => void;
     readonly bimetal_on_panic: (a: any) => void;
+    readonly bimetal_wire_reserve: (a: number) => number;
     readonly __bimetal_function_showcase_0728f9493973744c: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_10c2fad8652be154: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_136c6d6e579b9c16: (a: any, b: any, c: any) => [number, number, number];
+    readonly __bimetal_function_showcase_136c6d6e579b9c16: (a: number, b: number, c: number) => [number, number, number];
     readonly __bimetal_function_showcase_19d28473e10f484f: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_1bf8386665337577: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_1c8ac8b1b7860d02: (a: number, b: number) => [number, number, number, number];
-    readonly __bimetal_function_showcase_1f201a625951f028: (a: number, b: number, c: any) => [number, number, number, number];
+    readonly __bimetal_function_showcase_1bf8386665337577: (a: any, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_1c8ac8b1b7860d02: (a: number, b: number) => [number, number];
+    readonly __bimetal_function_showcase_1f201a625951f028: (a: number, b: number, c: number) => [number, number];
     readonly __bimetal_function_showcase_26468ee95f534500: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_2739c2dbfb04ad77: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_2755b39851461819: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_2889a661045b720a: () => [number, number, number];
+    readonly __bimetal_function_showcase_2755b39851461819: (a: any, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_2889a661045b720a: () => void;
     readonly __bimetal_function_showcase_2adbd68385e21351: (a: any, b: any) => [number, number, number];
     readonly __bimetal_function_showcase_2c816d1c66866c00: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_2ca01b6c2d0bc39f: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_2dde32006fcffed4: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_33b794fc2164d568: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_3695ae6e7c7cdabe: (a: any) => [number, number, number];
+    readonly __bimetal_function_showcase_33b794fc2164d568: (a: any, b: number) => [number, number, number, number];
+    readonly __bimetal_function_showcase_3695ae6e7c7cdabe: (a: any) => [number, number, number, number];
     readonly __bimetal_function_showcase_44a32a9489b2ee19: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_4771162941742abf: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_49b04c62bb462bdd: (a: any) => [number, number, number];
+    readonly __bimetal_function_showcase_49b04c62bb462bdd: (a: number, b: number) => [number, number, number];
     readonly __bimetal_function_showcase_4bb5b0f933ad7376: (a: any, b: any) => [number, number, number];
     readonly __bimetal_function_showcase_4ceaf7968fc03fea: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_4f65fb4eda2ef03d: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_656c2307959ffa30: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_683a2b9f700db74a: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_6e743049e47a9120: (a: any, b: any) => [number, number, number];
+    readonly __bimetal_function_showcase_4f65fb4eda2ef03d: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly __bimetal_function_showcase_656c2307959ffa30: (a: any, b: any) => [bigint, number, number];
+    readonly __bimetal_function_showcase_683a2b9f700db74a: (a: any, b: number, c: number) => [number, number, number];
+    readonly __bimetal_function_showcase_6e743049e47a9120: (a: any, b: number, c: number) => [number, number, number];
     readonly __bimetal_function_showcase_700f5e6376beea9e: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_71d2001ce562e00e: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_753df9fc6ff9f074: (a: any, b: any) => [number, number, number];
+    readonly __bimetal_function_showcase_71d2001ce562e00e: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_753df9fc6ff9f074: (a: number, b: number, c: number, d: number) => [number, number];
     readonly __bimetal_function_showcase_769d13851752fc98: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_799abc456a4ee505: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_7ecf66e38a5236a0: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_973415b394613f28: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_99afcd0e5863f838: (a: any) => [number, number, number];
+    readonly __bimetal_function_showcase_7ecf66e38a5236a0: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_973415b394613f28: (a: number) => [number, number, number];
+    readonly __bimetal_function_showcase_99afcd0e5863f838: (a: bigint) => [bigint, number, number];
     readonly __bimetal_function_showcase_a8c4807be3c5b36f: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_acf984cc050cd9cc: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_ad1cb8e475b4a36b: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_b295a1ff3715f93a: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_b312b9ab4d477737: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_bc6c11225303a76b: () => [number, number, number];
-    readonly __bimetal_function_showcase_c0f094c49784e99b: (a: number, b: number) => [number, number, number, number];
-    readonly __bimetal_function_showcase_c35ae62fc8021d6b: (a: any, b: any) => [number, number, number];
-    readonly __bimetal_function_showcase_c41f69f9c90f957c: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_cd0763b3819104ed: (a: any, b: any) => [number, number, number];
+    readonly __bimetal_function_showcase_b312b9ab4d477737: (a: any, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_bc6c11225303a76b: () => [number, number];
+    readonly __bimetal_function_showcase_c0f094c49784e99b: (a: number, b: number) => [number, number];
+    readonly __bimetal_function_showcase_c35ae62fc8021d6b: (a: any, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_c41f69f9c90f957c: (a: number) => [number, number, number];
+    readonly __bimetal_function_showcase_cd0763b3819104ed: (a: any, b: number, c: number) => [number, number, number];
     readonly __bimetal_function_showcase_d30b7d529c9e1bc7: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_d687fc53129df29f: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_d71636c80a9e7b82: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_e236eb67bc198ae4: (a: any) => [number, number, number];
-    readonly __bimetal_function_showcase_ee81e93c330546ba: (a: number, b: number) => [number, number, number, number];
+    readonly __bimetal_function_showcase_d687fc53129df29f: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_d71636c80a9e7b82: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_e236eb67bc198ae4: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_function_showcase_ee81e93c330546ba: (a: number, b: number) => [number, number];
     readonly __bimetal_function_showcase_faf0faa02b839d11: (a: any) => [number, number, number];
     readonly __bimetal_function_showcase_fe4fdfc43028f39d: (a: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_0c183a113e0877c9___bimetal_constructor_new: (a: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_0c183a113e0877c9___bimetal_constructor_new: (a: number, b: number) => [number, number, number];
     readonly __bimetal_resource_showcase_0c183a113e0877c9___bimetal_share: (a: number) => void;
-    readonly __bimetal_resource_showcase_0c183a113e0877c9_balance: (a: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_0c183a113e0877c9_balance: (a: number) => [bigint, number, number];
     readonly __bimetal_resource_showcase_0c183a113e0877c9_close: (a: number) => void;
     readonly __bimetal_resource_showcase_0c183a113e0877c9_closed: (a: number) => number;
     readonly __bimetal_resource_showcase_0c183a113e0877c9_countEntriesAtOnce: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_0c183a113e0877c9_deposit: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_0c183a113e0877c9_deposit: (a: number, b: bigint) => [bigint, number, number];
     readonly __bimetal_resource_showcase_0c183a113e0877c9_history: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_0c183a113e0877c9_labelOwnerAtOnce: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_0c183a113e0877c9_lock: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_0c183a113e0877c9_owner: (a: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_0c183a113e0877c9_lock: (a: number) => [number, number];
+    readonly __bimetal_resource_showcase_0c183a113e0877c9_owner: (a: number) => [number, number, number, number];
     readonly __bimetal_resource_showcase_0c183a113e0877c9_statement: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_0c183a113e0877c9_withBalance: (a: any, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_0c183a113e0877c9_withBalance: (a: number, b: number, c: bigint) => [number, number, number];
     readonly __bimetal_resource_showcase_381b5e9f55b555df___bimetal_share: (a: number) => void;
-    readonly __bimetal_resource_showcase_381b5e9f55b555df_add: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_381b5e9f55b555df_add: (a: number, b: number, c: number) => [number, number];
     readonly __bimetal_resource_showcase_381b5e9f55b555df_close: (a: number) => void;
     readonly __bimetal_resource_showcase_381b5e9f55b555df_closed: (a: number) => number;
-    readonly __bimetal_resource_showcase_381b5e9f55b555df_commit: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_381b5e9f55b555df_finish: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9___bimetal_constructor_new: (a: any, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_381b5e9f55b555df_commit: (a: number) => [number, number];
+    readonly __bimetal_resource_showcase_381b5e9f55b555df_finish: (a: number, b: number) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9___bimetal_constructor_new: (a: number, b: number, c: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9___bimetal_share: (a: number) => void;
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_absorb: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_add: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_absorb: (a: number, b: any) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_add: (a: number, b: number, c: number) => [number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_asyncSession: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_at: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_at: (a: number, b: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_close: (a: number) => void;
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_closed: (a: number) => number;
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_copyFrom: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_copyFrom: (a: number, b: any) => [number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_copyLater: (a: number, b: any) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_countWith: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_describe: (a: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_describe: (a: number) => [number, number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_fingerprint: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_firstBytes: (a: number) => [number, number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_giveTo: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_has: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_giveTo: (a: number, b: any) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_has: (a: number, b: number, c: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_labelAtOnce: (a: number, b: any) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_labelLater: (a: number, b: any) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_labeler: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_matching: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_name: (a: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_matching: (a: number, b: number, c: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_name: (a: number) => [number, number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_occupied: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_remove: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_replace: (a: number, b: any, c: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_require: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_rewrite: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_remove: (a: number, b: number) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_replace: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_require: (a: number, b: number) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_rewrite: (a: number, b: any) => [number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_same: (a: number, b: any) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_seal: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_sealLater: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_session: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_setName: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_size: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_split: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_title: (a: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_setName: (a: number, b: number, c: number) => [number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_size: (a: number) => [bigint, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_split: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_title: (a: number) => [number, number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_titleStream: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_titles: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_4c5f82ea59c0edd9_trySession: (a: number) => [number, number, number];
@@ -378,26 +381,26 @@ export interface InitOutput {
     readonly __bimetal_resource_showcase_95bc35db3e109a61___bimetal_share: (a: number) => void;
     readonly __bimetal_resource_showcase_95bc35db3e109a61_close: (a: number) => void;
     readonly __bimetal_resource_showcase_95bc35db3e109a61_closed: (a: number) => number;
-    readonly __bimetal_resource_showcase_95bc35db3e109a61_label: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_95bc35db3e109a61_label: (a: number, b: number, c: number) => [number, number, number, number];
     readonly __bimetal_resource_showcase_9d1d12f09cfc33f6___bimetal_share: (a: number) => void;
     readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_close: (a: number) => void;
     readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_closed: (a: number) => number;
     readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_open: (a: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_sum: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_sumAtOnce: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_sumNow: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_sum: (a: number, b: number, c: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_sumAtOnce: (a: number, b: number, c: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_9d1d12f09cfc33f6_sumNow: (a: number, b: number, c: number) => [number, number, number];
     readonly __bimetal_resource_showcase_a86681b694c8eb6c___bimetal_share: (a: number) => void;
     readonly __bimetal_resource_showcase_a86681b694c8eb6c_close: (a: number) => void;
     readonly __bimetal_resource_showcase_a86681b694c8eb6c_closed: (a: number) => number;
     readonly __bimetal_resource_showcase_a86681b694c8eb6c_count: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_a86681b694c8eb6c_deliver: (a: number, b: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_a86681b694c8eb6c_open: (a: any) => [number, number, number];
-    readonly __bimetal_resource_showcase_a86681b694c8eb6c_recipient: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_a86681b694c8eb6c_search: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_a86681b694c8eb6c_deliver: (a: number, b: number, c: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_a86681b694c8eb6c_open: (a: number, b: number) => [number, number, number];
+    readonly __bimetal_resource_showcase_a86681b694c8eb6c_recipient: (a: number) => [number, number, number, number];
+    readonly __bimetal_resource_showcase_a86681b694c8eb6c_search: (a: number, b: number, c: number) => [number, number, number];
     readonly __bimetal_resource_showcase_a8bdea895f38cf72___bimetal_share: (a: number) => void;
-    readonly __bimetal_resource_showcase_a8bdea895f38cf72_add: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_a8bdea895f38cf72_add: (a: number, b: number, c: number) => [number, number];
     readonly __bimetal_resource_showcase_a8bdea895f38cf72_commit: (a: number) => [number, number, number];
-    readonly __bimetal_resource_showcase_a8bdea895f38cf72_finish: (a: number, b: any) => [number, number, number];
+    readonly __bimetal_resource_showcase_a8bdea895f38cf72_finish: (a: number, b: number) => [number, number, number];
     readonly __bimetal_resource_showcase_a8bdea895f38cf72_open: (a: number) => [number, number, number];
     readonly __bimetal_resource_showcase_a8bdea895f38cf72_opened: (a: number) => [number, number, number];
     readonly __wbg___bimetal_resource_showcase_0c183a113e0877c9_free: (a: number, b: number) => void;
@@ -418,7 +421,7 @@ export interface InitOutput {
     readonly wasm_bindgen__convert__closures_____invoke__h01ad6b11ca7c2435: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h553eeb1212a902f5: (a: number, b: number, c: number, d: number) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h993efb0ef89c6d51: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h6ae7526cf814cc58: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__hcb448fef54bf8050: (a: number, b: number, c: any) => void;
     readonly wasm_bindgen__convert__closures_____invoke__h4bceb5100aa8d151: (a: number, b: number) => any;
     readonly wasm_bindgen__convert__closures_____invoke__h10430bef62b91ee8: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

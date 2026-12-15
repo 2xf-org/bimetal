@@ -9,7 +9,7 @@ use quote::quote;
 
 use crate::export::boundary::{self, HostReturnPlan};
 use crate::export::host_backend::{AsyncStyle, HostBackend, SyncLocks};
-use crate::types::{Param, ParamValue, Signature};
+use crate::types::{Param, Signature};
 
 /// How a wrapper reaches the Rust value of a resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,9 +86,9 @@ pub(super) fn plan(
     let returns = if access == Access::Construct {
         boundary::constructor_return_plan(&signature.returns, backend)
     } else {
-        boundary::return_plan(&signature.returns, backend, callable)
+        boundary::return_plan(&signature.returns, backend, signature.is_async, callable)
     };
-    let reached = reached_resources(signature, access);
+    let reached = reached_resources(&params, access);
     let error_ty = backend.error_ty();
     let (return_ty, call) = if signature.is_async {
         let awaitable = backend.host_value().result();
@@ -113,6 +113,23 @@ pub(super) fn plan(
                 &waits,
                 &invocation,
                 &returns,
+                callable,
+            ),
+        )
+    } else if matches!(backend, HostBackend::Wasm)
+        && access == Access::Free
+        && params.iter().all(|param| !param.fallible)
+        && let Some(infallible_body) = &returns.infallible_body
+    {
+        (
+            returns.ty.clone(),
+            sync_call(
+                backend,
+                access,
+                signature.returns.crossing.as_ref(),
+                signature.brief,
+                &invocation,
+                infallible_body,
                 callable,
             ),
         )
@@ -146,14 +163,8 @@ pub(super) fn plan(
 /// Start the record of the resources that the call reaches, with the
 /// receiver's, when an argument may be a resource. The record is a few words
 /// on the stack, which the optimizer removes when no argument is one.
-fn reached_resources(signature: &Signature<'_>, access: Access) -> TokenStream2 {
-    let takes_resources = signature.params.iter().any(|param| {
-        matches!(
-            param.value,
-            ParamValue::Value(_) | ParamValue::Resource { .. }
-        )
-    });
-    if !takes_resources {
+fn reached_resources(params: &[boundary::WrapperParam], access: Access) -> TokenStream2 {
+    if !params.iter().any(|param| param.uses_reached) {
         return TokenStream2::new();
     }
     let reached = quote!(::bimetal::runtime::ReachedResources);

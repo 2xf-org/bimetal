@@ -36,7 +36,7 @@ arrow = [
     "arrow-api",
     "dep:arrow-array",
     "dep:arrow-buffer",
-    "dep:arrow-ipc",
+    "dep:arrow-data",
     "dep:arrow-schema",
     "dep:arrow-select",
 ]
@@ -45,7 +45,7 @@ arrow-59 = [
     "arrow-api",
     "dep:arrow-array-59",
     "dep:arrow-buffer-59",
-    "dep:arrow-ipc-59",
+    "dep:arrow-data-59",
     "dep:arrow-schema-59",
     "dep:arrow-select-59",
 ]
@@ -59,14 +59,14 @@ bimetal-macros.workspace = true
 
 alloy-primitives = { workspace = true, optional = true }
 arrow-array = { workspace = true, optional = true }
-# Arrow values cross the Wasm and Node.js boundaries as an IPC stream.
+# Arrow values cross the Wasm and Node.js boundaries as binary metadata and raw column buffers.
 arrow-buffer = { workspace = true, optional = true }
-arrow-ipc = { workspace = true, optional = true }
+arrow-data = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
 arrow-select = { workspace = true, optional = true }
 arrow-array-59 = { workspace = true, optional = true }
 arrow-buffer-59 = { workspace = true, optional = true }
-arrow-ipc-59 = { workspace = true, optional = true }
+arrow-data-59 = { workspace = true, optional = true }
 arrow-schema-59 = { workspace = true, optional = true }
 arrow-select-59 = { workspace = true, optional = true }
 chrono.workspace = true
@@ -100,7 +100,6 @@ chrono = { workspace = true, features = ["wasmbind"] }
 getrandom.workspace = true
 getrandom-02.workspace = true
 getrandom-04.workspace = true
-serde-wasm-bindgen.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 

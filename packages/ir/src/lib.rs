@@ -23,3 +23,8 @@ pub use manifest::{
     TypeDef, TypeRef, TypeShape, VariantPayload,
 };
 pub use namespace::{Namespace, NamespaceRule};
+
+/// Shared JavaScript binary wire codec included by both the Node.js addon
+/// runtime and the WebAssembly package generator.
+#[doc(hidden)]
+pub const JS_WIRE_CODEC: &str = include_str!("js_wire.js");

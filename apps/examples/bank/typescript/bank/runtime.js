@@ -117,52 +117,183 @@ function defineEntry(target, key, item) {
   }
 }
 
+const compiledPreparers = new WeakMap();
+
 export function prepareHost(value, spec = null) {
   // A scalar crosses as it is, and Rust names a value of the wrong type.
   if (value == null || spec == null) return value;
-  const kind = spec[0];
-  if (kind === "date") return value instanceof Date ? value.toISOString() : value;
-  if (kind === "json") return prepareJson(value);
-  // A duration is its nanoseconds here, and Serde reads `{secs, nanos}`.
-  // Rust names the argument that holds anything else.
-  if (kind === "duration" && (typeof value === "bigint" || Number.isSafeInteger(value)) && value >= 0) {
-    const nanoseconds = BigInt(value);
-    return { secs: nanoseconds / 1_000_000_000n, nanos: Number(nanoseconds % 1_000_000_000n) };
+  let prepare = compiledPreparers.get(spec);
+  if (prepare === undefined) {
+    prepare = compilePreparer(spec, new Map());
+    compiledPreparers.set(spec, prepare);
   }
-  if (kind === "named") return prepareHost(value, nativeSchemas[spec[1]]);
-  // A value of the wrong shape crosses as it is, and Rust names what it
-  // expected there.
-  if (typeof value !== "object" || ArrayBuffer.isView(value)) return value;
-  if (kind === "list" || kind === "tuple") {
+  return prepare(value);
+}
+
+function compilePreparer(spec, seen) {
+  if (spec == null) return (value) => value;
+  const cached = seen.get(spec);
+  if (cached !== undefined) return cached;
+  let resolved;
+  const thunk = (value) => resolved(value);
+  seen.set(spec, thunk);
+  resolved = buildPreparer(spec, seen);
+  seen.set(spec, resolved);
+  return resolved;
+}
+
+function buildPreparer(spec, seen) {
+  const kind = spec[0];
+  if (kind === "date") {
+    return (value) => (typeof value === "object" && value instanceof Date ? value.toISOString() : value);
+  }
+  if (kind === "json") {
+    return (value) => (value == null ? value : prepareJson(value));
+  }
+  if (kind === "duration") {
+    // A duration is its nanoseconds here, and Serde reads `{secs, nanos}`.
+    // Rust names the argument that holds anything else.
+    return (value) => {
+      if ((typeof value === "bigint" || Number.isSafeInteger(value)) && value >= 0) {
+        const nanoseconds = BigInt(value);
+        return { secs: nanoseconds / 1_000_000_000n, nanos: Number(nanoseconds % 1_000_000_000n) };
+      }
+      return value;
+    };
+  }
+  if (kind === "named") {
+    return compilePreparer(nativeSchemas[spec[1]], seen);
+  }
+  if (kind === "list") {
     const detail = spec[1];
-    // A list of scalars needs nothing but to be an array.
-    if (kind === "list" && detail == null) {
-      if (Array.isArray(value) || typeof value[Symbol.iterator] !== "function") return value;
-      return Array.from(value);
+    if (detail == null) {
+      return (value) => {
+        if (Array.isArray(value) || value == null || typeof value !== "object" || ArrayBuffer.isView(value)) return value;
+        if (typeof value[Symbol.iterator] !== "function") return value;
+        return Array.from(value);
+      };
     }
-    const prepare = kind === "list" ? (item) => prepareHost(item, detail) : (item, index) => prepareHost(item, detail[index]);
-    if (Array.isArray(value)) return prepareItems(value, prepare);
-    if (typeof value[Symbol.iterator] !== "function") return value;
-    return Array.from(value, prepare);
+    const itemFn = compilePreparer(detail, seen);
+    return (value) => {
+      if (Array.isArray(value)) {
+        let prepared;
+        for (let index = 0; index < value.length; index++) {
+          const item = value[index];
+          const next = itemFn(item);
+          if (prepared === undefined && next !== item) prepared = value.slice(0, index);
+          if (prepared !== undefined) prepared.push(next);
+        }
+        return prepared ?? value;
+      }
+      if (value == null || typeof value !== "object" || ArrayBuffer.isView(value)) return value;
+      if (typeof value[Symbol.iterator] !== "function") return value;
+      return Array.from(value, itemFn);
+    };
+  }
+  if (kind === "tuple") {
+    const itemFns = spec[1].map((item) => compilePreparer(item, seen));
+    const prepareItem = (item, index) => (index < itemFns.length ? itemFns[index](item) : item);
+    return (value) => {
+      if (Array.isArray(value)) return prepareItems(value, prepareItem);
+      if (value == null || typeof value !== "object" || ArrayBuffer.isView(value)) return value;
+      if (typeof value[Symbol.iterator] !== "function") return value;
+      return Array.from(value, prepareItem);
+    };
   }
   if (kind === "map") {
-    const detail = spec[1];
-    return prepareEntries(value, (item) => prepareHost(item, detail));
+    const itemFn = compilePreparer(spec[1], seen);
+    return (value) => {
+      if (value == null || typeof value !== "object" || ArrayBuffer.isView(value)) return value;
+      return prepareEntries(value, itemFn);
+    };
   }
-  if (kind === "struct") return prepareFields(value, spec[1], spec[2]);
+  if (kind === "struct") {
+    return compileStructPreparer(spec[1], spec[2], seen);
+  }
   if (kind === "tagged") {
-    const variant = spec[1] != null ? value[spec[1]] : undefined;
-    return prepareFields(value, spec[2]?.[variant], spec[3]?.[variant]);
+    const tagField = spec[1];
+    const variantFields = spec[2];
+    const variantRequired = spec[3];
+    return (value) => {
+      if (value == null || typeof value !== "object" || ArrayBuffer.isView(value)) return value;
+      const variant = tagField != null ? value[tagField] : undefined;
+      return prepareFields(value, variantFields?.[variant], variantRequired?.[variant]);
+    };
   }
-  // A variant with data is an object whose only key is its name; one
-  // without data is its name, which crossed above as it is.
   if (kind === "external") {
     const variants = spec[1];
-    return variants == null
-      ? prepareFields(value, null, undefined)
-      : prepareEntries(value, (item, key) => prepareHost(item, variants[key]));
+    return (value) => {
+      if (value == null || typeof value !== "object" || ArrayBuffer.isView(value)) return value;
+      return variants == null
+        ? prepareFields(value, null, undefined)
+        : prepareEntries(value, (item, key) => prepareHost(item, variants[key]));
+    };
   }
-  return value;
+  return (value) => value;
+}
+
+function isFastPlainObject(value) {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function preparePlainStruct(value) {
+  if (value == null || typeof value !== "object") return value;
+  if (isFastPlainObject(value)) return value;
+  if (ArrayBuffer.isView(value)) return value;
+  return prepareFields(value, null, undefined);
+}
+
+function compileStructPreparer(fields, required, seen) {
+  const entries = fields == null ? [] : Object.entries(fields);
+  const keys = entries.map(([key]) => key);
+  const fns = entries.map(([, fieldSpec]) => compilePreparer(fieldSpec, seen));
+  const hasRequired = required !== undefined && required.length > 0;
+
+  if (keys.length === 0 && !hasRequired) {
+    return preparePlainStruct;
+  }
+  if (keys.length === 1 && !hasRequired) {
+    const key = keys[0];
+    const fn = fns[0];
+    return (value) => {
+      if (value == null || typeof value !== "object") return value;
+      if (!isFastPlainObject(value)) {
+        if (ArrayBuffer.isView(value)) return value;
+        return prepareFields(value, fields, required);
+      }
+      if (!Object.hasOwn(value, key)) return value;
+      const item = value[key];
+      const next = fn(item);
+      if (next === item) return value;
+      const prepared = {};
+      for (const each of Object.keys(value)) defineEntry(prepared, each, value[each]);
+      defineEntry(prepared, key, next);
+      return prepared;
+    };
+  }
+  return (value) => {
+    if (value == null || typeof value !== "object") return value;
+    if (!isFastPlainObject(value)) {
+      if (ArrayBuffer.isView(value)) return value;
+      return prepareFields(value, fields, required);
+    }
+    if (hasRequired) requirePresent(value, required);
+    let prepared;
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index];
+      if (!Object.hasOwn(value, key)) continue;
+      const item = value[key];
+      const next = fns[index](item);
+      if (next === item) continue;
+      if (prepared === undefined) {
+        prepared = {};
+        for (const each of Object.keys(value)) defineEntry(prepared, each, value[each]);
+      }
+      defineEntry(prepared, key, next);
+    }
+    return prepared ?? value;
+  };
 }
 
 // The `[key, spec]` pairs of each field-spec object, cached because those
@@ -260,8 +391,8 @@ function restoreFields(value, fields) {
 // Whether a spec only freezes, by spec.
 const onlyFreezes = new WeakMap();
 
-// The addon makes frozen objects, arrays and maps, so nothing is left to restore
-// where the spec only freezes; the Wasm module's values arrive unfrozen.
+// Both Wasm and the addon decode frozen objects, arrays, and maps, so nothing
+// is left to restore where the spec only freezes.
 function freezesOnly(spec) {
   let known = onlyFreezes.get(spec);
   if (known === undefined) {
@@ -361,6 +492,9 @@ export function callbackFromHost(callback, parameters, returns, label) {
   if (typeof callback !== "function") {
     throw new TypeError(`${label} must be a function, got ${typeName(callback)}`);
   }
+  if (returns == null && parameters.every((parameter) => parameter == null)) {
+    return callback;
+  }
   return (...values) => prepareHost(
     callback(...values.map((value, index) => restoreHost(value, parameters[index]))),
     returns,
@@ -397,6 +531,66 @@ export function checkArgument(value, kind, label) {
   throw new TypeError(`${label} must be ${entry[0]}, got ${typeName(value)}`);
 }
 
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+const U64_MAX = (1n << 64n) - 1n;
+
+function formatFloat(value) {
+  if (Object.is(value, -0)) return "-0.0";
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "inf";
+  if (value === -Infinity) return "-inf";
+  const text = String(value);
+  const expIndex = text.indexOf("e");
+  if (expIndex === -1) return text.includes(".") ? text : `${text}.0`;
+  const sign = text.startsWith("-") ? "-" : "";
+  const mantissa = text.slice(sign.length, expIndex);
+  const exponent = Number(text.slice(expIndex + 1));
+  const dot = mantissa.indexOf(".");
+  const digits = dot === -1 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
+  const fractionDigits = dot === -1 ? 0 : mantissa.length - dot - 1;
+  const point = digits.length - fractionDigits + exponent;
+  if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}.0`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+// Validate a 64-bit signed integer argument (bigint or safe integer number)
+// and return it as a BigInt so Wasm can take a raw i64 parameter.
+export function checkI64(value, label, expected = "i64") {
+  if (typeof value === "bigint") {
+    if (value >= I64_MIN && value <= I64_MAX) return value;
+    throw new TypeError(
+      `${label}: Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds`,
+    );
+  }
+  if (typeof value === "number") {
+    if (Number.isSafeInteger(value)) return BigInt(value);
+    throw new TypeError(
+      `${label}: invalid type: floating point \`${formatFloat(value)}\`, expected ${expected}`,
+    );
+  }
+  throw new TypeError(`${label} must be a bigint, got ${typeName(value)}`);
+}
+
+// Validate a 64-bit unsigned integer argument (bigint or non-negative safe
+// integer number) and return it as a BigInt so Wasm can take a raw u64.
+export function checkU64(value, label, expected = "u64") {
+  if (typeof value === "bigint") {
+    if (value >= 0n && value <= U64_MAX) return value;
+    throw new TypeError(
+      `${label}: Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds`,
+    );
+  }
+  if (typeof value === "number") {
+    if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
+    throw new TypeError(
+      `${label}: invalid type: floating point \`${formatFloat(value)}\`, expected ${expected}`,
+    );
+  }
+  throw new TypeError(`${label} must be a bigint, got ${typeName(value)}`);
+}
+
 function typeName(value) {
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
@@ -410,6 +604,4 @@ function typeName(value) {
 const nativeSchemas = [
   ["struct"],
   ["struct"],
-  ["struct", {__proto__: null, transfer: ["named", 1]}],
-  ["struct", {__proto__: null, balances: ["map", null]}],
 ];

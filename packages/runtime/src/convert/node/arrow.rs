@@ -1,5 +1,5 @@
-//! Arrow values on the Node.js addon, as the IPC streams of `arrow_ipc` in
-//! `Uint8Array`s, as the Wasm module passes them.
+//! Arrow values on the Node.js addon, as the binary metadata and aligned
+//! buffers of `arrow_wire` in arrays of `Uint8Array`s, matching the Wasm host.
 //!
 //! A stream crosses as an object of a class that the addon defines: a
 //! returned stream's reader, with `next` and `close`, and the feed of a
@@ -8,9 +8,9 @@
 //! `asked()` leaves Node.js free to exit, as Rust's own pending calls keep it
 //! running while Rust reads.
 
-use super::boundary::{Parameter, bytes_from_host, bytes_to_host, runtime_error};
+use super::boundary::{Parameter, runtime_error};
 use crate::arrow::{ArrowValue, Parts, RecordBatchStream};
-use crate::convert::arrow_ipc::{self, Encoded, Feed, NEXT, Outgoing};
+use crate::convert::arrow_wire::{self, Encoded, Feed, NEXT, Outgoing, WireParts};
 use crate::ir::ArrowKind;
 use crate::runtime::Resource;
 use crate::runtime::executor::{self, Pace, Start};
@@ -18,8 +18,8 @@ use crate::runtime::node::{
     self, CallInfo, Class, ClassDescriptor, Env, Error, Method, Registration, Value,
 };
 
-/// Decode an Arrow argument: an IPC stream in a `Uint8Array`, or, for a
-/// stream, the source that the generated JavaScript made.
+/// Decode an Arrow argument: a `[meta, ...buffers]` array of `Uint8Array`s, or,
+/// for a stream, the source that the generated JavaScript made.
 ///
 /// # Errors
 ///
@@ -30,25 +30,60 @@ pub fn arrow_from_host<T: ArrowValue>(value: Value<'_>, parameter: &Parameter) -
         let parts = Parts::Stream(stream_from_host(value, parameter)?);
         return T::from_parts(parts).map_err(|error| runtime_error(&error));
     }
-    let stream = bytes_from_host(value, parameter)?;
-    arrow_ipc::decode(stream).map_err(|error| runtime_error(&error))
+    let parts = wire_parts_from_host(value, parameter)?;
+    arrow_wire::decode(parts).map_err(|error| runtime_error(&error))
 }
 
-/// Encode an Arrow value as an IPC stream in a `Uint8Array`, or a stream as
-/// the object that the generated JavaScript reads.
+/// Encode an Arrow value as a `[meta, ...buffers]` array of `Uint8Array`s, or
+/// a stream as the object that the generated JavaScript reads.
 ///
 /// # Errors
 ///
 /// Returns a JavaScript `Error` when the value cannot be encoded.
 pub fn arrow_to_host<T: ArrowValue>(env: Env<'_>, value: T) -> Result<Value<'_>, Error> {
-    match arrow_ipc::encode(value).map_err(|error| runtime_error(&error))? {
-        Encoded::Batches(stream) => Ok(bytes_to_host(env, &stream)),
+    match arrow_wire::encode(value).map_err(|error| runtime_error(&error))? {
+        Encoded::Batches(parts) => wire_parts_to_host(env, &parts),
         Encoded::Stream { outgoing, schema } => {
             let reader = node::instance(env, ReaderObject(Resource::new(outgoing)))?;
-            reader.set_named(c"schema", bytes_to_host(env, &schema))?;
+            reader.set_named(c"schema", wire_parts_to_host(env, &schema)?)?;
             Ok(reader)
         }
     }
+}
+
+/// Read `[meta, ...buffers]` from JavaScript, copying each column buffer once
+/// into 64-byte-aligned Arrow memory.
+fn wire_parts_from_host(value: Value<'_>, parameter: &Parameter) -> Result<WireParts, Error> {
+    let invalid = || Error::Type(parameter.javascript_message("must be an Arrow wire payload"));
+    if !value.is_array()? {
+        return Err(invalid());
+    }
+    let count = value.array_length()?;
+    if count == 0 {
+        return Err(invalid());
+    }
+    let meta = value
+        .element(0)?
+        .typed_array_values::<u8>()?
+        .ok_or_else(invalid)?;
+    let mut buffers = Vec::with_capacity((count - 1) as usize);
+    for index in 1..count {
+        let buffer = value.element(index)?.arrow_buffer()?.ok_or_else(invalid)?;
+        buffers.push(buffer);
+    }
+    Ok(WireParts { meta, buffers })
+}
+
+/// Copy `[meta, ...buffers]` directly into fresh Node.js `Uint8Array`s.
+fn wire_parts_to_host<'env>(env: Env<'env>, parts: &WireParts) -> Result<Value<'env>, Error> {
+    let array = env.array_with_length(1 + parts.buffers.len())?;
+    array.set_element(0, env.typed_array(&parts.meta)?)?;
+    for (index, buffer) in parts.buffers.iter().enumerate() {
+        let slot = u32::try_from(index + 1)
+            .map_err(|_| Error::Message("too many Arrow buffers".to_owned()))?;
+        array.set_element(slot, env.typed_array(buffer.as_slice())?)?;
+    }
+    Ok(array)
 }
 
 /// Read a stream argument: give its `start` a feed, into which it writes each
@@ -61,7 +96,7 @@ fn stream_from_host(value: Value<'_>, parameter: &Parameter) -> Result<RecordBat
             parameter.javascript_message("must be a stream source"),
         ));
     }
-    let schema = bytes_from_host(value.named(c"schema")?, parameter)?;
+    let schema = wire_parts_from_host(value.named(c"schema")?, parameter)?;
     let (feed, stream) = Feed::new(schema).map_err(|error| runtime_error(&error))?;
     let feed = node::instance(env, FeedObject(feed))?;
     start.call(value, [feed])?;
@@ -99,10 +134,7 @@ impl Class for ReaderObject {
 
 inventory::submit! { Registration::Class(&READER) }
 
-/// Resolve with the next batch, or `null` at the end. A panic ends the
-/// stream, as a failure does. Each batch starts on the JavaScript thread, as
-/// an async call does, unless making and encoding batches has worked too long
-/// for that thread, and a blocking reader pulls on a blocking thread.
+/// Resolve with the next batch, or `null` at the end.
 fn read_next<'env>(call: &CallInfo<'_, 'env>) -> Result<Value<'env>, Error> {
     static PACE: Pace = Pace::new();
     let held = call
@@ -118,7 +150,7 @@ fn read_next<'env>(call: &CallInfo<'_, 'env>) -> Result<Value<'env>, Error> {
         }
         let batch = batch.map_err(Error::Message)?;
         Ok(node::deferred(move |env| match batch {
-            Some(batch) => Ok(bytes_to_host(env, &batch)),
+            Some(parts) => wire_parts_to_host(env, &parts),
             None => env.null(),
         }))
     })
@@ -188,12 +220,12 @@ fn feed_asked<'env>(call: &CallInfo<'_, 'env>) -> Result<Value<'env>, Error> {
     })
 }
 
-/// Write a batch, an IPC stream in a `Uint8Array`.
+/// Write a batch as `[meta, ...buffers]`.
 fn feed_write<'env>(call: &CallInfo<'_, 'env>) -> Result<Value<'env>, Error> {
     let [batch] = call.arguments()?;
     call.this::<FeedObject>()?
         .0
-        .write(bytes_from_host(batch, &BATCH)?);
+        .write(wire_parts_from_host(batch, &BATCH)?);
     Ok(call.env().undefined())
 }
 
