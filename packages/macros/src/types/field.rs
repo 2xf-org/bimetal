@@ -101,7 +101,7 @@ fn default_tokens(
     };
     let owner = match variant {
         Some(variant) => quote!(&::std::format!("{}::{}", __bimetal_owner, #variant)),
-        None => quote!(&__bimetal_owner),
+        None => quote!(__bimetal_owner),
     };
     let own = rules.iter().map(
         |RuleCall {
@@ -183,27 +183,49 @@ pub(crate) fn field_tokens(
         .unwrap_or_else(|| attributes::apply_serde_field_case(&rust_name, rename_all));
     let ty = type_ref::type_ref_tokens(&field.ty, None)?;
     let rules = options.rule_calls();
-    let default = default_tokens(field, serde.default.as_ref(), &rules, variant, &rust_name)?;
-    let literal = field_options::scalar_option_tokens(options.literal.as_ref());
-    let min_length = field_options::option_tokens(options.min_length);
-    let max_length = field_options::option_tokens(options.max_length);
-    let ge = field_options::option_tokens(options.ge);
-    let le = field_options::option_tokens(options.le);
-    let definition = quote!(::bimetal::ir::FieldDef {
-        rust_name: #rust_name.to_owned(),
-        wire_name: #wire_name.to_owned(),
-        docs: #docs,
-        ty: #ty,
-        required: #required,
-        default: #default,
-        constraints: ::bimetal::ir::FieldConstraints {
-            literal: #literal,
-            min_length: #min_length,
-            max_length: #max_length,
-            ge: #ge,
-            le: #le,
-        },
-    });
+    let has_default = match serde.default.as_ref() {
+        None => false,
+        Some(SerdeDefault {
+            function: Some(_), ..
+        }) => true,
+        Some(_) => type_ref::option_item(&field.ty).is_none(),
+    };
+    let has_constraints = options.literal.is_some()
+        || options.min_length.is_some()
+        || options.max_length.is_some()
+        || options.ge.is_some()
+        || options.le.is_some();
+    let definition = if !has_default && !has_constraints {
+        quote!(::bimetal::registry::simple_field(
+            #rust_name,
+            #wire_name,
+            #docs,
+            #ty,
+            #required,
+        ))
+    } else {
+        let default = default_tokens(field, serde.default.as_ref(), &rules, variant, &rust_name)?;
+        let literal = field_options::scalar_option_tokens(options.literal.as_ref());
+        let min_length = field_options::option_tokens(options.min_length);
+        let max_length = field_options::option_tokens(options.max_length);
+        let ge = field_options::option_tokens(options.ge);
+        let le = field_options::option_tokens(options.le);
+        quote!(::bimetal::registry::field_def(
+            #rust_name,
+            #wire_name,
+            #docs,
+            #ty,
+            #required,
+            #default,
+            ::bimetal::ir::FieldConstraints {
+                literal: #literal,
+                min_length: #min_length,
+                max_length: #max_length,
+                ge: #ge,
+                le: #le,
+            },
+        ))
+    };
     Ok(Some(ModelField {
         definition,
         ident: ident.clone(),

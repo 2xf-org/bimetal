@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use bimetal_ir::Namespace;
@@ -13,7 +13,7 @@ use bimetal_ir::python_names::{NATIVE_MODULE, PANIC_EXCEPTION, RUNTIME_MODULE};
 
 use crate::contract::{Contract, NamespaceItems, SchemaTable, TargetNamespace};
 use crate::literal;
-use crate::output;
+use crate::output::{self, StagedHost};
 
 use super::api;
 use super::context::{self, LINE_WIDTH, PythonContext};
@@ -62,7 +62,7 @@ struct ExportNames {
 }
 
 /// Emit the Bimetal-owned files of the Python package `python_package`, such
-/// as `acme.tools`, into `root`, as they go in the Python project.
+/// as `acme.tools`, staged in memory as they go in the Python project.
 ///
 /// `contract_hash` identifies the contract that the extension must be built
 /// from; the package refuses at import an extension with another one.
@@ -70,15 +70,15 @@ pub(crate) fn emit(
     python_package: &str,
     contract: &Contract<'_>,
     contract_hash: &str,
-    root: &Path,
-) -> Result<()> {
-    let package = root.join(render::python_package_directory(python_package));
+) -> Result<StagedHost> {
+    let mut staged = StagedHost::default();
+    let package = PathBuf::from(render::python_package_directory(python_package));
     // The stub types the extension for type checkers.
-    output::write(
-        &package.join(format!("{NATIVE_MODULE}.pyi")),
-        &generated_python(&python_native_stub()),
+    staged.write(
+        package.join(format!("{NATIVE_MODULE}.pyi")),
+        generated_python(&python_native_stub()),
     )?;
-    output::write(&package.join("py.typed"), &output::banner("#", ""))?;
+    staged.write(package.join("py.typed"), output::banner("#", ""))?;
 
     let schemas = RefCell::new(SchemaTable::default());
     for (namespace, items) in contract.namespaces() {
@@ -98,33 +98,33 @@ pub(crate) fn emit(
         let api_context =
             PythonContext::new(contract, python_package, namespace, &api_imports, &schemas);
         let exports = python_export_names(items, contract, namespace);
-        output::write(
-            &namespace_package.join(format!("{MODELS_MODULE}.py")),
-            &generated_python_module(
+        staged.write(
+            namespace_package.join(format!("{MODELS_MODULE}.py")),
+            generated_python_module(
                 &models::python_models(items, &models_context)?,
                 &exports.models,
             ),
         )?;
-        output::write(
-            &namespace_package.join(format!("{API_MODULE}.py")),
-            &generated_python_module(&api::python_api(items, &api_context)?, &exports.api),
+        staged.write(
+            namespace_package.join(format!("{API_MODULE}.py")),
+            generated_python_module(&api::python_api(items, &api_context)?, &exports.api),
         )?;
         let module = render::python_namespace_module(python_package, namespace);
-        output::write(
-            &namespace_package.join("__init__.py"),
-            &generated_python(&python_init(&module, &exports)),
+        staged.write(
+            namespace_package.join("__init__.py"),
+            generated_python(&python_init(&module, &exports)),
         )?;
     }
-    output::write(
-        &package.join(format!("{RUNTIME_MODULE}.py")),
-        &generated_python(&python_runtime(
+    staged.write(
+        package.join(format!("{RUNTIME_MODULE}.py")),
+        generated_python(&python_runtime(
             contract,
             python_package,
             contract_hash,
             &schemas.borrow(),
         )?),
     )?;
-    Ok(())
+    Ok(staged)
 }
 
 /// Render the runtime: [`RUNTIME_SOURCE`] with the hash of the contract that
@@ -344,16 +344,7 @@ fn python_export_names(
     } else {
         BTreeSet::new()
     };
-    let path = namespace.python_segments();
-    let namespaces = contract
-        .namespaces()
-        .keys()
-        .filter_map(|other| {
-            let other = other.python_segments();
-            (other.len() > path.len() && other.starts_with(&path))
-                .then(|| other[path.len()].clone())
-        })
-        .collect();
+    let namespaces = contract.python_descendant_segments(namespace).clone();
     ExportNames {
         models: render::python_model_names(items),
         api: items

@@ -2,12 +2,12 @@
 //! files that the generators and the native builds write there; and the
 //! file operations that publication shares.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use tempfile::TempDir;
 
 /// The scratch directory, beside `bimetal.toml`.
 pub(super) const SCRATCH_DIRECTORY: &str = ".bimetal";
@@ -34,20 +34,21 @@ pub(super) fn scratch_directory(project_root: &Path) -> Result<PathBuf> {
     fs::create_dir_all(&scratch)
         .with_context(|| format!("failed to create {}", scratch.display()))?;
     let gitignore = scratch.join(".gitignore");
-    if !gitignore.exists() {
-        fs::write(&gitignore, "*\n")
-            .with_context(|| format!("failed to write {}", gitignore.display()))?;
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&gitignore)
+    {
+        Ok(mut file) => {
+            file.write_all(b"*\n")
+                .with_context(|| format!("failed to write {}", gitignore.display()))?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to write {}", gitignore.display()));
+        }
     }
     Ok(scratch)
-}
-
-/// Create a staging directory in the scratch directory, which is removed
-/// when the returned value drops, or by the next command if this one dies.
-pub(crate) fn staging_directory(project_root: &Path) -> Result<TempDir> {
-    tempfile::Builder::new()
-        .prefix(STAGING_PREFIX)
-        .tempdir_in(scratch_directory(project_root)?)
-        .context("failed to create a staging directory")
 }
 
 /// Acquire the build lock of the application `application`, whose
@@ -98,8 +99,6 @@ fn remove_leftovers(scratch: &Path) -> Result<()> {
 
 /// Create a new UTF-8 file, rejecting any destination collision.
 pub(crate) fn write(path: &Path, source: &str) -> Result<()> {
-    use std::io::Write;
-
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -115,19 +114,39 @@ pub(crate) fn write(path: &Path, source: &str) -> Result<()> {
 
 /// Replace the file at `destination` with a copy of `staged` that has its
 /// permissions; see [`replace`].
+#[cfg(test)]
 pub(crate) fn install(staged: &Path, destination: &Path) -> Result<()> {
     let contents =
         fs::read(staged).with_context(|| format!("failed to read {}", staged.display()))?;
     let permissions = fs::metadata(staged)
         .with_context(|| format!("failed to read {}", staged.display()))?
         .permissions();
-    replace(destination, &contents, Some(permissions))
+    let mut read_buffer = Vec::new();
+    replace(
+        destination,
+        &contents,
+        Some(permissions),
+        None,
+        &mut read_buffer,
+    )
 }
 
 /// Replace the file at `destination` with `contents`, keeping the
 /// permissions of the file it replaces; see [`replace`].
 pub(crate) fn persist(destination: &Path, contents: &[u8]) -> Result<()> {
-    replace(destination, contents, None)
+    let mut read_buffer = Vec::new();
+    replace(destination, contents, None, None, &mut read_buffer)
+}
+
+/// Like [`persist`], reusing `created_dirs` and `read_buffer` across a batch
+/// of generated files.
+pub(super) fn persist_batch(
+    destination: &Path,
+    contents: &[u8],
+    created_dirs: &mut HashSet<PathBuf>,
+    read_buffer: &mut Vec<u8>,
+) -> Result<()> {
+    replace(destination, contents, None, Some(created_dirs), read_buffer)
 }
 
 /// Replace the file at `destination` with `contents` at once, unless it
@@ -136,22 +155,54 @@ pub(crate) fn persist(destination: &Path, contents: &[u8]) -> Result<()> {
 /// file it replaces, and a new file gets the mode that [`fs::write`] gives
 /// one. The bytes go through a temporary file beside `destination`, which a
 /// rename can replace it with on any file system.
-fn replace(destination: &Path, contents: &[u8], permissions: Option<Permissions>) -> Result<()> {
-    use std::io::Write;
-
-    let current = optional(fs::read(destination))
-        .with_context(|| format!("failed to read {}", destination.display()))?;
-    if current.is_some_and(|current| current == contents) {
-        return Ok(());
-    }
+fn replace(
+    destination: &Path,
+    contents: &[u8],
+    permissions: Option<Permissions>,
+    created_dirs: Option<&mut HashSet<PathBuf>>,
+    read_buffer: &mut Vec<u8>,
+) -> Result<()> {
+    let existing_permissions = match optional(File::open(destination))
+        .with_context(|| format!("failed to read {}", destination.display()))?
+    {
+        Some(mut file) => {
+            let metadata = file
+                .metadata()
+                .with_context(|| format!("failed to read {}", destination.display()))?;
+            if metadata.len() == contents.len() as u64 {
+                read_buffer.clear();
+                file.read_to_end(read_buffer)
+                    .with_context(|| format!("failed to read {}", destination.display()))?;
+                if read_buffer.as_slice() == contents {
+                    return Ok(());
+                }
+            }
+            Some(metadata.permissions())
+        }
+        None => None,
+    };
     let parent = destination
         .parent()
         .with_context(|| format!("{} has no parent directory", destination.display()))?;
-    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
-    let permissions = match permissions {
-        Some(permissions) => Some(permissions),
-        None => optional(fs::metadata(destination))?.map(|metadata| metadata.permissions()),
-    };
+    let parent_exists = existing_permissions.is_some();
+    match created_dirs {
+        Some(cache) => {
+            if !cache.contains(parent) {
+                if !parent_exists {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("failed to create {}", parent.display()))?;
+                }
+                cache.insert(parent.to_path_buf());
+            }
+        }
+        None => {
+            if !parent_exists {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+        }
+    }
+    let permissions = permissions.or(existing_permissions);
     let mut builder = tempfile::Builder::new();
     builder.prefix(TEMPORARY_PREFIX);
     // Less the umask, as `fs::write` creates a file, rather than 0o600.

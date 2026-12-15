@@ -1,11 +1,10 @@
 //! The build and `check` steps.
 
-use std::fs;
 use std::iter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::{panic, thread};
 
-use anyhow::{Context, Result, bail};
-use tempfile::TempDir;
+use anyhow::{Result, bail};
 
 use crate::cargo;
 use crate::cargo::dep_info::Reads;
@@ -13,7 +12,7 @@ use crate::config::{Backend, Config, Exports, Host};
 use crate::contract::Contract;
 use crate::dependencies::HostDependencies;
 use crate::namespaces::NamespaceRule;
-use crate::output::{self, InstalledNative, LocalInputs, Sources};
+use crate::output::{self, InstalledNative, LocalInputs, Sources, StagedTree};
 use crate::problems::{self, Subject};
 use crate::python;
 use crate::typescript;
@@ -24,10 +23,10 @@ use super::link::{self, LinkCrate};
 use super::reports::{self, BuildReport, BuildStatus, CheckReport};
 use super::{checkout, discovery, exports, validation};
 
-/// Generated packages in a staging directory.
+/// Generated packages staged in memory.
 struct StagedOutput {
-    /// The staging tree, removed when this value drops.
-    directory: TempDir,
+    /// The staged files for every enabled host.
+    tree: StagedTree,
     /// The files of the checkout that the WebAssembly build, or contract
     /// discovery without one, read, which the source fingerprint covers.
     inputs: Vec<String>,
@@ -84,7 +83,7 @@ pub(crate) fn build(project: &Project, force: bool) -> Result<BuildReport<'_>> {
     let config = current_config(project)?;
     let sources = recorded_sources(project, &config, &sources, &staged.inputs)?;
     let published = output::reconcile_generated_files(
-        staged.directory.path(),
+        &staged.tree,
         &project.hosts().collect::<Vec<_>>(),
         &sources,
         &staged.dependencies,
@@ -145,28 +144,42 @@ fn install_native(
     let mut local = checkout::local_inputs(project, &reads, &sources.inputs)?;
     local.extend(skipped);
     unchanged_sources(project, &current_config(project)?, sources)?;
-    // Every copy waits in the scratch directory, which the next command
-    // clears if this one dies, before one replaces an installed file.
-    let staging = output::staging_directory(&project.root)?;
+    // Stream every native library into a temporary file beside its destination
+    // (computing its content fingerprint in the same pass) before replacing
+    // any installed file.
     let artifacts = project.native_artifacts();
-    let mut copies = Vec::new();
-    for artifact in &artifacts {
-        let build = built
+    let staged: Vec<output::StagedNative> = thread::scope(|scope| -> Result<Vec<_>> {
+        let tasks: Vec<_> = artifacts
             .iter()
-            .find(|build| build.kind == artifact.kind)
-            .expect("every native artifact's build ran");
-        let copy = staging.path().join(copies.len().to_string());
-        fs::copy(&build.library, &copy)
-            .with_context(|| format!("failed to stage {}", build.library.display()))?;
-        copies.push(copy);
-    }
+            .map(|artifact| {
+                let build = built
+                    .iter()
+                    .find(|build| build.kind == artifact.kind)
+                    .expect("every native artifact's build ran");
+                let library = build.library.as_path();
+                let destination = artifact.destination.as_path();
+                scope.spawn(move || output::StagedNative::stage(library, destination))
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| panic::resume_unwind(panic))
+            })
+            .collect()
+    })?;
     output::forget_native(&project.root)?;
-    for (copy, artifact) in copies.iter().zip(&artifacts) {
-        output::install(copy, &artifact.destination)?;
+    let mut installed = Vec::with_capacity(staged.len());
+    for artifact in staged {
+        installed.push(artifact.install()?);
     }
-    let destinations = native_destinations(project);
-    output::record_native(&project.root, &destinations, &sources.fingerprint, &local)?;
-    Ok(destinations)
+    output::record_native_installed(&project.root, &installed, &sources.fingerprint, &local)?;
+    Ok(installed
+        .into_iter()
+        .map(|artifact| artifact.path)
+        .collect())
 }
 
 /// Return where the native artifacts of the enabled hosts go.
@@ -204,7 +217,7 @@ pub(crate) fn check(project: &Project, rebuild: bool) -> Result<CheckReport<'_>>
         config = current_config(project)?;
         let sources = recorded_sources(project, &config, &sources, &staged.inputs)?;
         output::check_generated_files(
-            staged.directory.path(),
+            &staged.tree,
             &project.hosts().collect::<Vec<_>>(),
             &sources,
             &staged.dependencies,
@@ -271,6 +284,9 @@ fn recorded_sources(
     inputs: &[String],
 ) -> Result<Sources> {
     unchanged_sources(project, config, before)?;
+    if before.inputs == inputs {
+        return Ok(before.clone());
+    }
     checkout::source_fingerprint(project, config, inputs)
 }
 
@@ -318,8 +334,8 @@ fn start<'link>(
 
 /// Run the builds of `kinds`, which [`generated_kinds`] returns: discover the
 /// contract, and build the Wasm module when they include it. Then stage the
-/// generated packages of every enabled host in a temporary directory,
-/// `<stage>/<host>/`. The command runs `builds` builds at once.
+/// generated packages of every enabled host in memory. The command runs
+/// `builds` builds at once.
 fn generate(
     project: &Project,
     config: &Config,
@@ -328,7 +344,6 @@ fn generate(
     builds: usize,
     warnings: &mut Warnings,
 ) -> Result<StagedOutput> {
-    let directory = output::staging_directory(&project.root)?;
     // The builds hold no common Cargo lock: discovery and each native build
     // use their own profiles, and Wasm its own target directory.
     let wasm_build = kinds
@@ -372,9 +387,53 @@ fn generate(
             .into_iter()
             .chain(manifest_problems(project, &dependencies)),
     )?;
+    // Emit Python and TypeScript modules in parallel while Wasm and native
+    // builds finish compiling.
+    let contract_ref = &contract;
+    let contract_hash = discovered.hash.as_str();
+    let (python_staged, mut typescript_staged, exports) = thread::scope(|scope| -> Result<_> {
+        let python_task = project.python.as_ref().map(|python| {
+            scope.spawn(move || python::emit(&python.package, contract_ref, contract_hash))
+        });
+        let typescript_task = project.typescript.is_some().then(|| {
+            let native = match project.backend {
+                Backend::Wasm => typescript::Native::Wasm,
+                Backend::Node => typescript::Native::Node { contract_hash },
+            };
+            scope.spawn(move || {
+                typescript::emit_modules(&project.package_name, contract_ref, native)
+            })
+        });
+        let exports = contract_ref.exports()?;
+        let python_staged = python_task
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| panic::resume_unwind(panic))
+            })
+            .transpose()?;
+        let typescript_staged = typescript_task
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| panic::resume_unwind(panic))
+            })
+            .transpose()?;
+        Ok((python_staged, typescript_staged, exports))
+    })?;
     let wasm = wasm_build.map(|build| build.finish(warnings)).transpose()?;
     if let Some(wasm) = &wasm {
         exports::check_wasm_exports(&contract, &wasm.library)?;
+        if let Some(typescript_staged) = typescript_staged.as_mut() {
+            typescript::emit_wasm(&project.package_name, &wasm.library, typescript_staged)?;
+        }
+    }
+    let mut tree = StagedTree::default();
+    if let Some(python_staged) = python_staged {
+        tree.set(Host::Python, python_staged);
+    }
+    if let Some(typescript_staged) = typescript_staged {
+        tree.set(Host::TypeScript, typescript_staged);
     }
     // The Wasm build reads the same files on every host, so its reads are
     // the inputs that bimetal.toml records; without one, discovery's are.
@@ -382,47 +441,13 @@ fn generate(
     let wasm_reads = wasm.as_ref().map(|wasm| read(project, wasm)).transpose()?;
     let inputs =
         checkout::committed_inputs(project, wasm_reads.as_ref().unwrap_or(&discovery_reads))?;
-    emit_packages(
-        project,
-        &contract,
-        &discovered.hash,
-        wasm.as_ref(),
-        directory.path(),
-    )?;
     Ok(StagedOutput {
-        directory,
+        tree,
         inputs,
         reads: iter::once(discovery_reads).chain(wasm_reads).collect(),
         dependencies,
-        exports: contract.exports()?,
+        exports,
     })
-}
-
-/// Write the package of every enabled host into `stage`, `<stage>/<host>/`:
-/// from `contract`, whose discovery JSON has the hash `contract_hash`, and the
-/// Wasm module of `wasm` for the Wasm backend.
-fn emit_packages(
-    project: &Project,
-    contract: &Contract<'_>,
-    contract_hash: &str,
-    wasm: Option<&Built>,
-    stage: &Path,
-) -> Result<()> {
-    if let Some(python) = &project.python {
-        let root = stage.join(Host::Python.name());
-        python::emit(&python.package, contract, contract_hash, &root)?;
-    }
-    if project.typescript.is_some() {
-        let native = match project.backend {
-            Backend::Wasm => {
-                typescript::Native::Wasm(&wasm.expect("the Wasm backend builds the module").library)
-            }
-            Backend::Node => typescript::Native::Node { contract_hash },
-        };
-        let root = stage.join(Host::TypeScript.name());
-        typescript::emit(&project.package_name, contract, &native, &root)?;
-    }
-    Ok(())
 }
 
 /// Return what one build read.

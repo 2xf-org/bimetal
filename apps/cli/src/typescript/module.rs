@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::output;
+use crate::output::{self, StagedHost};
 
 /// One generated JavaScript module and its type declarations.
 #[derive(Debug, Default)]
@@ -17,15 +17,20 @@ pub(super) struct Module {
 }
 
 impl Module {
-    /// Write `<stem>.js` and `<stem>.d.ts` into `directory`.
-    pub(super) fn write(&self, directory: &Path, stem: &str) -> Result<()> {
-        output::write(
-            &directory.join(format!("{stem}.js")),
-            &generated_typescript(&self.javascript),
+    /// Stage `<stem>.js` and `<stem>.d.ts` under `directory`.
+    pub(super) fn stage(
+        &self,
+        directory: &Path,
+        stem: &str,
+        staged: &mut StagedHost,
+    ) -> Result<()> {
+        staged.write(
+            directory.join(format!("{stem}.js")),
+            generated_typescript(&self.javascript),
         )?;
-        output::write(
-            &directory.join(format!("{stem}.d.ts")),
-            &generated_typescript(&self.declarations),
+        staged.write(
+            directory.join(format!("{stem}.d.ts")),
+            generated_typescript(&self.declarations),
         )
     }
 }

@@ -10,10 +10,10 @@
 //! `check` reports them, and the next build adopts and replaces them.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs::{self, DirEntry, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -29,6 +29,83 @@ use super::GENERATED_BANNER;
 use super::artifacts::{self, Platform};
 use super::fingerprint::{self, Sources};
 use super::scratch;
+
+/// Generated files for one host staged in memory, keyed by path relative to
+/// that host's project.
+#[derive(Default)]
+pub(crate) struct StagedHost {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl StagedHost {
+    /// Record a new UTF-8 file, rejecting any destination collision.
+    pub(crate) fn write(&mut self, relative: PathBuf, source: String) -> Result<()> {
+        self.write_bytes(relative, source.into_bytes())
+    }
+
+    /// Record a new binary or text file, rejecting any destination collision.
+    pub(crate) fn write_bytes(&mut self, relative: PathBuf, bytes: Vec<u8>) -> Result<()> {
+        if self.files.contains_key(&relative) {
+            bail!("generated file collision at {}", relative.display());
+        }
+        self.files.insert(relative, bytes);
+        Ok(())
+    }
+
+    /// Iterate over staged files in deterministic path order.
+    fn iter(&self) -> impl Iterator<Item = (&PathBuf, &[u8])> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path, bytes.as_slice()))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn contains(&self, relative: &str) -> bool {
+        self.files.contains_key(Path::new(relative))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn read_text(&self, relative: &str) -> Option<&str> {
+        self.files
+            .get(Path::new(relative))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_prefix(&self, prefix: &str) -> bool {
+        let prefix = Path::new(prefix);
+        self.files.keys().any(|path| path.starts_with(prefix))
+    }
+}
+
+/// Generated packages for every enabled host staged in memory.
+#[derive(Default)]
+pub(crate) struct StagedTree {
+    python: Option<StagedHost>,
+    typescript: Option<StagedHost>,
+}
+
+impl StagedTree {
+    /// Record the staged files of `host`.
+    pub(crate) fn set(&mut self, host: Host, staged: StagedHost) {
+        match host {
+            Host::Python => self.python = Some(staged),
+            Host::TypeScript => self.typescript = Some(staged),
+        }
+    }
+
+    /// Return the staged files of `host`, if emitted.
+    #[must_use]
+    fn host(&self, host: Host) -> Option<&StagedHost> {
+        match host {
+            Host::Python => self.python.as_ref(),
+            Host::TypeScript => self.typescript.as_ref(),
+        }
+    }
+}
 
 /// The generated files that differ from what the Rust sources generate, by
 /// their paths relative to `bimetal.toml`.
@@ -90,26 +167,27 @@ impl OwnedFile {
 }
 
 /// One file of a staged tree.
-struct StagedFile {
-    /// Where the generator wrote it.
-    staged: PathBuf,
+struct StagedFile<'staged> {
+    /// The bytes rendered for this file.
+    contents: &'staged [u8],
     /// Where it goes.
     owned: OwnedFile,
 }
 
 /// The files of a staged tree, and the state that publishing them records.
-struct GeneratedPlan {
+struct GeneratedPlan<'staged> {
     ownership: GeneratedState,
     /// The staged files, by where they go.
-    files: BTreeMap<PathBuf, StagedFile>,
+    files: BTreeMap<PathBuf, StagedFile<'staged>>,
 }
 
-impl GeneratedPlan {
-    /// List the staged tree of each enabled host, and derive the state
-    /// published with it: the ownership of its files, and the build's
-    /// sources and dependencies. `root` is the directory of `bimetal.toml`.
-    fn read(
-        stage: &Path,
+impl<'staged> GeneratedPlan<'staged> {
+    /// Build a plan from the in-memory staged tree of each enabled host, and
+    /// derive the state published with it: the ownership of its files, and the
+    /// build's sources and dependencies. `root` is the directory of
+    /// `bimetal.toml`.
+    fn from_staged(
+        stage: &'staged StagedTree,
         root: &Path,
         hosts: &[&HostPackage],
         sources: &Sources,
@@ -125,20 +203,19 @@ impl GeneratedPlan {
         };
         let mut files = BTreeMap::new();
         for package in hosts {
-            let directory = stage.join(package.host.name());
             let mut names = Vec::new();
-            for relative in staged_files(&directory)? {
-                names.push(paths::portable(&relative)?);
-                let owned = OwnedFile {
-                    host: package.host,
-                    project: package.project.clone(),
-                    relative: relative.clone(),
-                };
-                let staged = StagedFile {
-                    staged: directory.join(relative),
-                    owned,
-                };
-                files.insert(staged.owned.path(), staged);
+            if let Some(host_stage) = stage.host(package.host) {
+                names.reserve(host_stage.files.len());
+                for (relative, contents) in host_stage.iter() {
+                    names.push(paths::portable(relative)?);
+                    let owned = OwnedFile {
+                        host: package.host,
+                        project: package.project.clone(),
+                        relative: relative.clone(),
+                    };
+                    let destination = owned.path();
+                    files.insert(destination, StagedFile { contents, owned });
+                }
             }
             *ownership.record_mut(package.host) = Some(HostRecord {
                 project: paths::portable_relative(root, &package.project)?,
@@ -156,7 +233,7 @@ impl GeneratedPlan {
 /// anything. The files of a host that `bimetal.toml` no longer turns on are
 /// stale.
 pub(crate) fn reconcile_generated_files(
-    stage: &Path,
+    stage: &StagedTree,
     hosts: &[&HostPackage],
     sources: &Sources,
     dependencies: &HostDependencies,
@@ -164,7 +241,7 @@ pub(crate) fn reconcile_generated_files(
     config: &Config,
 ) -> Result<GeneratedState> {
     let root = config.root();
-    let plan = GeneratedPlan::read(stage, root, hosts, sources, dependencies, exports)?;
+    let plan = GeneratedPlan::from_staged(stage, root, hosts, sources, dependencies, exports)?;
     // Previous files are where their records say, so a project that moved
     // leaves its old files behind as stale.
     let previous = owned_files(root, &config.generated)?;
@@ -185,8 +262,15 @@ pub(crate) fn reconcile_generated_files(
     }
     validate_destinations(&plan, &previous, &stale)?;
 
+    let mut created_dirs = HashSet::new();
+    let mut read_buffer = Vec::new();
     for (destination, file) in &plan.files {
-        scratch::install(&file.staged, destination)?;
+        scratch::persist_batch(
+            destination,
+            file.contents,
+            &mut created_dirs,
+            &mut read_buffer,
+        )?;
     }
     for path in stale.keys() {
         fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
@@ -194,8 +278,15 @@ pub(crate) fn reconcile_generated_files(
     cleanup_empty_directories(stale.values())?;
 
     let mut published = plan.ownership;
-    published.output_fingerprint =
-        fingerprint::output_fingerprint(&owned_files(root, &published)?)?;
+    published.output_fingerprint = Some(fingerprint::output_fingerprint_bytes(
+        plan.files.values().map(|file| {
+            (
+                file.owned.host,
+                file.owned.relative.as_path(),
+                file.contents,
+            )
+        }),
+    )?);
     write_ownership(config, &published)?;
     Ok(published)
 }
@@ -206,13 +297,21 @@ pub(crate) fn reconcile_generated_files(
 /// adopted, so a merge that lost entries or the whole table, or a build that
 /// died before it wrote `bimetal.toml`, needs no repair.
 fn validate_destinations(
-    plan: &GeneratedPlan,
+    plan: &GeneratedPlan<'_>,
     previous: &BTreeMap<PathBuf, OwnedFile>,
     stale: &BTreeMap<PathBuf, OwnedFile>,
 ) -> Result<()> {
+    let mut checked_projects = HashSet::new();
+    let mut missing_projects = HashSet::new();
+    let mut checked_dirs = HashSet::new();
     let expected = plan.files.iter().map(|(path, file)| (path, &file.owned));
     for (destination, file) in expected.chain(stale) {
-        validate_parent_directories(file)?;
+        validate_parent_directories(
+            file,
+            &mut checked_projects,
+            &mut missing_projects,
+            &mut checked_dirs,
+        )?;
         let new = plan.files.contains_key(destination) && !previous.contains_key(destination);
         match scratch::optional(fs::symlink_metadata(destination))? {
             Some(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
@@ -239,22 +338,43 @@ fn validate_destinations(
 
 /// Reject a project that is not a directory, and symlink or file collisions
 /// in every existing directory between the project and the file.
-fn validate_parent_directories(file: &OwnedFile) -> Result<()> {
+fn validate_parent_directories<'file>(
+    file: &'file OwnedFile,
+    checked_projects: &mut HashSet<&'file Path>,
+    missing_projects: &mut HashSet<&'file Path>,
+    checked_dirs: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let project = file.project.as_path();
+    if missing_projects.contains(project) {
+        return Ok(());
+    }
     // The project is the user's, who may make it a symlink.
-    match scratch::optional(fs::metadata(&file.project))? {
-        Some(metadata) if metadata.is_dir() => {}
-        Some(_) => bail!(
-            "generated path collides with a user-owned path: {}",
-            file.project.display()
-        ),
-        None => return Ok(()),
+    if !checked_projects.contains(project) {
+        match scratch::optional(fs::metadata(project))? {
+            Some(metadata) if metadata.is_dir() => {
+                checked_projects.insert(project);
+            }
+            Some(_) => bail!(
+                "generated path collides with a user-owned path: {}",
+                project.display()
+            ),
+            None => {
+                missing_projects.insert(project);
+                return Ok(());
+            }
+        }
     }
     let mut parent = file.project.clone();
     if let Some(relative_parent) = file.relative.parent() {
         for component in relative_parent.components() {
             parent.push(component);
+            if checked_dirs.contains(&parent) {
+                continue;
+            }
             match scratch::optional(fs::symlink_metadata(&parent))? {
-                Some(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Some(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    checked_dirs.insert(parent.clone());
+                }
                 Some(_) => {
                     bail!(
                         "generated path collides with a user-owned path: {}",
@@ -272,7 +392,7 @@ fn validate_parent_directories(file: &OwnedFile) -> Result<()> {
 /// and with the files that `bimetal.toml` records. Native artifacts, which
 /// each platform builds for itself, are no part of either.
 pub(crate) fn check_generated_files(
-    stage: &Path,
+    stage: &StagedTree,
     hosts: &[&HostPackage],
     sources: &Sources,
     dependencies: &HostDependencies,
@@ -280,13 +400,38 @@ pub(crate) fn check_generated_files(
     config: &Config,
 ) -> Result<()> {
     let root = config.root();
-    let plan = GeneratedPlan::read(stage, root, hosts, sources, dependencies, exports)?;
+    let plan = GeneratedPlan::from_staged(stage, root, hosts, sources, dependencies, exports)?;
     let name = |path: &Path| paths::portable_relative(root, path);
     let mut out_of_sync = OutOfSync::default();
+    let mut read_buffer = Vec::new();
     for (destination, file) in &plan.files {
-        if !destination.is_file() {
+        let mut handle = match File::open(destination) {
+            Ok(handle) => handle,
+            Err(_) if !destination.is_file() => {
+                out_of_sync.missing.push(name(destination)?);
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read {}", destination.display()));
+            }
+        };
+        let metadata = handle
+            .metadata()
+            .with_context(|| format!("failed to read {}", destination.display()))?;
+        if !metadata.is_file() {
             out_of_sync.missing.push(name(destination)?);
-        } else if fs::read(destination)? != fs::read(&file.staged)? {
+            continue;
+        }
+        if metadata.len() != file.contents.len() as u64 {
+            out_of_sync.changed.push(name(destination)?);
+            continue;
+        }
+        read_buffer.clear();
+        handle
+            .read_to_end(&mut read_buffer)
+            .with_context(|| format!("failed to read {}", destination.display()))?;
+        if read_buffer.as_slice() != file.contents {
             out_of_sync.changed.push(name(destination)?);
         }
     }
@@ -484,29 +629,6 @@ fn remove_if_empty(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Return the files of a staged tree, relative to it, rejecting symlinks.
-fn staged_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
-    let mut files = BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let entries = fs::read_dir(&directory)
-            .with_context(|| format!("failed to read {}", directory.display()))?;
-        for entry in entries {
-            let path = entry?.path();
-            let metadata = fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_symlink() {
-                bail!("generated output contains a symlink: {}", path.display());
-            }
-            if metadata.is_dir() {
-                pending.push(path);
-            } else if metadata.is_file() {
-                files.insert(path.strip_prefix(root)?.to_path_buf());
-            }
-        }
-    }
-    Ok(files)
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -565,17 +687,28 @@ mod tests {
         format!("# {GENERATED_BANNER}\n{text}\n")
     }
 
-    /// Write these files, by their paths in `<host>/`, into a new staging
-    /// tree.
-    fn stage(files: &[(&str, &str)]) -> TempDir {
-        let staged = tempfile::tempdir().unwrap();
-        for host in [Host::Python, Host::TypeScript] {
-            fs::create_dir_all(staged.path().join(host.name())).unwrap();
-        }
+    /// Stage these files, by their paths in `<host>/`, into a new in-memory
+    /// staging tree.
+    fn stage(files: &[(&str, &str)]) -> StagedTree {
+        let mut python = StagedHost::default();
+        let mut typescript = StagedHost::default();
         for (path, source) in files {
-            scratch::write(&staged.path().join(path), source).unwrap();
+            if let Some(relative) = path.strip_prefix("python/") {
+                python
+                    .write(PathBuf::from(relative), (*source).to_owned())
+                    .unwrap();
+            } else if let Some(relative) = path.strip_prefix("typescript/") {
+                typescript
+                    .write(PathBuf::from(relative), (*source).to_owned())
+                    .unwrap();
+            } else {
+                panic!("staged test path must start with python/ or typescript/: {path}");
+            }
         }
-        staged
+        let mut tree = StagedTree::default();
+        tree.set(Host::Python, python);
+        tree.set(Host::TypeScript, typescript);
+        tree
     }
 
     /// Write files into `root`, as the user does.
@@ -590,7 +723,7 @@ mod tests {
         let staged = stage(files);
         let hosts: Vec<&HostPackage> = hosts.iter().collect();
         reconcile_generated_files(
-            staged.path(),
+            &staged,
             &hosts,
             &sources(),
             &HostDependencies::default(),
@@ -611,7 +744,7 @@ mod tests {
         let staged = stage(files);
         let hosts: Vec<&HostPackage> = hosts.iter().collect();
         check_generated_files(
-            staged.path(),
+            &staged,
             &hosts,
             &sources(),
             &HostDependencies::default(),
@@ -754,8 +887,8 @@ mod tests {
         let python = package(&root, Host::Python, "python");
         let typescript = package(&root, Host::TypeScript, "../web");
 
-        let plan = GeneratedPlan::read(
-            staged.path(),
+        let plan = GeneratedPlan::from_staged(
+            &staged,
             &root,
             &[&python, &typescript],
             &sources(),

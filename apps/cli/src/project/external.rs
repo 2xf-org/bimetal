@@ -10,13 +10,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bimetal_ir::{CargoPackageId, Namespace};
 
-use crate::cargo::{
-    self, ConfigFiles, Metadata as CargoMetadata, Package as CargoPackage, Resolution, Toolchain,
-};
+use crate::cargo::{self, ConfigFiles, Package as CargoPackage, Resolution, Toolchain};
 use crate::config::Config;
 use crate::output;
-use crate::paths;
 
+use super::packages::MetadataIndex;
 use super::snapshot::cargo_manifest;
 use super::{Project, checkout};
 
@@ -133,9 +131,26 @@ pub(super) struct Resolving {
     stack: Vec<PathBuf>,
     resolved: BTreeMap<PathBuf, Resolved>,
     build: Option<(CargoContext, Toolchain)>,
+    workspace_cache: checkout::WorkspaceCache,
 }
 
 impl Resolving {
+    /// Seed resolution with the toolchain already queried for the primary
+    /// application in `root`.
+    #[must_use]
+    pub(super) fn with_build(
+        root: &Path,
+        configuration: &ConfigFiles,
+        toolchain: Toolchain,
+    ) -> Self {
+        Self {
+            stack: Vec::new(),
+            resolved: BTreeMap::new(),
+            build: Some((CargoContext::new(root, configuration), toolchain)),
+            workspace_cache: checkout::WorkspaceCache::default(),
+        }
+    }
+
     /// Return the toolchain of the application in `root`, which Cargo
     /// configures with `configuration`. Asking rustc is most of what
     /// resolving a dependency costs, so a dependency in the same Cargo
@@ -202,13 +217,13 @@ struct Resolved {
 /// date, or when two applications own the same Cargo package.
 pub(super) fn resolve(
     config: &Config,
-    metadata: &CargoMetadata,
+    index: &MetadataIndex<'_>,
     selected: &[&CargoPackage],
     resolution: Resolution,
     resolving: &mut Resolving,
 ) -> Result<Vec<ExternalApplication>> {
     resolving.stack.push(config.path.clone());
-    let applications = resolve_dependencies(config, metadata, resolution, resolving);
+    let applications = resolve_dependencies(config, index, resolution, resolving);
     resolving.stack.pop();
     let applications = applications?;
     let own: BTreeSet<&str> = selected
@@ -224,7 +239,7 @@ pub(super) fn resolve(
 /// stack of `resolving`.
 fn resolve_dependencies(
     config: &Config,
-    metadata: &CargoMetadata,
+    index: &MetadataIndex<'_>,
     resolution: Resolution,
     resolving: &mut Resolving,
 ) -> Result<BTreeMap<PathBuf, ExternalApplication>> {
@@ -262,17 +277,23 @@ fn resolve_dependencies(
                 // folder it runs in, so a dependency whose folder adds to it
                 // reads its own metadata.
                 let own;
-                let metadata = if resolving.shares_context(&root, &configuration) {
-                    metadata
+                let own_index;
+                let dependency_index = if resolving.shares_context(&root, &configuration) {
+                    index
                 } else {
                     own = cargo::metadata(&cargo_manifest(&dependency)?, &root, resolution)?;
-                    &own
+                    own_index = MetadataIndex::new(&own);
+                    &own_index
                 };
-                let mut project = Project::resolve(dependency, metadata, resolution, resolving)
-                    .with_context(|| {
-                        format!("in dependency `{entry}` of {}", config.path.display())
-                    })?;
-                check_current(&mut project)?;
+                let mut project = Project::resolve(
+                    dependency,
+                    dependency_index,
+                    configuration,
+                    resolution,
+                    resolving,
+                )
+                .with_context(|| format!("in dependency `{entry}` of {}", config.path.display()))?;
+                check_current(&mut project, &mut resolving.workspace_cache)?;
                 let resolved = Resolved {
                     application: external_application(&project)?,
                     dependencies: project.external_apps,
@@ -320,33 +341,23 @@ fn check_owners<'a>(
     Ok(())
 }
 
-/// Return whether `manifest` is the `Cargo.toml` of a member of the
-/// workspace that `metadata` describes.
-#[must_use]
-pub(super) fn is_member(metadata: &CargoMetadata, manifest: &Path) -> bool {
-    metadata.packages.iter().any(|package| {
-        metadata.workspace_members.contains(&package.id)
-            && paths::canonical(&package.manifest_path).is_ok_and(|path| path == manifest)
-    })
-}
-
 /// Reject a dependency whose generated packages no longer match its
 /// sources, as its `bimetal.toml` would then describe them wrongly. When the
 /// toolchain that it took from the build leaves it out of date, it is
 /// checked again with its own, as rustup's directory overrides, which
 /// [`CargoContext`] doesn't read, can give it another.
-fn check_current(project: &mut Project) -> Result<()> {
+fn check_current(project: &mut Project, cache: &mut checkout::WorkspaceCache) -> Result<()> {
     let config = &project.config;
     if config.generated.output_fingerprint.is_none() {
         return stale(project, "has not been built");
     }
-    if is_current(project)? {
+    if is_current(project, cache)? {
         return Ok(());
     }
     let own = Toolchain::query(project.config.root(), &project.configuration)?;
     if own.identity() != project.toolchain.identity() {
         project.toolchain = own;
-        if is_current(project)? {
+        if is_current(project, cache)? {
             return Ok(());
         }
     }
@@ -354,9 +365,10 @@ fn check_current(project: &mut Project) -> Result<()> {
 }
 
 /// Return whether the generated packages of `project` match its sources.
-fn is_current(project: &Project) -> Result<bool> {
+fn is_current(project: &Project, cache: &mut checkout::WorkspaceCache) -> Result<bool> {
     let config = &project.config;
-    let sources = checkout::source_fingerprint(project, config, &config.generated.inputs)?;
+    let sources =
+        checkout::source_fingerprint_cached(project, config, &config.generated.inputs, cache)?;
     output::generated_up_to_date(config, &sources)
 }
 
@@ -422,6 +434,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::paths;
 
     /// Resolve without the network, which the workspaces of these tests
     /// never need, as their `bimetal` has no dependencies.

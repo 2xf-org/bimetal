@@ -11,20 +11,116 @@
 //! Where the artifacts are follows from the tables of `bimetal.toml`, which the
 //! source fingerprint covers.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::paths;
 
-use super::fingerprint::{self, LocalInputs};
+use super::fingerprint::{self, Fingerprint, LocalInputs};
 use super::scratch::{self, SCRATCH_DIRECTORY};
 
 /// The record file's name in `.bimetal/`.
 const RECORD_FILE: &str = "native.json";
+
+/// Pre-computed metadata for an installed native artifact, avoiding a second
+/// full read of large `.so`/`.node` files when writing `.bimetal/native.json`.
+pub(crate) struct InstalledArtifact {
+    pub(crate) path: PathBuf,
+    size: u64,
+    mtime: SystemTime,
+    content_fingerprint: String,
+}
+
+/// A native library streamed into a temporary file beside its destination,
+/// with its size and 128-bit FNV-1a fingerprint already computed in one pass.
+pub(crate) struct StagedNative {
+    temporary: NamedTempFile,
+    destination: PathBuf,
+    size: u64,
+    content_fingerprint: String,
+}
+
+impl StagedNative {
+    /// Stream `source` into a temporary file beside `destination`, preserving
+    /// permissions while computing its content fingerprint in one 64 KB-chunked
+    /// pass.
+    pub(crate) fn stage(source: &Path, destination: &Path) -> Result<Self> {
+        let mut input =
+            File::open(source).with_context(|| format!("failed to read {}", source.display()))?;
+        let permissions = input
+            .metadata()
+            .with_context(|| format!("failed to read {}", source.display()))?
+            .permissions();
+        let parent = destination
+            .parent()
+            .with_context(|| format!("{} has no parent directory", destination.display()))?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(".bimetal-")
+            .tempfile_in(parent)
+            .with_context(|| format!("failed to create a file in {}", parent.display()))?;
+        let mut fingerprint = Fingerprint::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        let mut size = 0_u64;
+        loop {
+            let count = input
+                .read(&mut buffer)
+                .with_context(|| format!("failed to read {}", source.display()))?;
+            if count == 0 {
+                break;
+            }
+            let chunk = &buffer[..count];
+            fingerprint.add_bytes(chunk);
+            temporary
+                .write_all(chunk)
+                .with_context(|| format!("failed to stage {}", source.display()))?;
+            size += count as u64;
+        }
+        temporary.as_file().set_permissions(permissions)?;
+        Ok(Self {
+            temporary,
+            destination: destination.to_path_buf(),
+            size,
+            content_fingerprint: fingerprint.finish(),
+        })
+    }
+
+    /// Atomically move this staged native artifact into place unless
+    /// `destination` already holds the exact same bytes (preserving its mtime).
+    pub(crate) fn install(self) -> Result<InstalledArtifact> {
+        if let Some(metadata) = scratch::optional(fs::metadata(&self.destination))
+            .with_context(|| format!("failed to read {}", self.destination.display()))?
+            && metadata.len() == self.size
+            && fingerprint::file_fingerprint(&self.destination)? == self.content_fingerprint
+        {
+            return Ok(InstalledArtifact {
+                path: self.destination,
+                size: self.size,
+                mtime: metadata.modified()?,
+                content_fingerprint: self.content_fingerprint,
+            });
+        }
+        self.temporary
+            .persist(&self.destination)
+            .map_err(|error| error.error)
+            .with_context(|| format!("failed to write {}", self.destination.display()))?;
+        let metadata = fs::metadata(&self.destination)
+            .with_context(|| format!("failed to read {}", self.destination.display()))?;
+        Ok(InstalledArtifact {
+            path: self.destination,
+            size: self.size,
+            mtime: metadata.modified()?,
+            content_fingerprint: self.content_fingerprint,
+        })
+    }
+}
 
 /// How the installed artifacts were built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +150,7 @@ struct Artifact {
 
 impl Artifact {
     /// Describe the file that Bimetal installed at `path`.
+    #[cfg(test)]
     fn installed(project_root: &Path, path: &Path) -> Result<Self> {
         let content_fingerprint = fingerprint::file_fingerprint(path)?;
         let metadata = fs::metadata(path)?;
@@ -160,9 +257,45 @@ pub(crate) fn forget_native(project_root: &Path) -> Result<()> {
 
 /// Record that the artifacts now at `artifacts` were built from the sources
 /// with this fingerprint, and from `local_inputs` as they are now.
+#[cfg(test)]
 pub(crate) fn record_native(
     project_root: &Path,
     artifacts: &[PathBuf],
+    source_fingerprint: &str,
+    local_inputs: &LocalInputs,
+) -> Result<()> {
+    let artifacts = artifacts
+        .iter()
+        .map(|path| Artifact::installed(project_root, path))
+        .collect::<Result<Vec<_>>>()?;
+    write_record(project_root, artifacts, source_fingerprint, local_inputs)
+}
+
+/// Record already-fingerprinted installed native artifacts without re-reading
+/// them from disk.
+pub(crate) fn record_native_installed(
+    project_root: &Path,
+    artifacts: &[InstalledArtifact],
+    source_fingerprint: &str,
+    local_inputs: &LocalInputs,
+) -> Result<()> {
+    let artifacts = artifacts
+        .iter()
+        .map(|installed| {
+            Ok(Artifact {
+                path: paths::portable_relative(project_root, &installed.path)?,
+                size: installed.size,
+                mtime: installed.mtime,
+                content_fingerprint: installed.content_fingerprint.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write_record(project_root, artifacts, source_fingerprint, local_inputs)
+}
+
+fn write_record(
+    project_root: &Path,
+    artifacts: Vec<Artifact>,
     source_fingerprint: &str,
     local_inputs: &LocalInputs,
 ) -> Result<()> {
@@ -170,10 +303,7 @@ pub(crate) fn record_native(
         source_fingerprint: source_fingerprint.to_owned(),
         local_inputs: local_inputs.clone(),
         local_fingerprint: fingerprint::local_fingerprint(local_inputs)?,
-        artifacts: artifacts
-            .iter()
-            .map(|path| Artifact::installed(project_root, path))
-            .collect::<Result<_>>()?,
+        artifacts,
     };
     let path = scratch::scratch_directory(project_root)?.join(RECORD_FILE);
     scratch::persist(&path, &serde_json::to_vec_pretty(&record)?)

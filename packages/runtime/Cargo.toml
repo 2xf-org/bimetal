@@ -17,7 +17,6 @@ description = "Runtime and contract macros for Rust APIs that Bimetal compiles i
 # Async exports run on Bimetal's own multi-threaded Tokio runtime, with timers.
 python = [
     "dep:pyo3",
-    "dep:pythonize",
     "dep:tokio",
     "arrow-array?/ffi",
     "arrow-array-59?/ffi",
@@ -85,7 +84,6 @@ tokio = { workspace = true, optional = true }
 inventory.workspace = true
 napi-sys = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
-pythonize = { workspace = true, optional = true }
 
 # The crates that only the `python` and `node` features add, again for a
 # target that never holds, so that nothing builds them here. Cargo locks the
@@ -94,7 +92,6 @@ pythonize = { workspace = true, optional = true }
 [target.'cfg(any())'.dependencies]
 napi-sys.workspace = true
 pyo3.workspace = true
-pythonize.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

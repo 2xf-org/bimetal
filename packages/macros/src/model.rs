@@ -58,7 +58,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
     let type_name = ident.unraw().to_string();
     let docs = attributes::docs_tokens(&input.attrs);
-    let id = quote!(concat!(module_path!(), "::", #type_name).to_owned());
+    let id = quote!(concat!(module_path!(), "::", #type_name));
     attributes::reject_type_attributes(&input.attrs)?;
     // The registration renders the field types outside the type's `impl`,
     // where `Self` names nothing, so a recursive type names itself.
@@ -91,15 +91,13 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let registration = registration::submit_type(&type_name, &id, &id, &docs, &shape);
     Ok(quote! {
         impl ::bimetal::ContractType for #ident {
+            const NEEDS_PLAN: bool = true;
+
             type Crossing = ::bimetal::crossing::Serde;
 
+            #[cold]
             fn type_ref() -> ::bimetal::ir::TypeRef {
-                ::bimetal::ir::TypeRef::Named {
-                    identity: ::bimetal::ir::DefinitionId::new(
-                        env!("CARGO_PKG_NAME"),
-                        #id,
-                    ),
-                }
+                ::bimetal::__private::named_type_ref(env!("CARGO_PKG_NAME"), #id)
             }
 
             #check_rules
@@ -227,10 +225,10 @@ fn enum_shape(attrs: &[Attribute], data: &DataEnum) -> syn::Result<ModelShape> {
         }
     });
     Ok(ModelShape {
-        shape: quote!(::bimetal::ir::TypeShape::TaggedEnum {
-            tag: #tag.to_owned(),
-            variants: vec![#(#definitions),*],
-        }),
+        shape: quote!(::bimetal::registry::tagged_enum(
+            #tag,
+            vec![#(#definitions),*],
+        )),
         check,
     })
 }
@@ -281,14 +279,23 @@ fn variant_tokens(variant: &Variant, serde: &SerdeContainer) -> syn::Result<Mode
             ));
         }
     };
-    let definitions = fields.iter().map(|field| &field.definition);
+    let definition = if fields.is_empty() {
+        quote!(::bimetal::registry::unit_variant_def(
+            #rust_name,
+            #wire_name,
+            #docs,
+        ))
+    } else {
+        let definitions = fields.iter().map(|field| &field.definition);
+        quote!(::bimetal::registry::enum_variant_def(
+            #rust_name,
+            #wire_name,
+            #docs,
+            vec![#(#definitions),*],
+        ))
+    };
     Ok(ModelVariant {
-        definition: quote!(::bimetal::ir::EnumVariantDef {
-            rust_name: #rust_name.to_owned(),
-            wire_name: #wire_name.to_owned(),
-            docs: #docs,
-            fields: vec![#(#definitions),*],
-        }),
+        definition,
         check_arm,
         needs_check,
     })
@@ -412,12 +419,12 @@ fn external_variant_tokens(variant: &Variant, serde: &SerdeContainer) -> syn::Re
         }
     };
     Ok(ModelVariant {
-        definition: quote!(::bimetal::ir::ExternalVariantDef {
-            rust_name: #rust_name.to_owned(),
-            wire_name: #wire_name.to_owned(),
-            docs: #docs,
-            payload: #payload,
-        }),
+        definition: quote!(::bimetal::registry::external_variant_def(
+            #rust_name,
+            #wire_name,
+            #docs,
+            #payload,
+        )),
         check_arm,
         needs_check,
     })

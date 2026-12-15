@@ -24,6 +24,7 @@ mod render;
 pub(crate) use api::RESOURCE_MEMBERS;
 pub(crate) use context::{API_ALIAS_PREFIX, ARROW_NAMESPACE, MODELS_ALIAS_PREFIX};
 pub(crate) use package::{
-    NATIVE_DIRECTORY, NATIVE_READY, NODE_ADDON, Native, RUNTIME_MODULE, WASM_MODULE, emit,
+    NATIVE_DIRECTORY, NATIVE_READY, NODE_ADDON, Native, RUNTIME_MODULE, WASM_MODULE, emit_modules,
+    emit_wasm,
 };
 pub(crate) use render::{JSON_VALUE, RECORD_BATCH_SOURCE, RECORD_BATCH_STREAM, parameter_name};

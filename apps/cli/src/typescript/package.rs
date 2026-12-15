@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use bimetal_ir::Namespace;
@@ -15,7 +15,7 @@ use wasm_bindgen_cli_support::Bindgen;
 
 use crate::contract::{Contract, SchemaTable};
 use crate::literal;
-use crate::output;
+use crate::output::StagedHost;
 
 use super::api;
 use super::context::TypeScriptContext;
@@ -63,10 +63,12 @@ const TYPESCRIPT_INDEX: &str = "export * from \"./models.js\";\nexport * from \"
 /// root exports.
 pub(crate) const NATIVE_READY: &str = "nativeReady";
 
-/// The Rust code that the package runs.
+/// The backend whose TypeScript loader and declarations [`emit_modules`] emits.
+#[derive(Clone, Copy)]
 pub(crate) enum Native<'build> {
-    /// The WebAssembly module at this path, which the package ships.
-    Wasm(&'build Path),
+    /// The WebAssembly backend; [`emit_wasm`] emits wasm-bindgen's files once
+    /// the Wasm module finishes compiling.
+    Wasm,
     /// The Node.js addon, which `bimetal build` installs as
     /// `native/native.node` for each platform, built from the contract with
     /// this hash.
@@ -76,20 +78,18 @@ pub(crate) enum Native<'build> {
     },
 }
 
-/// Emit JavaScript and declarations, and wasm-bindgen's artifacts for the
-/// Wasm backend, into `<root>/<directory>`, as they go in the npm project.
-pub(crate) fn emit(
+/// Emit JavaScript and declarations under `directory`, staged in memory as
+/// they go in the npm project. For the Wasm backend, call [`emit_wasm`] once
+/// the Wasm module finishes compiling.
+pub(crate) fn emit_modules(
     directory: &str,
     contract: &Contract<'_>,
-    native: &Native<'_>,
-    root: &Path,
-) -> Result<()> {
-    let package = root.join(directory);
+    native: Native<'_>,
+) -> Result<StagedHost> {
+    let mut staged = StagedHost::default();
+    let package = PathBuf::from(directory);
     let (loader, declarations, close) = match native {
-        Native::Wasm(module) => {
-            emit_wasm(module, &package.join(NATIVE_DIRECTORY))?;
-            (WASM_LOADER.to_owned(), WASM_DECLARATIONS, WASM_CLOSE)
-        }
+        Native::Wasm => (WASM_LOADER.to_owned(), WASM_DECLARATIONS, WASM_CLOSE),
         // The loader checks the addon's contract, as the Python package
         // checks its extension's.
         Native::Node { contract_hash } => (
@@ -102,9 +102,9 @@ pub(crate) fn emit(
         ),
     };
     if contract.uses_arrow() {
-        output::write(
-            &package.join(format!("{ARROW_MODULE}.js")),
-            &module::generated_typescript(ARROW_SOURCE),
+        staged.write(
+            package.join(format!("{ARROW_MODULE}.js")),
+            module::generated_typescript(ARROW_SOURCE),
         )?;
     }
     let schemas = RefCell::new(SchemaTable::default());
@@ -116,9 +116,16 @@ pub(crate) fn emit(
         // Each module imports what its own code uses.
         let models_context = TypeScriptContext::new(contract, namespace, &schemas);
         let api_context = TypeScriptContext::new(contract, namespace, &schemas);
-        models::typescript_models(items, &models_context)?
-            .write(&namespace_package, MODELS_MODULE)?;
-        api::typescript_api(items, close, &api_context)?.write(&namespace_package, API_MODULE)?;
+        models::typescript_models(items, &models_context)?.stage(
+            &namespace_package,
+            MODELS_MODULE,
+            &mut staged,
+        )?;
+        api::typescript_api(items, close, &api_context)?.stage(
+            &namespace_package,
+            API_MODULE,
+            &mut staged,
+        )?;
         let mut index = TYPESCRIPT_INDEX.to_owned();
         // The runtime is private, so the root re-exports its one public value.
         if *namespace == Namespace::root() {
@@ -131,19 +138,19 @@ pub(crate) fn emit(
             javascript: index.clone(),
             declarations: index,
         }
-        .write(&namespace_package, "index")?;
+        .stage(&namespace_package, "index", &mut staged)?;
     }
     Module {
         javascript: typescript_runtime(&loader, &schemas.borrow()),
         declarations: declarations.to_owned(),
     }
-    .write(&package, RUNTIME_MODULE)?;
-    Ok(())
+    .stage(&package, RUNTIME_MODULE, &mut staged)?;
+    Ok(staged)
 }
 
 /// Emit wasm-bindgen's loader, its declarations, and the module itself,
-/// built from `wasm`, into `native`.
-fn emit_wasm(wasm: &Path, native: &Path) -> Result<()> {
+/// built from `wasm`, into `staged` under `<directory>/native`.
+pub(crate) fn emit_wasm(directory: &str, wasm: &Path, staged: &mut StagedHost) -> Result<()> {
     let bindgen_output = tempfile::tempdir()?;
     let mut bindgen = Bindgen::new();
     bindgen
@@ -157,20 +164,19 @@ fn emit_wasm(wasm: &Path, native: &Path) -> Result<()> {
         .out_name("native")
         .generate(bindgen_output.path())
         .context("failed to generate TypeScript WebAssembly bindings")?;
+    let native = PathBuf::from(directory).join(NATIVE_DIRECTORY);
     let bindings = fs::read_to_string(bindgen_output.path().join("native.js"))?;
-    output::write(
-        &native.join("native.js"),
-        &module::generated_typescript(&guard_native_exports(&bindings)?),
+    staged.write(
+        native.join("native.js"),
+        module::generated_typescript(&guard_native_exports(&bindings)?),
     )?;
     let declarations = fs::read_to_string(bindgen_output.path().join("native.d.ts"))?;
-    output::write(
-        &native.join("native.d.ts"),
-        &module::generated_typescript(&declarations),
+    staged.write(
+        native.join("native.d.ts"),
+        module::generated_typescript(&declarations),
     )?;
-    fs::copy(
-        bindgen_output.path().join(WASM_MODULE),
-        native.join(WASM_MODULE),
-    )?;
+    let wasm_bytes = fs::read(bindgen_output.path().join(WASM_MODULE))?;
+    staged.write_bytes(native.join(WASM_MODULE), wasm_bytes)?;
     Ok(())
 }
 
@@ -182,7 +188,9 @@ fn typescript_runtime(loader: &str, schemas: &SchemaTable) -> String {
     if !schemas.entries().is_empty() {
         source.push('\n');
         for schema in schemas.entries() {
-            let _ = writeln!(source, "  {},", render::spec_literal(schema));
+            source.push_str("  ");
+            render::push_spec_literal(&mut source, schema);
+            source.push_str(",\n");
         }
     }
     source.push_str("];\n");

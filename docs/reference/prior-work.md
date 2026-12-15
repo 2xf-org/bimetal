@@ -6,7 +6,7 @@ Bimetal stands on a lot of other people's work. These are what it uses and borro
 | --- | --- | --- |
 | [PyO3](https://github.com/PyO3/pyo3) | Rust types as native Python objects, with the interpreter lock in the type system | The Python extension. The macros emit PyO3 wrappers |
 | [maturin](https://github.com/PyO3/maturin) | One command that builds a Rust crate into a wheel | The shape of `bimetal build`. Bimetal builds and tags its own wheels through `pdm_build.py` |
-| [pythonize](https://github.com/davidhewitt/pythonize) | Serde to Python objects, without JSON | How models cross in Python |
+| [pythonize](https://github.com/davidhewitt/pythonize) | Serde to Python objects, without JSON | Plain Python conversion follows its conventions |
 | [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) | High-level calls between Wasm and JavaScript | The Wasm wrappers, and `wasm-bindgen-cli-support` generates the module's glue |
 | [serde-wasm-bindgen](https://github.com/RReverser/serde-wasm-bindgen) | Serde to JavaScript values, without JSON | How models cross in Wasm. The addon's deserializer follows its checks and messages |
 | [Node-API](https://nodejs.org/api/n-api.html), through [napi-sys](https://github.com/napi-rs/napi-rs) | A stable ABI for Node.js addons | The addon, written on the raw API, behind safe handles |

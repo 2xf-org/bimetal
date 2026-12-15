@@ -50,8 +50,9 @@ pub fn register(
     package_name: &str,
     package_version: &str,
 ) -> PyResult<()> {
-    let contract_hash = registry::contract_hash(package_name, package_version)
+    let (contract_hash, types) = registry::contract_hash_and_types(package_name, package_version)
         .map_err(|error| PyImportError::new_err(error.to_string()))?;
+    crate::convert::python_plan::seed_types(types);
     // The generated package's runtime module, beside this one, registers its
     // model and error classes.
     if let Some((package, _)) = module.name()?.to_str()?.rsplit_once('.') {

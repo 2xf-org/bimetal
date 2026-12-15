@@ -552,11 +552,11 @@ pub(super) fn export_options(
     Ok(options)
 }
 
-/// Render normalized Rust documentation as an optional owned string expression.
+/// Render normalized Rust documentation as an optional static string expression.
 pub(super) fn docs_tokens(attrs: &[Attribute]) -> TokenStream2 {
     match docs_text(attrs) {
-        Some(docs) => quote!(Some(#docs.to_owned())),
-        None => quote!(None),
+        Some(docs) => quote!(::core::option::Option::Some(#docs)),
+        None => quote!(::core::option::Option::None),
     }
 }
 

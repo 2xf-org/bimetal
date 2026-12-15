@@ -4,13 +4,61 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ChildStderr;
 
-use serde_json::Value;
+use serde::Deserialize;
+
+/// A typed Cargo JSON message carrying only the fields Bimetal inspects.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "reason")]
+pub(crate) enum CargoMessage {
+    #[serde(rename = "compiler-artifact")]
+    CompilerArtifact {
+        #[serde(default)]
+        package_id: String,
+        #[serde(default)]
+        target: ArtifactTarget,
+        #[serde(default)]
+        filenames: Vec<String>,
+    },
+    #[serde(rename = "compiler-message")]
+    CompilerMessage {
+        #[serde(default)]
+        message: DiagnosticMessage,
+    },
+    #[serde(rename = "build-script-executed")]
+    BuildScriptExecuted {
+        #[serde(default)]
+        package_id: String,
+        #[serde(default)]
+        out_dir: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// The target metadata of a `compiler-artifact` message.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ArtifactTarget {
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) crate_types: Vec<String>,
+}
+
+/// The rendered diagnostic inside a `compiler-message`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DiagnosticMessage {
+    #[serde(default)]
+    pub(crate) level: String,
+    #[serde(default)]
+    pub(crate) rendered: Option<String>,
+}
 
 /// Return the JSON messages in Cargo's output.
 #[must_use]
-pub(crate) fn parse(output: &[u8]) -> Vec<Value> {
+pub(crate) fn parse(output: &[u8]) -> Vec<CargoMessage> {
     String::from_utf8_lossy(output)
         .lines()
+        .filter(|line| line.starts_with('{'))
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
 }
@@ -18,27 +66,21 @@ pub(crate) fn parse(output: &[u8]) -> Vec<Value> {
 /// Return every file that Cargo reported for the `cdylib` target of the
 /// package `package_id`, such as its libraries and their debug symbols.
 #[must_use]
-pub(crate) fn cdylib_files(messages: &[Value], package_id: &str) -> Vec<PathBuf> {
+pub(crate) fn cdylib_files(messages: &[CargoMessage], package_id: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for message in messages {
-        if message["reason"] != "compiler-artifact" || message["package_id"] != package_id {
-            continue;
-        }
-        let Some(crate_types) = message["target"]["crate_types"].as_array() else {
-            continue;
-        };
-        if !crate_types.iter().any(|value| value == "cdylib") {
-            continue;
-        }
-        let Some(filenames) = message["filenames"].as_array() else {
+        let CargoMessage::CompilerArtifact {
+            package_id: id,
+            target,
+            filenames,
+        } = message
+        else {
             continue;
         };
-        files.extend(
-            filenames
-                .iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from),
-        );
+        if id != package_id || !target.crate_types.iter().any(|kind| kind == "cdylib") {
+            continue;
+        }
+        files.extend(filenames.iter().map(PathBuf::from));
     }
     files
 }
@@ -47,14 +89,19 @@ pub(crate) fn cdylib_files(messages: &[Value], package_id: &str) -> Vec<PathBuf>
 /// as `warning`, `selected` accepts, as rustc rendered them.
 #[must_use]
 pub(crate) fn compiler_messages(
-    messages: &[Value],
+    messages: &[CargoMessage],
     selected: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     messages
         .iter()
-        .filter(|message| message["reason"] == "compiler-message")
-        .filter(|message| message["message"]["level"].as_str().is_some_and(&selected))
-        .filter_map(|message| message["message"]["rendered"].as_str().map(str::to_owned))
+        .filter_map(|message| match message {
+            CargoMessage::CompilerMessage { message }
+                if !message.level.is_empty() && selected(&message.level) =>
+            {
+                message.rendered.clone()
+            }
+            _ => None,
+        })
         .collect()
 }
 

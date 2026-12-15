@@ -32,6 +32,12 @@ pub trait ContractType {
     #[doc(hidden)]
     const HAS_RULES: bool = false;
 
+    /// Whether this type or a value inside it may need a non-plain Python
+    /// boundary plan (models, enums, dates, date-times, or durations). Plain
+    /// types skip `ValuePlan` initialization and `Dumped` checks completely.
+    #[doc(hidden)]
+    const NEEDS_PLAN: bool = false;
+
     /// How a whole parameter or return value of this type crosses:
     /// [`crossing::Resource`] for a resource, and [`crossing::Serde`] for
     /// every other type, including an `Option` or a `Vec` of resources, which
@@ -131,6 +137,8 @@ impl ContractType for str {
 }
 
 impl ContractType for DateTime<Utc> {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -139,6 +147,8 @@ impl ContractType for DateTime<Utc> {
 }
 
 impl ContractType for NaiveDate {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -195,6 +205,8 @@ impl ContractType for alloy_primitives::Bytes {
 }
 
 impl ContractType for DateTime<FixedOffset> {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -213,6 +225,7 @@ impl ContractType for Value {
 impl<T: ContractType> ContractType for Option<T> {
     const SEQUENCE: Option<&'static str> = T::SEQUENCE;
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -234,6 +247,7 @@ impl<T: ContractType> ContractType for Option<T> {
 impl<T: ContractType> ContractType for Vec<T> {
     const SEQUENCE: Option<&'static str> = Some("a list");
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -255,6 +269,7 @@ impl<T: ContractType> ContractType for Vec<T> {
 impl<T: ContractType> ContractType for [T] {
     const SEQUENCE: Option<&'static str> = Some("a list");
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -279,6 +294,7 @@ impl<T: ContractType> ContractType for [T] {
 
 impl<T: ContractType> ContractType for BTreeMap<String, T> {
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -299,6 +315,7 @@ impl<T: ContractType> ContractType for BTreeMap<String, T> {
 
 impl<T: ContractType, S: BuildHasher> ContractType for HashMap<String, T, S> {
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -334,6 +351,7 @@ fn check_map_rules<'a, T: ContractType + 'a>(
 impl<T: ContractType + ?Sized> ContractType for &T {
     const SEQUENCE: Option<&'static str> = T::SEQUENCE;
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -368,6 +386,8 @@ impl ContractType for PathBuf {
 }
 
 impl ContractType for Duration {
+    const NEEDS_PLAN: bool = true;
+
     type Crossing = crossing::Serde;
 
     fn type_ref() -> TypeRef {
@@ -379,6 +399,7 @@ impl ContractType for Duration {
 impl<T: ContractType, const N: usize> ContractType for [T; N] {
     const SEQUENCE: Option<&'static str> = Some("a tuple");
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -406,6 +427,7 @@ impl<T: ContractType, const N: usize> ContractType for [T; N] {
 impl<T: ContractType + ?Sized> ContractType for Box<T> {
     const SEQUENCE: Option<&'static str> = T::SEQUENCE;
     const HAS_RULES: bool = T::HAS_RULES;
+    const NEEDS_PLAN: bool = T::NEEDS_PLAN;
 
     type Crossing = crossing::Serde;
 
@@ -427,6 +449,7 @@ macro_rules! tuple {
         impl<$($name: ContractType),+> ContractType for ($($name,)+) {
             const SEQUENCE: Option<&'static str> = Some("a tuple");
             const HAS_RULES: bool = $($name::HAS_RULES)||+;
+            const NEEDS_PLAN: bool = $($name::NEEDS_PLAN)||+;
 
             type Crossing = crossing::Serde;
 
@@ -497,6 +520,7 @@ mod tests {
 
     impl ContractType for Ruled {
         const HAS_RULES: bool = true;
+        const NEEDS_PLAN: bool = true;
         type Crossing = crossing::Serde;
 
         fn type_ref() -> TypeRef {
@@ -522,5 +546,27 @@ mod tests {
         assert!(has_rules::<(u32, Ruled)>());
         assert!(has_rules::<[Ruled; 2]>());
         assert!(has_rules::<Box<Ruled>>());
+    }
+
+    #[test]
+    fn needs_plan_propagates_through_containers() {
+        fn needs_plan<T: ContractType>() -> bool {
+            T::NEEDS_PLAN
+        }
+
+        assert!(!needs_plan::<u32>());
+        assert!(!needs_plan::<String>());
+        assert!(!needs_plan::<Vec<String>>());
+        assert!(!needs_plan::<BTreeMap<String, Option<(u8, String)>>>());
+        assert!(needs_plan::<DateTime<Utc>>());
+        assert!(needs_plan::<NaiveDate>());
+        assert!(needs_plan::<Duration>());
+        assert!(needs_plan::<Option<DateTime<Utc>>>());
+        assert!(needs_plan::<Vec<Duration>>());
+        assert!(needs_plan::<BTreeMap<String, NaiveDate>>());
+        assert!(needs_plan::<HashMap<String, Ruled>>());
+        assert!(needs_plan::<(u32, Duration)>());
+        assert!(needs_plan::<[NaiveDate; 2]>());
+        assert!(needs_plan::<Box<Ruled>>());
     }
 }

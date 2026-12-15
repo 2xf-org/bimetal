@@ -2,7 +2,7 @@
 //! options that cannot tell `None` from `Some`, constants that JSON cannot
 //! hold, and Arrow streams, which TypeScript passes only to async calls.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::iter;
 
 use anyhow::Result;
@@ -167,6 +167,22 @@ fn validate_fields(
         fields.iter().map(|field| field.wire_name.as_str()),
         problems,
     );
+    let wire_owners: HashMap<&str, (&str, Option<&str>)> =
+        if packages.python.is_some() && fields.len() > 1 {
+            let mut map: HashMap<&str, (&str, Option<&str>)> = HashMap::with_capacity(fields.len());
+            for field in fields {
+                map.entry(field.wire_name.as_str())
+                    .and_modify(|(first, second)| {
+                        if second.is_none() && *first != field.rust_name.as_str() {
+                            *second = Some(field.rust_name.as_str());
+                        }
+                    })
+                    .or_insert((field.rust_name.as_str(), None));
+            }
+            map
+        } else {
+            HashMap::new()
+        };
     for (field, python_name) in fields.iter().zip(python_names) {
         if packages.typescript.is_some() && field.wire_name == PROTOTYPE_KEY {
             problems.push(format!(
@@ -174,16 +190,20 @@ fn validate_fields(
                 field.rust_name
             ));
         }
-        let other = fields
-            .iter()
-            .find(|other| other.wire_name == *python_name && other.rust_name != field.rust_name);
         if packages.python.is_some()
-            && let Some(other) = other
+            && let Some(&(first, second)) = wire_owners.get(python_name.as_str())
         {
-            problems.push(format!(
-                "field `{}` of `{owner}` has the Python name `{python_name}`, which field `{}` crosses as, so Pydantic would read one for the other; rename one",
-                field.rust_name, other.rust_name
-            ));
+            let other = if first != field.rust_name {
+                Some(first)
+            } else {
+                second
+            };
+            if let Some(other_name) = other {
+                problems.push(format!(
+                    "field `{}` of `{owner}` has the Python name `{python_name}`, which field `{other_name}` crosses as, so Pydantic would read one for the other; rename one",
+                    field.rust_name
+                ));
+            }
         }
     }
 }

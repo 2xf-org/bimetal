@@ -124,18 +124,6 @@ impl<'context, 'env> Scope<'context, 'env> {
             )))
         }
     }
-
-    /// Deserialize the map value that waits in `next_value` for its key.
-    fn read_next_value<'de, V: DeserializeSeed<'de>>(
-        self,
-        next_value: &mut Option<Value<'env>>,
-        seed: V,
-    ) -> Result<V::Value, Error> {
-        let value = next_value
-            .take()
-            .expect("Serde reads each key before its value");
-        seed.deserialize(self.read(value))
-    }
 }
 
 /// A JavaScript value that Serde reads.
@@ -371,20 +359,40 @@ impl Deserializer<'_, '_> {
     }
 }
 
-impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
-    type Error = Error;
+/// Pre-dispatched value for [`Deserializer::deserialize_any`], keeping Node-API
+/// inspection non-generic.
+enum AnyValue<'context, 'env> {
+    Unit,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    String(String),
+    Bytes(Vec<u8>),
+    Seq(SeqAccess<'context, 'env>),
+    Map(MapAccess<'context, 'env>),
+    Invalid(Value<'env>),
+}
 
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+#[cold]
+#[inline(never)]
+fn missing_map_value() -> ! {
+    panic!("Serde reads each key before its value");
+}
+
+impl<'context, 'env> Deserializer<'context, 'env> {
+    #[inline(never)]
+    fn prepare_any(self) -> Result<AnyValue<'context, 'env>, Error> {
         let kind = self.kind()?;
         match kind {
-            Kind::Undefined | Kind::Null => return visitor.visit_unit(),
-            Kind::Boolean => return visitor.visit_bool(self.value.as_bool()?),
+            Kind::Undefined | Kind::Null => return Ok(AnyValue::Unit),
+            Kind::Boolean => return Ok(AnyValue::Bool(self.value.as_bool()?)),
             Kind::BigInt => {
                 if let Some(value) = self.value.as_i64()? {
-                    return visitor.visit_i64(value);
+                    return Ok(AnyValue::I64(value));
                 }
                 return match self.value.as_u64()? {
-                    Some(value) => visitor.visit_u64(value),
+                    Some(value) => Ok(AnyValue::U64(value)),
                     None => Err(de::Error::custom(
                         "Couldn't deserialize i64 or u64 from a BigInt outside i64::MIN..u64::MAX bounds",
                     )),
@@ -392,37 +400,151 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
             }
             Kind::Number => {
                 let value = self.value.as_f64()?;
-                return if is_safe_integer(value) {
-                    visitor.visit_i64(value as i64)
+                return Ok(if is_safe_integer(value) {
+                    AnyValue::I64(value as i64)
                 } else {
-                    visitor.visit_f64(value)
-                };
+                    AnyValue::F64(value)
+                });
             }
-            Kind::String => return visitor.visit_string(self.value.as_string()?),
+            Kind::String => return Ok(AnyValue::String(self.value.as_string()?)),
             _ => {}
         }
-        if self.value.is_array()? {
-            return self.deserialize_seq(visitor);
+        let value = self.value;
+        if value.is_array()? {
+            return Ok(match self.prepare_seq()? {
+                Some(seq) => AnyValue::Seq(seq),
+                None => AnyValue::Invalid(value),
+            });
         }
         if let Some(bytes) = self.as_bytes()? {
             // Serde reads an internally tagged enum through `deserialize_any`.
-            return visitor.visit_byte_buf(bytes);
+            return Ok(AnyValue::Bytes(bytes));
         }
         // An object is a map, as an internally tagged enum reads it, unless
         // it is an iterable other than a `Map`, such as a `Set`.
         if kind == Kind::Object {
-            if !self.value.has(self.scope.context.iterator_symbol()?)? {
-                return visitor.visit_map(EntriesAccess {
-                    entries: entries(self.value)?.into_iter(),
+            if !value.has(self.scope.context.iterator_symbol()?)? {
+                return Ok(AnyValue::Map(MapAccess::Entries(EntriesAccess {
+                    entries: entries(value)?.into_iter(),
                     next_value: None,
                     scope: self.scope.inner()?,
+                })));
+            }
+            if self.scope.context.is_map(value)? {
+                return Ok(match self.prepare_map()? {
+                    Some(map) => AnyValue::Map(map),
+                    None => AnyValue::Invalid(value),
                 });
             }
-            if self.scope.context.is_map(self.value)? {
-                return self.deserialize_map(visitor);
-            }
         }
-        Err(self.invalid_type(&visitor))
+        Ok(AnyValue::Invalid(value))
+    }
+
+    #[inline(never)]
+    fn prepare_seq(self) -> Result<Option<SeqAccess<'context, 'env>>, Error> {
+        if self.value.is_array()? {
+            return Ok(Some(SeqAccess::Array(ArrayAccess {
+                array: self.value,
+                index: 0,
+                length: self.value.array_length()?,
+                scope: self.scope.inner()?,
+            })));
+        }
+        let kind = self.kind()?;
+        match JsIterator::of(self.scope.context, self.value, kind)? {
+            Some(iterator) => Ok(Some(SeqAccess::Iterator(IteratorAccess {
+                iterator,
+                scope: self.scope.inner()?,
+            }))),
+            None => Ok(None),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_map(self) -> Result<Option<MapAccess<'context, 'env>>, Error> {
+        let kind = self.kind()?;
+        if kind == Kind::Object && !self.value.has(self.scope.context.iterator_symbol()?)? {
+            return Ok(Some(MapAccess::Entries(EntriesAccess {
+                entries: entries(self.value)?.into_iter(),
+                next_value: None,
+                scope: self.scope.inner()?,
+            })));
+        }
+        if let Some(iterator) = JsIterator::of(self.scope.context, self.value, kind)? {
+            return Ok(Some(MapAccess::Pairs(PairsAccess {
+                iterator,
+                next_value: None,
+                scope: self.scope.inner()?,
+            })));
+        }
+        if kind != Kind::Object {
+            return Ok(None);
+        }
+        Ok(Some(MapAccess::Entries(EntriesAccess {
+            entries: entries(self.value)?.into_iter(),
+            next_value: None,
+            scope: self.scope.inner()?,
+        })))
+    }
+
+    #[inline(never)]
+    fn prepare_struct(
+        self,
+        fields: &'static [&'static str],
+    ) -> Result<Option<ObjectAccess<'context, 'env>>, Error> {
+        if self.kind()? != Kind::Object {
+            return Ok(None);
+        }
+        Ok(Some(ObjectAccess {
+            object: self.value,
+            fields: fields.iter(),
+            next_value: None,
+            scope: self.scope.inner()?,
+        }))
+    }
+
+    #[inline(never)]
+    fn prepare_enum(self) -> Result<Option<EnumAccess<'context, 'env>>, Error> {
+        let kind = self.kind()?;
+        if kind == Kind::String {
+            Ok(Some(EnumAccess {
+                tag: self.value,
+                payload: self.value.env().undefined(),
+                scope: self.scope,
+            }))
+        } else if kind == Kind::Object {
+            let mut entries = entries(self.value)?;
+            if entries.len() != 1 {
+                return Err(de::Error::invalid_length(entries.len(), &"1"));
+            }
+            let (tag, payload) = entries.remove(0);
+            Ok(Some(EnumAccess {
+                tag,
+                payload,
+                scope: self.scope.inner()?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.prepare_any()? {
+            AnyValue::Unit => visitor.visit_unit(),
+            AnyValue::Bool(value) => visitor.visit_bool(value),
+            AnyValue::I64(value) => visitor.visit_i64(value),
+            AnyValue::U64(value) => visitor.visit_u64(value),
+            AnyValue::F64(value) => visitor.visit_f64(value),
+            AnyValue::String(value) => visitor.visit_string(value),
+            AnyValue::Bytes(bytes) => visitor.visit_byte_buf(bytes),
+            AnyValue::Seq(seq) => visitor.visit_seq(seq),
+            AnyValue::Map(map) => visitor.visit_map(map),
+            AnyValue::Invalid(value) => Err(invalid_type_of(value, &visitor)),
+        }
     }
 
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -590,21 +712,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        if self.value.is_array()? {
-            return visitor.visit_seq(ArrayAccess {
-                array: self.value,
-                index: 0,
-                length: self.value.array_length()?,
-                scope: self.scope.inner()?,
-            });
-        }
-        let kind = self.kind()?;
-        match JsIterator::of(self.scope.context, self.value, kind)? {
-            Some(iterator) => visitor.visit_seq(IteratorAccess {
-                iterator,
-                scope: self.scope.inner()?,
-            }),
-            None => Err(self.invalid_type(&visitor)),
+        let value = self.value;
+        match self.prepare_seq()? {
+            Some(seq) => visitor.visit_seq(seq),
+            None => Err(invalid_type_of(value, &visitor)),
         }
     }
 
@@ -628,29 +739,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
     /// Read an iterable of `[key, value]` pairs, or else an object's own
     /// enumerable string-keyed properties, as `Object.entries` lists them.
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        let kind = self.kind()?;
-        if kind == Kind::Object && !self.value.has(self.scope.context.iterator_symbol()?)? {
-            return visitor.visit_map(EntriesAccess {
-                entries: entries(self.value)?.into_iter(),
-                next_value: None,
-                scope: self.scope.inner()?,
-            });
+        let value = self.value;
+        match self.prepare_map()? {
+            Some(map) => visitor.visit_map(map),
+            None => Err(invalid_type_of(value, &visitor)),
         }
-        if let Some(iterator) = JsIterator::of(self.scope.context, self.value, kind)? {
-            return visitor.visit_map(PairsAccess {
-                iterator,
-                next_value: None,
-                scope: self.scope.inner()?,
-            });
-        }
-        if kind != Kind::Object {
-            return Err(self.invalid_type(&visitor));
-        }
-        visitor.visit_map(EntriesAccess {
-            entries: entries(self.value)?.into_iter(),
-            next_value: None,
-            scope: self.scope.inner()?,
-        })
     }
 
     /// Read each field by its name, and skip one that is `undefined` and not
@@ -661,15 +754,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        if self.kind()? != Kind::Object {
-            return Err(self.invalid_type(&visitor));
+        let value = self.value;
+        match self.prepare_struct(fields)? {
+            Some(access) => visitor.visit_map(access),
+            None => Err(invalid_type_of(value, &visitor)),
         }
-        visitor.visit_map(ObjectAccess {
-            object: self.value,
-            fields: fields.iter(),
-            next_value: None,
-            scope: self.scope.inner()?,
-        })
     }
 
     /// Read `"Variant"` as a unit variant, and `{"Variant": payload}` as any
@@ -680,28 +769,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, '_> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        let kind = self.kind()?;
-        let access = if kind == Kind::String {
-            EnumAccess {
-                tag: self.value,
-                payload: self.value.env().undefined(),
-                scope: self.scope,
-            }
-        } else if kind == Kind::Object {
-            let mut entries = entries(self.value)?;
-            if entries.len() != 1 {
-                return Err(de::Error::invalid_length(entries.len(), &"1"));
-            }
-            let (tag, payload) = entries.remove(0);
-            EnumAccess {
-                tag,
-                payload,
-                scope: self.scope.inner()?,
-            }
-        } else {
-            return Err(self.invalid_type(&visitor));
-        };
-        visitor.visit_enum(access)
+        let value = self.value;
+        match self.prepare_enum()? {
+            Some(access) => visitor.visit_enum(access),
+            None => Err(invalid_type_of(value, &visitor)),
+        }
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -762,6 +834,54 @@ fn entries<'env>(object: Value<'env>) -> Result<Vec<(Value<'env>, Value<'env>)>,
     Ok(entries)
 }
 
+/// Unified `SeqAccess` over a JavaScript array or iterator, avoiding duplicate
+/// `Visitor::visit_seq` monomorphizations per collection type.
+enum SeqAccess<'context, 'env> {
+    Array(ArrayAccess<'context, 'env>),
+    Iterator(IteratorAccess<'context, 'env>),
+}
+
+impl<'context, 'env> SeqAccess<'context, 'env> {
+    #[inline(never)]
+    fn next_element_reader(&mut self) -> Result<Option<Deserializer<'context, 'env>>, Error> {
+        match self {
+            Self::Array(array) => {
+                if array.index >= array.length {
+                    return Ok(None);
+                }
+                let element = array.array.element(array.index)?;
+                array.index += 1;
+                Ok(Some(array.scope.read(element)))
+            }
+            Self::Iterator(iterator) => Ok(iterator
+                .iterator
+                .next()?
+                .map(|value| iterator.scope.read(value))),
+        }
+    }
+}
+
+impl<'de> de::SeqAccess<'de> for SeqAccess<'_, '_> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, Error> {
+        let Some(reader) = self.next_element_reader()? else {
+            return Ok(None);
+        };
+        seed.deserialize(reader).map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        match self {
+            Self::Array(array) => usize::try_from(array.length - array.index).ok(),
+            Self::Iterator(_) => None,
+        }
+    }
+}
+
 /// The elements of an array, by index, up to its length when Rust started
 /// reading it.
 struct ArrayAccess<'context, 'env> {
@@ -771,42 +891,82 @@ struct ArrayAccess<'context, 'env> {
     scope: Scope<'context, 'env>,
 }
 
-impl<'de> de::SeqAccess<'de> for ArrayAccess<'_, '_> {
-    type Error = Error;
-
-    fn next_element_seed<T: DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Error> {
-        if self.index >= self.length {
-            return Ok(None);
-        }
-        let element = self.array.element(self.index)?;
-        self.index += 1;
-        seed.deserialize(self.scope.read(element)).map(Some)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        usize::try_from(self.length - self.index).ok()
-    }
-}
-
 /// The values of a JavaScript iterator, as a sequence.
 struct IteratorAccess<'context, 'env> {
     iterator: JsIterator<'env>,
     scope: Scope<'context, 'env>,
 }
 
-impl<'de> de::SeqAccess<'de> for IteratorAccess<'_, '_> {
+/// Unified `MapAccess` over object entries or iterable pairs, avoiding
+/// duplicate `Visitor::visit_map` monomorphizations per map type.
+enum MapAccess<'context, 'env> {
+    Entries(EntriesAccess<'context, 'env>),
+    Pairs(PairsAccess<'context, 'env>),
+}
+
+impl<'context, 'env> MapAccess<'context, 'env> {
+    #[inline(never)]
+    fn next_key_reader(&mut self) -> Result<Option<Deserializer<'context, 'env>>, Error> {
+        match self {
+            Self::Entries(entries) => {
+                let Some((key, value)) = entries.entries.next() else {
+                    return Ok(None);
+                };
+                entries.next_value = Some(value);
+                Ok(Some(entries.scope.read(key)))
+            }
+            Self::Pairs(pairs) => {
+                let Some(pair) = pairs.iterator.next()? else {
+                    return Ok(None);
+                };
+                pairs.next_value = Some(pair.element(1)?);
+                Ok(Some(pairs.scope.read(pair.element(0)?)))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn next_value_reader(&mut self) -> Deserializer<'context, 'env> {
+        match self {
+            Self::Entries(entries) => {
+                let value = entries
+                    .next_value
+                    .take()
+                    .unwrap_or_else(|| missing_map_value());
+                entries.scope.read(value)
+            }
+            Self::Pairs(pairs) => {
+                let value = pairs
+                    .next_value
+                    .take()
+                    .unwrap_or_else(|| missing_map_value());
+                pairs.scope.read(value)
+            }
+        }
+    }
+}
+
+impl<'de> de::MapAccess<'de> for MapAccess<'_, '_> {
     type Error = Error;
 
-    fn next_element_seed<T: DeserializeSeed<'de>>(
+    fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Error> {
-        match self.iterator.next()? {
-            Some(value) => seed.deserialize(self.scope.read(value)).map(Some),
-            None => Ok(None),
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        let Some(reader) = self.next_key_reader()? else {
+            return Ok(None);
+        };
+        seed.deserialize(reader).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        seed.deserialize(self.next_value_reader())
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        match self {
+            Self::Entries(entries) => Some(entries.entries.len()),
+            Self::Pairs(_) => None,
         }
     }
 }
@@ -819,54 +979,11 @@ struct PairsAccess<'context, 'env> {
     scope: Scope<'context, 'env>,
 }
 
-impl<'de> de::MapAccess<'de> for PairsAccess<'_, '_> {
-    type Error = Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
-        let Some(pair) = self.iterator.next()? else {
-            return Ok(None);
-        };
-        self.next_value = Some(pair.element(1)?);
-        seed.deserialize(self.scope.read(pair.element(0)?))
-            .map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        self.scope.read_next_value(&mut self.next_value, seed)
-    }
-}
-
 /// An object's entries, whose value waits for its key.
 struct EntriesAccess<'context, 'env> {
     entries: vec::IntoIter<(Value<'env>, Value<'env>)>,
     next_value: Option<Value<'env>>,
     scope: Scope<'context, 'env>,
-}
-
-impl<'de> de::MapAccess<'de> for EntriesAccess<'_, '_> {
-    type Error = Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
-        let Some((key, value)) = self.entries.next() else {
-            return Ok(None);
-        };
-        self.next_value = Some(value);
-        seed.deserialize(self.scope.read(key)).map(Some)
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        self.scope.read_next_value(&mut self.next_value, seed)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.entries.len())
-    }
 }
 
 /// A struct's fields, read by name from an object.
@@ -877,13 +994,9 @@ struct ObjectAccess<'context, 'env> {
     scope: Scope<'context, 'env>,
 }
 
-impl<'de> de::MapAccess<'de> for ObjectAccess<'_, '_> {
-    type Error = Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
+impl ObjectAccess<'_, '_> {
+    #[inline(never)]
+    fn next_present_field(&mut self) -> Result<Option<&'static str>, Error> {
         for field in &mut self.fields {
             let key = self.scope.context.names.string(field)?;
             let value = self.object.property(key)?;
@@ -893,17 +1006,31 @@ impl<'de> de::MapAccess<'de> for ObjectAccess<'_, '_> {
                 continue;
             }
             self.next_value = Some((value, kind));
-            let field: StrDeserializer<'_, Error> = field.into_deserializer();
-            return seed.deserialize(field).map(Some);
+            return Ok(Some(field));
         }
         Ok(None)
+    }
+}
+
+impl<'de> de::MapAccess<'de> for ObjectAccess<'_, '_> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        let Some(field) = self.next_present_field()? else {
+            return Ok(None);
+        };
+        let field: StrDeserializer<'_, Error> = field.into_deserializer();
+        seed.deserialize(field).map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
         let (value, kind) = self
             .next_value
             .take()
-            .expect("Serde reads each key before its value");
+            .unwrap_or_else(|| missing_map_value());
         seed.deserialize(self.scope.read_known(value, kind))
     }
 }

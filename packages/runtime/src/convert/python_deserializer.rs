@@ -1,125 +1,643 @@
-//! A Serde deserializer that reads a Python argument by its [`Plan`]: a
-//! model instance of its generated class from its fields, a `datetime` and a
-//! `date` from theirs, and a duration from its nanoseconds, with no dump
-//! through Pydantic, since the instance was validated when it was made.
+//! A Serde deserializer that reads Python values directly into Rust.
 //!
-//! It reads only what Pydantic would pass unchanged. Anything else, such as a
-//! dictionary passed for a model, fails, and the generated code then calls
-//! again with Pydantic's dump, which validates it. A plain value is read as
-//! `pythonize` reads it, but a bool only from a bool, where `pythonize` takes
-//! any object's truth, and a container item by item, so that the rule holds
-//! inside it.
+//! In native mode, it reads a value by its [`Plan`]: a model instance of its
+//! generated class from its fields, a `datetime` and a `date` from theirs, and
+//! a duration from its nanoseconds, with no dump through Pydantic, since the
+//! instance was validated when it was made. Anything else, such as a dictionary
+//! passed for a model, returns [`Error::Revalidate`] so the generated code
+//! calls again with Pydantic's dump.
+//!
+//! In plain mode (used for plain arguments, `Dumped` payloads, and standalone
+//! extensions), it reads Python primitives, lists, tuples, sequences, sets,
+//! dicts, mappings, and dataclasses directly, reporting `TypeError` and
+//! `ValueError` for invalid inputs.
 
 use std::fmt::{self, Display};
 
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::iter::BoundDictIterator;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
-use pythonize::Depythonizer;
-use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visitor};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyIterator, PyList, PyMapping,
+    PySequence, PySet, PyString, PyTuple,
+};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, Unexpected, Visitor};
 
 use super::python_plan::{ExternalForm, ExternalVariant, ModelPlan, NamedPlan, Plan};
 use super::python_time;
+use super::short_text::ShortText;
 
-/// How deep nested containers and models may go before falling back, preventing
+/// How deep nested containers and models may go before stopping, preventing
 /// native stack overflow on cyclic or deeply nested Python inputs.
 const MAX_DEPTH: usize = 128;
 
-/// Read `value` by `plan`.
+/// Read `value` by `plan` in native mode.
 ///
 /// # Errors
 ///
-/// Returns an [`Error`] when the value is not one that the plan reads as it
-/// is, or when Serde rejects it.
+/// Returns [`Error::Revalidate`] when the value is not one that the plan reads
+/// as it is, or [`Error::Python`] when Python code raises an exception.
 pub(crate) fn from_python<T: DeserializeOwned>(
     value: &Bound<'_, PyAny>,
     plan: &Plan,
 ) -> Result<T, Error> {
     T::deserialize(Reader {
-        value: value.clone(),
-        plan,
+        source: ReaderSource::Native(value.clone(), plan),
         depth: 0,
     })
 }
 
-/// Why a value cannot be read as it is, with the Python error that stopped
-/// the read, if one did.
+/// Read a plain Python value (a scalar, container, dumped payload, or
+/// standalone argument) directly into Rust.
+///
+/// # Errors
+///
+/// Returns `TypeError` when `value` has the wrong type, `ValueError` when the
+/// value is invalid for `T`, or any exception raised while reading it.
+pub(crate) fn from_plain<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
+    T::deserialize(Reader {
+        source: ReaderSource::Plain(value.clone()),
+        depth: 0,
+    })
+    .map_err(into_plain_error)
+}
+
+#[cold]
+#[inline(never)]
+fn into_plain_error(error: Error) -> PyErr {
+    match error {
+        Error::Python(error) => error,
+        Error::Revalidate => PyValueError::new_err("invalid value"),
+    }
+}
+
+/// Why a value could not be read: either a cheap fallback signal in native
+/// mode, or a concrete Python exception.
 #[derive(Debug)]
-pub(crate) struct Error(pub(crate) Option<PyErr>);
+pub(crate) enum Error {
+    Revalidate,
+    Python(PyErr),
+}
 
 impl Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("the argument needs Pydantic's dump")
+        match self {
+            Self::Revalidate => formatter.write_str("the argument needs Pydantic's dump"),
+            Self::Python(error) => Display::fmt(error, formatter),
+        }
     }
 }
 
 impl std::error::Error for Error {}
 
 impl de::Error for Error {
-    fn custom<T: Display>(_: T) -> Self {
-        Self(None)
+    fn custom<T: Display>(message: T) -> Self {
+        Self::Python(PyValueError::new_err(message.to_string()))
     }
 }
 
 impl From<PyErr> for Error {
     fn from(error: PyErr) -> Self {
-        Self(Some(error))
+        Self::Python(error)
     }
 }
 
-impl From<pythonize::PythonizeError> for Error {
-    fn from(_: pythonize::PythonizeError) -> Self {
-        Self(None)
+/// Error handling style for shared plain/native helpers.
+#[derive(Clone, Copy)]
+enum ErrorStyle {
+    Plain,
+    Revalidate,
+}
+
+fn next_depth(depth: usize, style: ErrorStyle) -> Result<usize, Error> {
+    if depth < MAX_DEPTH {
+        Ok(depth + 1)
+    } else {
+        Err(depth_error(style))
     }
 }
 
-/// Reads one Python value by one plan.
+#[cold]
+#[inline(never)]
+fn depth_error(style: ErrorStyle) -> Error {
+    match style {
+        ErrorStyle::Plain => Error::Python(PyValueError::new_err(format!(
+            "must nest at most {MAX_DEPTH} levels deep"
+        ))),
+        ErrorStyle::Revalidate => Error::Revalidate,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_type(obj: &Bound<'_, PyAny>) -> Error {
+    let name = obj
+        .get_type()
+        .qualname()
+        .map_or_else(|_| "unknown".to_owned(), |name| name.to_string());
+    Error::Python(PyTypeError::new_err(format!("unsupported type {name}")))
+}
+
+/// Source value carried by [`Reader`]. Keeping field names and duration fields
+/// inside the same deserializer avoids monomorphizing Serde visitors over
+/// multiple `Deserializer` types per struct field.
+enum ReaderSource<'a, 'py> {
+    /// Plain Python value, reporting `TypeError`/`ValueError` on mismatch.
+    Plain(Bound<'py, PyAny>),
+    /// Validated host object guided by a [`Plan`], signaling `Revalidate` on
+    /// mismatch without allocating Python exceptions.
+    Native(Bound<'py, PyAny>, &'a Plan),
+    /// Fields of an externally tagged struct variant's generated model class.
+    Fields(Bound<'py, PyAny>, &'a ModelPlan),
+    /// Wire field or variant name, avoiding any Python refcount traffic.
+    StaticStr(&'a str),
+    /// Numeric duration field (`secs` or `nanos`) without allocating a `PyInt`.
+    U64(u64),
+}
+
+/// Reads one Python or synthesized wire value.
 struct Reader<'a, 'py> {
-    value: Bound<'py, PyAny>,
-    plan: &'a Plan,
+    source: ReaderSource<'a, 'py>,
     depth: usize,
 }
 
+/// Pre-dispatched value for [`Reader::deserialize_any`], keeping Python type
+/// checks and plan matching non-generic.
+enum AnyValue<'a, 'py> {
+    Unit,
+    Bool(bool),
+    U64(u64),
+    I64(i64),
+    U128(u128),
+    I128(i128),
+    F64(f64),
+    PyStr(Bound<'py, PyString>),
+    ShortStr(ShortText),
+    StaticStr(&'a str),
+    Bytes(Bound<'py, PyBytes>),
+    None,
+    Some(Reader<'a, 'py>),
+    Seq(Items<'a, 'py>),
+    Map(PythonMap<'a, 'py>),
+}
+
+/// Pre-dispatched string source for [`Reader::deserialize_str`].
+enum StrValue<'a, 'py> {
+    Py(Bound<'py, PyString>),
+    Short(ShortText),
+    Static(&'a str),
+}
+
+/// Pre-dispatched sequence or bytes source for [`Reader::deserialize_seq`].
+enum SeqValue<'a, 'py> {
+    Items(Items<'a, 'py>),
+    Bytes(Bound<'py, PyBytes>),
+}
+
 impl<'a, 'py> Reader<'a, 'py> {
-    /// Return the next nesting depth, or fall back past [`MAX_DEPTH`].
-    fn inner(&self) -> Result<usize, Error> {
-        if self.depth < MAX_DEPTH {
-            Ok(self.depth + 1)
-        } else {
-            Err(Error(None))
+    #[inline(never)]
+    fn prepare_any(self) -> Result<AnyValue<'a, 'py>, Error> {
+        match self.source {
+            ReaderSource::StaticStr(text) => Ok(AnyValue::StaticStr(text)),
+            ReaderSource::U64(value) => Ok(AnyValue::U64(value)),
+            ReaderSource::Plain(value) => prepare_any_plain(value, self.depth, ErrorStyle::Plain),
+            ReaderSource::Fields(value, model) => Ok(AnyValue::Map(PythonMap::Fields(Fields::of(
+                &value, model, self.depth,
+            )?))),
+            ReaderSource::Native(value, Plan::Plain) => {
+                prepare_any_plain(value, self.depth, ErrorStyle::Revalidate)
+            }
+            ReaderSource::Native(value, Plan::DateTime) => Ok(AnyValue::ShortStr(
+                python_time::date_time_text(&value)?.ok_or(Error::Revalidate)?,
+            )),
+            ReaderSource::Native(value, Plan::Date) => Ok(AnyValue::ShortStr(
+                python_time::date_text(&value)?.ok_or(Error::Revalidate)?,
+            )),
+            ReaderSource::Native(value, Plan::Duration) => {
+                Ok(AnyValue::Map(PythonMap::Duration(DurationMap::of(&value)?)))
+            }
+            ReaderSource::Native(value, Plan::Bytes) => Ok(AnyValue::Bytes(
+                value
+                    .cast_into::<PyBytes>()
+                    .map_err(|_| Error::Revalidate)?,
+            )),
+            ReaderSource::Native(value, Plan::Option(item)) => {
+                if value.is_none() {
+                    Ok(AnyValue::None)
+                } else {
+                    Ok(AnyValue::Some(Reader {
+                        source: ReaderSource::Native(value, item),
+                        depth: self.depth,
+                    }))
+                }
+            }
+            ReaderSource::Native(value, Plan::List(item)) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(AnyValue::Seq(Items::native(
+                    value,
+                    ItemMode::NativeSame(item),
+                    depth,
+                )?))
+            }
+            ReaderSource::Native(value, Plan::Tuple(plans)) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(AnyValue::Seq(Items::native_tuple(value, plans, depth)?))
+            }
+            ReaderSource::Native(value, Plan::Map(plan)) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(AnyValue::Map(PythonMap::Entries(Entries::native_dict(
+                    value, plan, depth,
+                )?)))
+            }
+            ReaderSource::Native(value, Plan::Named(named)) => {
+                let py = value.py();
+                match named.plan(py)? {
+                    NamedPlan::Model(model) if value.get_type().is(model.class.bind(py)) => {
+                        let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                        Ok(AnyValue::Map(PythonMap::Fields(Fields::of(
+                            &value, model, depth,
+                        )?)))
+                    }
+                    NamedPlan::Tagged { variants, .. } => {
+                        let class = value.get_type();
+                        let model = variants
+                            .values()
+                            .find(|model| class.is(model.class.bind(py)))
+                            .ok_or(Error::Revalidate)?;
+                        let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                        Ok(AnyValue::Map(PythonMap::Fields(Fields::of(
+                            &value, model, depth,
+                        )?)))
+                    }
+                    NamedPlan::External(variants) => {
+                        let class = value.get_type();
+                        let (wire_name, variant) = variants
+                            .iter()
+                            .find(|(_, variant)| class.is(variant.model.class.bind(py)))
+                            .ok_or(Error::Revalidate)?;
+                        match variant.form {
+                            ExternalForm::Unit => Ok(AnyValue::StaticStr(wire_name.as_str())),
+                            ExternalForm::Value => {
+                                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                                let (payload, plan) =
+                                    external_value_payload(&value, &variant.model)?;
+                                Ok(AnyValue::Map(PythonMap::Single(SingleEntry::new(
+                                    wire_name.as_str(),
+                                    payload,
+                                    SingleMode::Value(plan),
+                                    depth,
+                                ))))
+                            }
+                            ExternalForm::Fields => {
+                                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                                Ok(AnyValue::Map(PythonMap::Single(SingleEntry::new(
+                                    wire_name.as_str(),
+                                    value,
+                                    SingleMode::Fields(&variant.model),
+                                    depth,
+                                ))))
+                            }
+                        }
+                    }
+                    // A member of a string enum is its text.
+                    NamedPlan::StringEnum(_) if value.is_instance_of::<PyString>() => {
+                        let text = value
+                            .cast_into::<PyString>()
+                            .map_err(|_| Error::Revalidate)?;
+                        Ok(AnyValue::PyStr(text))
+                    }
+                    _ => Err(Error::Revalidate),
+                }
+            }
         }
     }
 
-    /// Read a value whose plan is plain as `pythonize` reads it.
-    fn plain(&self) -> Depythonizer<'_, 'py> {
-        Depythonizer::from_object(&self.value)
+    #[inline(never)]
+    fn extract_char(self) -> Result<char, Error> {
+        let (value, style) = match self.source {
+            ReaderSource::Plain(value) => (value, ErrorStyle::Plain),
+            ReaderSource::Native(value, Plan::Plain) => (value, ErrorStyle::Revalidate),
+            _ => return Err(Error::Revalidate),
+        };
+        let text = match style {
+            ErrorStyle::Plain => value.cast::<PyString>().map_err(PyErr::from)?.to_cow()?,
+            ErrorStyle::Revalidate => value
+                .cast::<PyString>()
+                .map_err(|_| Error::Revalidate)?
+                .to_cow()?,
+        };
+        let mut chars = text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(character), None) => Ok(character),
+            _ => match style {
+                ErrorStyle::Plain => Err(Error::Python(PyValueError::new_err(
+                    "expected a str of length 1 for char",
+                ))),
+                ErrorStyle::Revalidate => Err(Error::Revalidate),
+            },
+        }
     }
 
-    /// Read the items of a list or a tuple whose plan is plain, each by the
-    /// plain plan.
-    fn plain_items<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        let depth = self.inner()?;
-        let items = SeqItems::of(self.value)?;
-        visitor.visit_seq(Items {
-            items,
-            plans: Plans::Same(&Plan::Plain),
-            index: 0,
-            depth,
-        })
+    #[inline(never)]
+    fn prepare_str(self) -> Result<StrValue<'a, 'py>, Error> {
+        match self.source {
+            ReaderSource::StaticStr(text) => Ok(StrValue::Static(text)),
+            ReaderSource::Plain(value) => Ok(StrValue::Py(
+                value.cast_into::<PyString>().map_err(PyErr::from)?,
+            )),
+            ReaderSource::Native(value, Plan::Plain) => Ok(StrValue::Py(
+                value
+                    .cast_into::<PyString>()
+                    .map_err(|_| Error::Revalidate)?,
+            )),
+            ReaderSource::Native(value, Plan::DateTime) => Ok(StrValue::Short(
+                python_time::date_time_text(&value)?.ok_or(Error::Revalidate)?,
+            )),
+            ReaderSource::Native(value, Plan::Date) => Ok(StrValue::Short(
+                python_time::date_text(&value)?.ok_or(Error::Revalidate)?,
+            )),
+            ReaderSource::Native(value, Plan::Named(named)) => {
+                let py = value.py();
+                match named.plan(py)? {
+                    NamedPlan::StringEnum(_) if value.is_instance_of::<PyString>() => {
+                        Ok(StrValue::Py(
+                            value
+                                .cast_into::<PyString>()
+                                .map_err(|_| Error::Revalidate)?,
+                        ))
+                    }
+                    _ => Err(Error::Revalidate),
+                }
+            }
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_bytes(self) -> Result<Bound<'py, PyBytes>, Error> {
+        match self.source {
+            ReaderSource::Plain(value) => value
+                .cast_into::<PyBytes>()
+                .map_err(|e| PyErr::from(e).into()),
+            ReaderSource::Native(value, Plan::Plain | Plan::Bytes) => {
+                value.cast_into::<PyBytes>().map_err(|_| Error::Revalidate)
+            }
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn expect_unit(self) -> Result<(), Error> {
+        match self.source {
+            ReaderSource::Plain(value) if value.is_none() => Ok(()),
+            ReaderSource::Native(value, Plan::Plain) if value.is_none() => Ok(()),
+            ReaderSource::Plain(_) => Err(Error::Python(PyValueError::new_err("expected None"))),
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_seq(self, expected_len: Option<usize>) -> Result<SeqValue<'a, 'py>, Error> {
+        match self.source {
+            ReaderSource::Plain(value) => {
+                let depth = next_depth(self.depth, ErrorStyle::Plain)?;
+                Ok(SeqValue::Items(Items::plain(value, expected_len, depth)?))
+            }
+            ReaderSource::Native(value, Plan::Plain) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(SeqValue::Items(Items::native(
+                    value,
+                    ItemMode::NativeSame(&Plan::Plain),
+                    depth,
+                )?))
+            }
+            ReaderSource::Native(value, Plan::List(item)) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(SeqValue::Items(Items::native(
+                    value,
+                    ItemMode::NativeSame(item),
+                    depth,
+                )?))
+            }
+            ReaderSource::Native(value, Plan::Tuple(plans)) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(SeqValue::Items(Items::native_tuple(value, plans, depth)?))
+            }
+            ReaderSource::Native(value, Plan::Bytes) => Ok(SeqValue::Bytes(
+                value
+                    .cast_into::<PyBytes>()
+                    .map_err(|_| Error::Revalidate)?,
+            )),
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_map(self) -> Result<PythonMap<'a, 'py>, Error> {
+        match self.source {
+            ReaderSource::Plain(value) => {
+                let depth = next_depth(self.depth, ErrorStyle::Plain)?;
+                Ok(PythonMap::Entries(Entries::plain(value, depth)?))
+            }
+            ReaderSource::Native(value, Plan::Plain) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(PythonMap::Entries(Entries::native_dict(
+                    value,
+                    &Plan::Plain,
+                    depth,
+                )?))
+            }
+            ReaderSource::Native(value, Plan::Map(plan)) => {
+                let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                Ok(PythonMap::Entries(Entries::native_dict(
+                    value, plan, depth,
+                )?))
+            }
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_struct(self) -> Result<PythonMap<'a, 'py>, Error> {
+        match self.source {
+            ReaderSource::Plain(value) => {
+                let depth = next_depth(self.depth, ErrorStyle::Plain)?;
+                Ok(PythonMap::Entries(Entries::plain(value, depth)?))
+            }
+            ReaderSource::Fields(value, model) => {
+                Ok(PythonMap::Fields(Fields::of(&value, model, self.depth)?))
+            }
+            ReaderSource::Native(value, Plan::Duration) => {
+                Ok(PythonMap::Duration(DurationMap::of(&value)?))
+            }
+            ReaderSource::Native(value, Plan::Named(named)) => {
+                let py = value.py();
+                match named.plan(py)? {
+                    NamedPlan::Model(model) if value.get_type().is(model.class.bind(py)) => {
+                        let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                        Ok(PythonMap::Fields(Fields::of(&value, model, depth)?))
+                    }
+                    NamedPlan::Tagged { variants, .. } => {
+                        let class = value.get_type();
+                        let model = variants
+                            .values()
+                            .find(|model| class.is(model.class.bind(py)))
+                            .ok_or(Error::Revalidate)?;
+                        let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                        Ok(PythonMap::Fields(Fields::of(&value, model, depth)?))
+                    }
+                    _ => Err(Error::Revalidate),
+                }
+            }
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_enum(self) -> Result<EnumAccess<'a, 'py>, Error> {
+        match self.source {
+            ReaderSource::Plain(value) => {
+                let depth = next_depth(self.depth, ErrorStyle::Plain)?;
+                plain_enum_access(value, depth)
+            }
+            ReaderSource::Native(value, Plan::Named(named)) => {
+                let py = value.py();
+                match named.plan(py)? {
+                    NamedPlan::StringEnum(_) if value.is_instance_of::<PyString>() => {
+                        let text = value
+                            .cast_into::<PyString>()
+                            .map_err(|_| Error::Revalidate)?;
+                        Ok(EnumAccess::Unit(text))
+                    }
+                    NamedPlan::External(external) => {
+                        let class = value.get_type();
+                        let (wire_name, variant) = external
+                            .iter()
+                            .find(|(_, variant)| class.is(variant.model.class.bind(py)))
+                            .ok_or(Error::Revalidate)?;
+                        let depth = next_depth(self.depth, ErrorStyle::Revalidate)?;
+                        Ok(EnumAccess::External {
+                            wire_name: wire_name.as_str(),
+                            variant,
+                            value,
+                            depth,
+                        })
+                    }
+                    _ => Err(Error::Revalidate),
+                }
+            }
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn prepare_py_identifier(self) -> Result<Bound<'py, PyString>, Error> {
+        match self.source {
+            ReaderSource::Plain(value) => value
+                .cast_into::<PyString>()
+                .map_err(|_| Error::Python(PyTypeError::new_err("dict keys must have type str"))),
+            ReaderSource::Native(value, Plan::Plain) => {
+                value.cast_into::<PyString>().map_err(|_| Error::Revalidate)
+            }
+            _ => Err(Error::Revalidate),
+        }
     }
 }
 
-/// Forward a method to `pythonize` for a plain value, and read every other
-/// one through `deserialize_any`.
-macro_rules! by_plan {
-    ($($method:ident($($argument:ident: $type:ty),*);)+) => {
+fn prepare_any_plain<'a, 'py>(
+    value: Bound<'py, PyAny>,
+    depth: usize,
+    style: ErrorStyle,
+) -> Result<AnyValue<'a, 'py>, Error> {
+    if value.is_none() {
+        return Ok(AnyValue::Unit);
+    }
+    if let Ok(boolean) = value.cast::<PyBool>() {
+        return Ok(AnyValue::Bool(boolean.is_true()));
+    }
+    if let Ok(int) = value.cast::<PyInt>() {
+        return if let Ok(number) = int.extract::<u64>() {
+            Ok(AnyValue::U64(number))
+        } else if let Ok(number) = int.extract::<i64>() {
+            Ok(AnyValue::I64(number))
+        } else if let Ok(number) = int.extract::<u128>() {
+            Ok(AnyValue::U128(number))
+        } else {
+            Ok(AnyValue::I128(int.extract()?))
+        };
+    }
+    if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
+        let depth = next_depth(depth, style)?;
+        let items = match style {
+            ErrorStyle::Plain => Items::plain(value, None, depth)?,
+            ErrorStyle::Revalidate => {
+                Items::native(value, ItemMode::NativeSame(&Plan::Plain), depth)?
+            }
+        };
+        return Ok(AnyValue::Seq(items));
+    }
+    let value = match value.cast_into::<PyDict>() {
+        Ok(dict) => {
+            let depth = next_depth(depth, style)?;
+            let value_plan = match style {
+                ErrorStyle::Plain => None,
+                ErrorStyle::Revalidate => Some(&Plan::Plain),
+            };
+            return Ok(AnyValue::Map(PythonMap::Entries(Entries::from_dict(
+                dict, value_plan, depth,
+            ))));
+        }
+        Err(error) => error.into_inner(),
+    };
+    let value = match value.cast_into::<PyString>() {
+        Ok(text) => return Ok(AnyValue::PyStr(text)),
+        Err(error) => error.into_inner(),
+    };
+    let value = match value.cast_into::<PyBytes>() {
+        Ok(bytes) => return Ok(AnyValue::Bytes(bytes)),
+        Err(error) => error.into_inner(),
+    };
+    if let Ok(float) = value.cast::<PyFloat>() {
+        return Ok(AnyValue::F64(float.value()));
+    }
+    if matches!(style, ErrorStyle::Revalidate) {
+        return Err(Error::Revalidate);
+    }
+    if value.is_instance_of::<PySet>()
+        || value.is_instance_of::<PyFrozenSet>()
+        || value.cast::<PySequence>().is_ok()
+    {
+        let depth = next_depth(depth, style)?;
+        return Ok(AnyValue::Seq(Items::plain(value, None, depth)?));
+    }
+    if value.cast::<PyMapping>().is_ok()
+        || value
+            .getattr_opt(intern!(value.py(), "__dataclass_fields__"))
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        let depth = next_depth(depth, style)?;
+        return Ok(AnyValue::Map(PythonMap::Entries(Entries::plain(
+            value, depth,
+        )?)));
+    }
+    Err(unsupported_type(&value))
+}
+
+/// Read a scalar primitive directly via `PyAny::extract`, rejecting non-plain
+/// plans without instantiating `deserialize_any`.
+macro_rules! plain_scalar {
+    ($($method:ident => $visit:ident;)+) => {
         $(
-            fn $method<V: Visitor<'de>>(self, $($argument: $type,)* visitor: V) -> Result<V::Value, Error> {
-                if matches!(self.plan, Plan::Plain) {
-                    return Ok(de::Deserializer::$method(&mut self.plain(), $($argument,)* visitor)?);
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+                match self.source {
+                    ReaderSource::Plain(value) | ReaderSource::Native(value, Plan::Plain) => {
+                        visitor.$visit(value.extract()?)
+                    }
+                    _ => Err(Error::Revalidate),
                 }
-                self.deserialize_any(visitor)
             }
         )+
     };
@@ -129,139 +647,42 @@ impl<'de> de::Deserializer<'de> for Reader<'_, '_> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match self.plan {
-            Plan::Plain => Ok(de::Deserializer::deserialize_any(
-                &mut self.plain(),
-                visitor,
-            )?),
-            Plan::DateTime => {
-                let text = python_time::date_time_text(&self.value)?.ok_or(Error(None))?;
-                visitor.visit_str(text.as_str())
-            }
-            Plan::Date => {
-                let text = python_time::date_text(&self.value)?.ok_or(Error(None))?;
-                visitor.visit_str(text.as_str())
-            }
-            Plan::Duration => {
-                // Pydantic reads a duration strictly, so it refuses a bool.
-                if self.value.is_instance_of::<PyBool>() {
-                    return Err(Error(None));
-                }
-                let nanoseconds: u128 = self.value.extract()?;
-                let seconds =
-                    u64::try_from(nanoseconds / 1_000_000_000).map_err(|_| Error(None))?;
-                let nanos = u32::try_from(nanoseconds % 1_000_000_000).map_err(|_| Error(None))?;
-                visitor.visit_map(de::value::MapDeserializer::new(
-                    [("secs", seconds), ("nanos", u64::from(nanos))].into_iter(),
-                ))
-            }
-            Plan::Bytes => {
-                let bytes = self.value.cast::<PyBytes>().map_err(PyErr::from)?;
-                visitor.visit_bytes(bytes.as_bytes())
-            }
-            Plan::Option(item) => {
-                if self.value.is_none() {
-                    visitor.visit_none()
-                } else {
-                    visitor.visit_some(Reader {
-                        value: self.value,
-                        plan: item,
-                        depth: self.depth,
-                    })
-                }
-            }
-            Plan::List(item) => {
-                let depth = self.inner()?;
-                let items = SeqItems::of(self.value)?;
-                visitor.visit_seq(Items {
-                    items,
-                    plans: Plans::Same(item),
-                    index: 0,
-                    depth,
-                })
-            }
-            Plan::Tuple(plans) => {
-                let depth = self.inner()?;
-                let items = SeqItems::of(self.value)?;
-                if items.len() != plans.len() {
-                    return Err(Error(None));
-                }
-                visitor.visit_seq(Items {
-                    items,
-                    plans: Plans::Each(plans),
-                    index: 0,
-                    depth,
-                })
-            }
-            Plan::Map(value) => {
-                let depth = self.inner()?;
-                let dict = self.value.cast_into::<PyDict>().map_err(PyErr::from)?;
-                visitor.visit_map(Entries {
-                    iter: dict.iter(),
-                    plan: value,
-                    pending: None,
-                    depth,
-                })
-            }
-            Plan::Named(named) => {
-                let py = self.value.py();
-                match named.plan(py)? {
-                    NamedPlan::Model(model) if self.value.get_type().is(model.class.bind(py)) => {
-                        let depth = self.inner()?;
-                        visitor.visit_map(Fields::of(&self.value, model, depth)?)
-                    }
-                    NamedPlan::Tagged { variants, .. } => {
-                        let class = self.value.get_type();
-                        let model = variants
-                            .values()
-                            .find(|model| class.is(model.class.bind(py)))
-                            .ok_or(Error(None))?;
-                        let depth = self.inner()?;
-                        visitor.visit_map(Fields::of(&self.value, model, depth)?)
-                    }
-                    NamedPlan::External(variants) => {
-                        let class = self.value.get_type();
-                        let (wire_name, variant) = variants
-                            .iter()
-                            .find(|(_, variant)| class.is(variant.model.class.bind(py)))
-                            .ok_or(Error(None))?;
-                        match variant.form {
-                            ExternalForm::Unit => visitor.visit_str(wire_name),
-                            ExternalForm::Value => {
-                                let depth = self.inner()?;
-                                let (payload, plan) =
-                                    external_value_payload(&self.value, &variant.model)?;
-                                visitor.visit_map(SingleValueEntry {
-                                    entry: Some((wire_name.as_str(), payload, plan)),
-                                    pending: None,
-                                    depth,
-                                })
-                            }
-                            ExternalForm::Fields => {
-                                let depth = self.inner()?;
-                                visitor.visit_map(SingleFieldsEntry {
-                                    entry: Some((wire_name.as_str(), self.value, &variant.model)),
-                                    pending: None,
-                                    depth,
-                                })
-                            }
-                        }
-                    }
-                    // A member of a string enum is its text.
-                    NamedPlan::StringEnum(_) if self.value.is_instance_of::<PyString>() => {
-                        let text = self.value.cast::<PyString>().map_err(PyErr::from)?;
-                        visitor.visit_str(text.to_str()?)
-                    }
-                    _ => Err(Error(None)),
-                }
-            }
+        match self.prepare_any()? {
+            AnyValue::Unit => visitor.visit_unit(),
+            AnyValue::Bool(value) => visitor.visit_bool(value),
+            AnyValue::U64(value) => visitor.visit_u64(value),
+            AnyValue::I64(value) => visitor.visit_i64(value),
+            AnyValue::U128(value) => visitor.visit_u128(value),
+            AnyValue::I128(value) => visitor.visit_i128(value),
+            AnyValue::F64(value) => visitor.visit_f64(value),
+            AnyValue::PyStr(text) => visitor.visit_str(&text.to_cow()?),
+            AnyValue::ShortStr(text) => visitor.visit_str(text.as_str()),
+            AnyValue::StaticStr(text) => visitor.visit_str(text),
+            AnyValue::Bytes(bytes) => visitor.visit_bytes(bytes.as_bytes()),
+            AnyValue::None => visitor.visit_none(),
+            AnyValue::Some(reader) => visitor.visit_some(reader),
+            AnyValue::Seq(items) => visitor.visit_seq(items),
+            AnyValue::Map(map) => visitor.visit_map(map),
         }
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match self.plan {
-            Plan::Plain if self.value.is_none() => visitor.visit_none(),
-            Plan::Option(_) => self.deserialize_any(visitor),
+        match self.source {
+            ReaderSource::Plain(ref value) | ReaderSource::Native(ref value, Plan::Plain)
+                if value.is_none() =>
+            {
+                visitor.visit_none()
+            }
+            ReaderSource::Native(value, Plan::Option(item)) => {
+                if value.is_none() {
+                    visitor.visit_none()
+                } else {
+                    visitor.visit_some(Reader {
+                        source: ReaderSource::Native(value, item),
+                        depth: self.depth,
+                    })
+                }
+            }
             _ => visitor.visit_some(self),
         }
     }
@@ -275,121 +696,256 @@ impl<'de> de::Deserializer<'de> for Reader<'_, '_> {
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match (self.plan, self.value.cast::<PyBool>()) {
-            (Plan::Plain, Ok(value)) => visitor.visit_bool(value.is_true()),
-            (Plan::Plain, Err(_)) => Err(Error(None)),
-            _ => self.deserialize_any(visitor),
+        match self.source {
+            ReaderSource::Plain(value) => visitor.visit_bool(value.is_truthy()?),
+            ReaderSource::Native(value, Plan::Plain) => match value.cast::<PyBool>() {
+                Ok(value) => visitor.visit_bool(value.is_true()),
+                Err(_) => Err(Error::Revalidate),
+            },
+            _ => Err(Error::Revalidate),
         }
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_char(self.extract_char()?)
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.prepare_str()? {
+            StrValue::Py(text) => visitor.visit_str(&text.to_cow()?),
+            StrValue::Short(text) => visitor.visit_str(text.as_str()),
+            StrValue::Static(text) => visitor.visit_str(text),
+        }
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        let bytes = self.prepare_bytes()?;
+        visitor.visit_bytes(bytes.as_bytes())
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        self.expect_unit()?;
+        visitor.visit_unit()
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        self.deserialize_unit(visitor)
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match self.plan {
-            Plan::Plain => self.plain_items(visitor),
-            _ => self.deserialize_any(visitor),
+        match self.prepare_seq(None)? {
+            SeqValue::Items(items) => visitor.visit_seq(items),
+            SeqValue::Bytes(bytes) => visitor.visit_bytes(bytes.as_bytes()),
         }
     }
 
-    fn deserialize_tuple<V: Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, Error> {
-        self.deserialize_seq(visitor)
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        length: usize,
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        match self.prepare_seq(Some(length))? {
+            SeqValue::Items(items) => visitor.visit_seq(items),
+            SeqValue::Bytes(bytes) => visitor.visit_bytes(bytes.as_bytes()),
+        }
     }
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
         self,
         _: &'static str,
-        _: usize,
+        length: usize,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        self.deserialize_seq(visitor)
+        self.deserialize_tuple(length, visitor)
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        match self.plan {
-            Plan::Plain => {
-                let depth = self.inner()?;
-                let dict = self.value.cast_into::<PyDict>().map_err(PyErr::from)?;
-                visitor.visit_map(Entries {
-                    iter: dict.iter(),
-                    plan: &Plan::Plain,
-                    pending: None,
-                    depth,
-                })
-            }
-            _ => self.deserialize_any(visitor),
-        }
+        visitor.visit_map(self.prepare_map()?)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        visitor.visit_map(self.prepare_struct()?)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &'static str,
-        variants: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        match self.plan {
-            Plan::Plain => Ok(de::Deserializer::deserialize_enum(
-                &mut self.plain(),
-                name,
-                variants,
-                visitor,
-            )?),
-            Plan::Named(named) => {
-                let py = self.value.py();
-                match named.plan(py)? {
-                    NamedPlan::StringEnum(_) if self.value.is_instance_of::<PyString>() => {
-                        Ok(de::Deserializer::deserialize_enum(
-                            &mut self.plain(),
-                            name,
-                            variants,
-                            visitor,
-                        )?)
-                    }
-                    NamedPlan::External(external) => {
-                        let class = self.value.get_type();
-                        let (wire_name, variant) = external
-                            .iter()
-                            .find(|(_, variant)| class.is(variant.model.class.bind(py)))
-                            .ok_or(Error(None))?;
-                        let depth = self.inner()?;
-                        visitor.visit_enum(ExternalEnumAccess {
-                            wire_name: wire_name.as_str(),
-                            variant,
-                            value: self.value,
-                            depth,
-                        })
-                    }
-                    _ => Err(Error(None)),
-                }
+        visitor.visit_enum(self.prepare_enum()?)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if let ReaderSource::StaticStr(text) = self.source {
+            return visitor.visit_str(text);
+        }
+        let text = self.prepare_py_identifier()?;
+        visitor.visit_str(&text.to_cow()?)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_unit()
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.source {
+            ReaderSource::U64(value) => {
+                visitor.visit_u32(u32::try_from(value).map_err(|_| Error::Revalidate)?)
             }
-            _ => Err(Error(None)),
+            ReaderSource::Plain(value) | ReaderSource::Native(value, Plan::Plain) => {
+                visitor.visit_u32(value.extract()?)
+            }
+            _ => Err(Error::Revalidate),
         }
     }
 
-    by_plan! {
-        deserialize_i8();
-        deserialize_i16();
-        deserialize_i32();
-        deserialize_i64();
-        deserialize_i128();
-        deserialize_u8();
-        deserialize_u16();
-        deserialize_u32();
-        deserialize_u64();
-        deserialize_u128();
-        deserialize_f32();
-        deserialize_f64();
-        deserialize_char();
-        deserialize_str();
-        deserialize_string();
-        deserialize_bytes();
-        deserialize_byte_buf();
-        deserialize_unit();
-        deserialize_unit_struct(name: &'static str);
-        deserialize_struct(name: &'static str, fields: &'static [&'static str]);
-        deserialize_identifier();
-        deserialize_ignored_any();
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self.source {
+            ReaderSource::U64(value) => visitor.visit_u64(value),
+            ReaderSource::Plain(value) | ReaderSource::Native(value, Plan::Plain) => {
+                visitor.visit_u64(value.extract()?)
+            }
+            _ => Err(Error::Revalidate),
+        }
+    }
+
+    plain_scalar! {
+        deserialize_i8 => visit_i8;
+        deserialize_i16 => visit_i16;
+        deserialize_i32 => visit_i32;
+        deserialize_i64 => visit_i64;
+        deserialize_i128 => visit_i128;
+        deserialize_u8 => visit_u8;
+        deserialize_u16 => visit_u16;
+        deserialize_u128 => visit_u128;
+        deserialize_f32 => visit_f32;
+        deserialize_f64 => visit_f64;
     }
 }
 
-/// Direct index iteration over a Python `list` or `tuple` without collecting
+/// Single `MapAccess` type across structs, maps, durations, and tagged unions,
+/// keeping one `Visitor::visit_map` monomorphization and one `seed.deserialize`
+/// site per key and field.
+enum PythonMap<'a, 'py> {
+    Fields(Fields<'a, 'py>),
+    Entries(Entries<'a, 'py>),
+    Duration(DurationMap),
+    Single(SingleEntry<'a, 'py>),
+}
+
+impl<'a, 'py> PythonMap<'a, 'py> {
+    #[inline(never)]
+    fn next_key_reader(&mut self) -> Result<Option<Reader<'a, 'py>>, Error> {
+        match self {
+            Self::Fields(fields) => Ok(fields.next_field_name()?.map(|name| Reader {
+                source: ReaderSource::StaticStr(name),
+                depth: fields.depth,
+            })),
+            Self::Entries(entries) => entries.next_key_reader(),
+            Self::Duration(duration) => Ok(duration.next_key().map(|name| Reader {
+                source: ReaderSource::StaticStr(name),
+                depth: 0,
+            })),
+            Self::Single(single) => Ok(single.next_key().map(|name| Reader {
+                source: ReaderSource::StaticStr(name),
+                depth: 0,
+            })),
+        }
+    }
+
+    #[inline(never)]
+    fn next_value_reader(&mut self) -> Result<Reader<'a, 'py>, Error> {
+        match self {
+            Self::Fields(fields) => fields.next_value_reader(),
+            Self::Entries(entries) => entries.next_value_reader(),
+            Self::Duration(duration) => Ok(Reader {
+                source: ReaderSource::U64(duration.next_value()?),
+                depth: 0,
+            }),
+            Self::Single(single) => single.next_value_reader(),
+        }
+    }
+}
+
+impl<'de> de::MapAccess<'de> for PythonMap<'_, '_> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        let Some(reader) = self.next_key_reader()? else {
+            return Ok(None);
+        };
+        seed.deserialize(reader).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        seed.deserialize(self.next_value_reader()?)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        match self {
+            Self::Entries(entries) => Some(entries.source.remaining()),
+            _ => None,
+        }
+    }
+}
+
+/// Two-entry `{"secs", "nanos"}` map for `Duration` without a lifetime parameter.
+struct DurationMap {
+    entries: [(&'static str, u64); 2],
+    index: usize,
+    pending: Option<u64>,
+}
+
+impl DurationMap {
+    fn of(value: &Bound<'_, PyAny>) -> Result<Self, Error> {
+        // Pydantic reads a duration strictly, so it refuses a bool.
+        if value.is_instance_of::<PyBool>() {
+            return Err(Error::Revalidate);
+        }
+        let nanoseconds: u128 = value.extract()?;
+        let seconds = u64::try_from(nanoseconds / 1_000_000_000).map_err(|_| Error::Revalidate)?;
+        let nanos = u32::try_from(nanoseconds % 1_000_000_000).map_err(|_| Error::Revalidate)?;
+        Ok(Self {
+            entries: [("secs", seconds), ("nanos", u64::from(nanos))],
+            index: 0,
+            pending: None,
+        })
+    }
+
+    fn next_key(&mut self) -> Option<&'static str> {
+        let &(key, value) = self.entries.get(self.index)?;
+        self.index += 1;
+        self.pending = Some(value);
+        Some(key)
+    }
+
+    fn next_value(&mut self) -> Result<u64, Error> {
+        self.pending.take().ok_or(Error::Revalidate)
+    }
+}
+
+/// Direct index or iterator access over a Python sequence without collecting
 /// items into an intermediate Rust `Vec`.
 enum SeqItems<'py> {
     List {
@@ -400,49 +956,209 @@ enum SeqItems<'py> {
         tuple: Bound<'py, PyTuple>,
         len: usize,
     },
+    Sequence {
+        sequence: Bound<'py, PySequence>,
+        len: usize,
+    },
+    Iter(Bound<'py, PyIterator>),
 }
 
 impl<'py> SeqItems<'py> {
-    fn of(value: Bound<'py, PyAny>) -> Result<Self, Error> {
+    fn native(value: Bound<'py, PyAny>) -> Result<Self, Error> {
+        if value.is_exact_instance_of::<PyList>() {
+            let list = value.cast_into::<PyList>().map_err(|_| Error::Revalidate)?;
+            let len = list.len();
+            return Ok(Self::List { list, len });
+        }
+        if value.is_exact_instance_of::<PyTuple>() {
+            let tuple = value
+                .cast_into::<PyTuple>()
+                .map_err(|_| Error::Revalidate)?;
+            let len = tuple.len();
+            return Ok(Self::Tuple { tuple, len });
+        }
+        // Subclasses of `list` or `tuple` may override `__len__`, so query
+        // length through Python to preserve exceptions such as interrupts.
         let value = match value.cast_into::<PyList>() {
             Ok(list) => {
-                let len = list.len();
+                let len = list.as_any().len()?;
                 return Ok(Self::List { list, len });
             }
             Err(error) => error.into_inner(),
         };
         if let Ok(tuple) = value.cast_into::<PyTuple>() {
-            let len = tuple.len();
+            let len = tuple.as_any().len()?;
             return Ok(Self::Tuple { tuple, len });
         }
-        Err(Error(None))
+        Err(Error::Revalidate)
     }
 
-    fn len(&self) -> usize {
+    fn plain(value: Bound<'py, PyAny>, expected_len: Option<usize>) -> Result<Self, Error> {
+        if value.is_exact_instance_of::<PyList>() {
+            let list = value.cast_into::<PyList>().map_err(PyErr::from)?;
+            let len = list.len();
+            check_sequence_len(expected_len, len)?;
+            return Ok(Self::List { list, len });
+        }
+        if value.is_exact_instance_of::<PyTuple>() {
+            let tuple = value.cast_into::<PyTuple>().map_err(PyErr::from)?;
+            let len = tuple.len();
+            check_sequence_len(expected_len, len)?;
+            return Ok(Self::Tuple { tuple, len });
+        }
+        let value = match value.cast_into::<PySequence>() {
+            Ok(sequence) => {
+                let len = sequence.as_any().len()?;
+                check_sequence_len(expected_len, len)?;
+                return Ok(Self::Sequence { sequence, len });
+            }
+            Err(error) => {
+                if expected_len.is_some() {
+                    return Err(PyErr::from(error).into());
+                }
+                error.into_inner()
+            }
+        };
+        if value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>() {
+            return Ok(Self::Iter(PyIterator::from_object(&value)?));
+        }
+        let error = value
+            .cast::<PySequence>()
+            .expect_err("non-sequence already failed cast_into");
+        Err(PyErr::from(error).into())
+    }
+
+    fn len(&self) -> Option<usize> {
         match self {
-            Self::List { len, .. } | Self::Tuple { len, .. } => *len,
+            Self::List { len, .. } | Self::Tuple { len, .. } | Self::Sequence { len, .. } => {
+                Some(*len)
+            }
+            Self::Iter(_) => None,
         }
     }
 
-    fn get(&self, index: usize) -> PyResult<Bound<'py, PyAny>> {
+    #[inline]
+    fn next_item(&mut self, index: &mut usize) -> Result<Option<Bound<'py, PyAny>>, Error> {
+        if let Self::List { list, len } = self {
+            if *index >= *len {
+                return Ok(None);
+            }
+            let item = list.get_item(*index)?;
+            *index += 1;
+            return Ok(Some(item));
+        }
+        self.next_item_other(index)
+    }
+
+    #[inline(never)]
+    fn next_item_other(&mut self, index: &mut usize) -> Result<Option<Bound<'py, PyAny>>, Error> {
         match self {
-            Self::List { list, .. } => list.get_item(index),
-            Self::Tuple { tuple, .. } => tuple.get_item(index),
+            Self::List { .. } => unreachable!("List handled in next_item"),
+            Self::Tuple { tuple, len } => {
+                if *index >= *len {
+                    return Ok(None);
+                }
+                let item = tuple.get_item(*index)?;
+                *index += 1;
+                Ok(Some(item))
+            }
+            Self::Sequence { sequence, len } => {
+                if *index >= *len {
+                    return Ok(None);
+                }
+                let item = sequence.get_item(*index)?;
+                *index += 1;
+                Ok(Some(item))
+            }
+            Self::Iter(iter) => match iter.next() {
+                Some(item) => Ok(Some(item?)),
+                None => Ok(None),
+            },
         }
     }
 }
 
-/// The plan of each item of a sequence.
-enum Plans<'a> {
-    Same(&'a Plan),
-    Each(&'a [Plan]),
+fn check_sequence_len(expected: Option<usize>, got: usize) -> Result<(), Error> {
+    if let Some(expected) = expected
+        && expected != got
+    {
+        return Err(Error::Python(PyValueError::new_err(format!(
+            "expected sequence of length {expected}, got {got}"
+        ))));
+    }
+    Ok(())
+}
+
+/// How each item of a sequence is deserialized.
+enum ItemMode<'a> {
+    Plain,
+    NativeSame(&'a Plan),
+    NativeEach(&'a [Plan]),
 }
 
 struct Items<'a, 'py> {
     items: SeqItems<'py>,
-    plans: Plans<'a>,
+    mode: ItemMode<'a>,
     index: usize,
     depth: usize,
+}
+
+impl<'a, 'py> Items<'a, 'py> {
+    fn plain(
+        value: Bound<'py, PyAny>,
+        expected_len: Option<usize>,
+        depth: usize,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            items: SeqItems::plain(value, expected_len)?,
+            mode: ItemMode::Plain,
+            index: 0,
+            depth,
+        })
+    }
+
+    fn native(value: Bound<'py, PyAny>, mode: ItemMode<'a>, depth: usize) -> Result<Self, Error> {
+        Ok(Self {
+            items: SeqItems::native(value)?,
+            mode,
+            index: 0,
+            depth,
+        })
+    }
+
+    fn native_tuple(
+        value: Bound<'py, PyAny>,
+        plans: &'a [Plan],
+        depth: usize,
+    ) -> Result<Self, Error> {
+        let items = SeqItems::native(value)?;
+        if items.len() != Some(plans.len()) {
+            return Err(Error::Revalidate);
+        }
+        Ok(Self {
+            items,
+            mode: ItemMode::NativeEach(plans),
+            index: 0,
+            depth,
+        })
+    }
+
+    #[inline]
+    fn next_reader(&mut self) -> Result<Option<Reader<'a, 'py>>, Error> {
+        let slot = self.index;
+        let Some(value) = self.items.next_item(&mut self.index)? else {
+            return Ok(None);
+        };
+        let source = match self.mode {
+            ItemMode::Plain => ReaderSource::Plain(value),
+            ItemMode::NativeSame(plan) => ReaderSource::Native(value, plan),
+            ItemMode::NativeEach(plans) => ReaderSource::Native(value, &plans[slot]),
+        };
+        Ok(Some(Reader {
+            source,
+            depth: self.depth,
+        }))
+    }
 }
 
 impl<'de> de::SeqAccess<'de> for Items<'_, '_> {
@@ -452,65 +1168,181 @@ impl<'de> de::SeqAccess<'de> for Items<'_, '_> {
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, Error> {
-        if self.index >= self.items.len() {
+        let Some(reader) = self.next_reader()? else {
             return Ok(None);
-        }
-        let value = self.items.get(self.index)?;
-        let plan = match self.plans {
-            Plans::Same(plan) => plan,
-            Plans::Each(plans) => &plans[self.index],
         };
-        self.index += 1;
-        seed.deserialize(Reader {
-            value,
-            plan,
-            depth: self.depth,
-        })
-        .map(Some)
+        seed.deserialize(reader).map(Some)
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some(self.items.len() - self.index)
+        self.items.len().map(|len| len.saturating_sub(self.index))
+    }
+}
+
+/// Key-value source backing [`Entries`], preferring zero-allocation `PyDict`
+/// iteration and falling back to Python mappings or dataclasses in plain mode.
+enum MapSource<'py> {
+    Dict(BoundDictIterator<'py>),
+    Mapping {
+        keys: Bound<'py, PyList>,
+        values: Bound<'py, PyList>,
+        index: usize,
+        len: usize,
+    },
+    Dataclass {
+        fields: Bound<'py, PyList>,
+        dict: Bound<'py, PyDict>,
+        index: usize,
+        len: usize,
+    },
+}
+
+struct MapEntry<'py> {
+    key: Bound<'py, PyAny>,
+    value: Bound<'py, PyAny>,
+}
+
+impl<'py> MapSource<'py> {
+    fn next_entry(&mut self) -> Result<Option<MapEntry<'py>>, Error> {
+        match self {
+            Self::Dict(iter) => Ok(iter.next().map(|(key, value)| MapEntry { key, value })),
+            Self::Mapping {
+                keys,
+                values,
+                index,
+                len,
+            } => {
+                if *index >= *len {
+                    return Ok(None);
+                }
+                let key = keys.get_item(*index)?;
+                let value = values.get_item(*index)?;
+                *index += 1;
+                Ok(Some(MapEntry { key, value }))
+            }
+            Self::Dataclass {
+                fields,
+                dict,
+                index,
+                len,
+            } => {
+                if *index >= *len {
+                    return Ok(None);
+                }
+                let key = fields.get_item(*index)?;
+                let value = dict
+                    .get_item(&key)?
+                    .ok_or_else(|| PyKeyError::new_err(key.clone().unbind()))?;
+                *index += 1;
+                Ok(Some(MapEntry { key, value }))
+            }
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Dict(iter) => iter.len(),
+            Self::Mapping { index, len, .. } | Self::Dataclass { index, len, .. } => {
+                len.saturating_sub(*index)
+            }
+        }
     }
 }
 
 struct Entries<'a, 'py> {
-    iter: BoundDictIterator<'py>,
-    plan: &'a Plan,
+    source: MapSource<'py>,
+    /// `None` for plain mode; `Some(plan)` for native mode.
+    value_plan: Option<&'a Plan>,
     pending: Option<Bound<'py, PyAny>>,
     depth: usize,
 }
 
-impl<'de> de::MapAccess<'de> for Entries<'_, '_> {
-    type Error = Error;
+impl<'a, 'py> Entries<'a, 'py> {
+    fn from_dict(dict: Bound<'py, PyDict>, value_plan: Option<&'a Plan>, depth: usize) -> Self {
+        Self {
+            source: MapSource::Dict(dict.iter()),
+            value_plan,
+            pending: None,
+            depth,
+        }
+    }
 
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
-        let Some((key, value)) = self.iter.next() else {
+    fn native_dict(value: Bound<'py, PyAny>, plan: &'a Plan, depth: usize) -> Result<Self, Error> {
+        let dict = value.cast_into::<PyDict>().map_err(|_| Error::Revalidate)?;
+        Ok(Self::from_dict(dict, Some(plan), depth))
+    }
+
+    fn plain(value: Bound<'py, PyAny>, depth: usize) -> Result<Self, Error> {
+        let value = match value.cast_into::<PyDict>() {
+            Ok(dict) => return Ok(Self::from_dict(dict, None, depth)),
+            Err(error) => error.into_inner(),
+        };
+        let py = value.py();
+        if let Some(fields) = value
+            .getattr_opt(intern!(py, "__dataclass_fields__"))
+            .ok()
+            .flatten()
+        {
+            let fields = fields.cast::<PyDict>().map_err(PyErr::from)?.keys();
+            let dict = value
+                .getattr(intern!(py, "__dict__"))?
+                .cast_into::<PyDict>()
+                .map_err(PyErr::from)?;
+            let len = fields.len();
+            return Ok(Self {
+                source: MapSource::Dataclass {
+                    fields,
+                    dict,
+                    index: 0,
+                    len,
+                },
+                value_plan: None,
+                pending: None,
+                depth,
+            });
+        }
+        let mapping = value.cast::<PyMapping>().map_err(PyErr::from)?;
+        let keys = mapping.keys()?;
+        let values = mapping.values()?;
+        let len = mapping.len()?;
+        Ok(Self {
+            source: MapSource::Mapping {
+                keys,
+                values,
+                index: 0,
+                len,
+            },
+            value_plan: None,
+            pending: None,
+            depth,
+        })
+    }
+
+    fn next_key_reader(&mut self) -> Result<Option<Reader<'a, 'py>>, Error> {
+        let Some(entry) = self.source.next_entry()? else {
             return Ok(None);
         };
-        self.pending = Some(value);
-        seed.deserialize(Reader {
-            value: key,
-            plan: &Plan::Plain,
+        self.pending = Some(entry.value);
+        let source = match self.value_plan {
+            None => ReaderSource::Plain(entry.key),
+            Some(_) => ReaderSource::Native(entry.key, &Plan::Plain),
+        };
+        Ok(Some(Reader {
+            source,
             depth: self.depth,
-        })
-        .map(Some)
+        }))
     }
 
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        let value = self.pending.take().ok_or(Error(None))?;
-        seed.deserialize(Reader {
-            value,
-            plan: self.plan,
+    fn next_value_reader(&mut self) -> Result<Reader<'a, 'py>, Error> {
+        let value = self.pending.take().ok_or(Error::Revalidate)?;
+        let source = match self.value_plan {
+            None => ReaderSource::Plain(value),
+            Some(plan) => ReaderSource::Native(value, plan),
+        };
+        Ok(Reader {
+            source,
             depth: self.depth,
         })
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.iter.len())
     }
 }
 
@@ -529,7 +1361,7 @@ impl<'a, 'py> Fields<'a, 'py> {
         let dict = instance
             .getattr(intern!(instance.py(), "__dict__"))?
             .cast_into::<PyDict>()
-            .map_err(PyErr::from)?;
+            .map_err(|_| Error::Revalidate)?;
         Ok(Self {
             dict,
             model,
@@ -538,31 +1370,22 @@ impl<'a, 'py> Fields<'a, 'py> {
             depth,
         })
     }
-}
 
-impl<'de> de::MapAccess<'de> for Fields<'_, '_> {
-    type Error = Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
+    fn next_field_name(&mut self) -> Result<Option<&'a str>, Error> {
         while let Some(field) = self.model.fields.get(self.index) {
             self.index += 1;
             if let Some(value) = self.dict.get_item(field.attribute.bind(self.dict.py()))? {
                 self.pending = Some((value, &field.plan));
-                let name: &str = &field.wire_name;
-                return seed.deserialize(name.into_deserializer()).map(Some);
+                return Ok(Some(field.wire_name.as_str()));
             }
         }
         Ok(None)
     }
 
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        let (value, plan) = self.pending.take().ok_or(Error(None))?;
-        seed.deserialize(Reader {
-            value,
-            plan,
+    fn next_value_reader(&mut self) -> Result<Reader<'a, 'py>, Error> {
+        let (value, plan) = self.pending.take().ok_or(Error::Revalidate)?;
+        Ok(Reader {
+            source: ReaderSource::Native(value, plan),
             depth: self.depth,
         })
     }
@@ -574,81 +1397,236 @@ fn external_value_payload<'a, 'py>(
     instance: &Bound<'py, PyAny>,
     model: &'a ModelPlan,
 ) -> Result<(Bound<'py, PyAny>, &'a Plan), Error> {
-    let field = model.fields.first().ok_or(Error(None))?;
+    let field = model.fields.first().ok_or(Error::Revalidate)?;
     let dict = instance
         .getattr(intern!(instance.py(), "__dict__"))?
         .cast_into::<PyDict>()
-        .map_err(PyErr::from)?;
+        .map_err(|_| Error::Revalidate)?;
     let value = dict
         .get_item(field.attribute.bind(dict.py()))?
-        .ok_or(Error(None))?;
+        .ok_or(Error::Revalidate)?;
     Ok((value, &field.plan))
 }
 
-/// Direct Serde `EnumAccess` over an exact generated `ExternalVariant` object.
-struct ExternalEnumAccess<'a, 'py> {
-    wire_name: &'a str,
-    variant: &'a ExternalVariant,
+/// Parse a plain Python enum (`str` or single-entry `{variant: payload}`
+/// dict/mapping) into [`EnumAccess`].
+fn plain_enum_access<'py>(
     value: Bound<'py, PyAny>,
     depth: usize,
+) -> Result<EnumAccess<'static, 'py>, Error> {
+    let value = match value.cast_into::<PyString>() {
+        Ok(text) => return Ok(EnumAccess::Unit(text)),
+        Err(error) => error.into_inner(),
+    };
+    let value = match value.cast_into::<PyDict>() {
+        Ok(dict) => {
+            if dict.len() != 1 {
+                return Err(Error::Python(PyValueError::new_err(
+                    "expected tagged enum dict to have exactly 1 key",
+                )));
+            }
+            let (key, item) = dict
+                .iter()
+                .next()
+                .expect("dict with length 1 yields an entry");
+            let variant = key
+                .cast_into::<PyString>()
+                .map_err(|_| Error::Python(PyTypeError::new_err("dict keys must have type str")))?;
+            return Ok(EnumAccess::PlainMapping {
+                variant,
+                value: item,
+                depth,
+            });
+        }
+        Err(error) => error.into_inner(),
+    };
+    if let Ok(mapping) = value.cast::<PyMapping>() {
+        if mapping.len()? != 1 {
+            return Err(Error::Python(PyValueError::new_err(
+                "expected tagged enum dict to have exactly 1 key",
+            )));
+        }
+        let variant = mapping
+            .keys()?
+            .get_item(0)?
+            .cast_into::<PyString>()
+            .map_err(|_| Error::Python(PyTypeError::new_err("dict keys must have type str")))?;
+        let item = mapping.get_item(&variant)?;
+        return Ok(EnumAccess::PlainMapping {
+            variant,
+            value: item,
+            depth,
+        });
+    }
+    Err(Error::Python(PyTypeError::new_err(
+        "expected either a str or dict for enum",
+    )))
 }
 
-impl<'de, 'a, 'py> de::EnumAccess<'de> for ExternalEnumAccess<'a, 'py> {
+/// Single Serde `EnumAccess` across string enums, externally tagged native
+/// variant models, and plain `{variant: payload}` dicts.
+enum EnumAccess<'a, 'py> {
+    Unit(Bound<'py, PyString>),
+    External {
+        wire_name: &'a str,
+        variant: &'a ExternalVariant,
+        value: Bound<'py, PyAny>,
+        depth: usize,
+    },
+    PlainMapping {
+        variant: Bound<'py, PyString>,
+        value: Bound<'py, PyAny>,
+        depth: usize,
+    },
+}
+
+impl<'a, 'py> EnumAccess<'a, 'py> {
+    #[inline(never)]
+    fn into_parts(self) -> (Reader<'a, 'py>, VariantAccess<'a, 'py>) {
+        match self {
+            Self::Unit(name) => (
+                Reader {
+                    source: ReaderSource::Plain(name.into_any()),
+                    depth: 0,
+                },
+                VariantAccess::Unit,
+            ),
+            Self::External {
+                wire_name,
+                variant,
+                value,
+                depth,
+            } => (
+                Reader {
+                    source: ReaderSource::StaticStr(wire_name),
+                    depth: 0,
+                },
+                VariantAccess::External {
+                    variant,
+                    value,
+                    depth,
+                },
+            ),
+            Self::PlainMapping {
+                variant,
+                value,
+                depth,
+            } => (
+                Reader {
+                    source: ReaderSource::Plain(variant.into_any()),
+                    depth: 0,
+                },
+                VariantAccess::Plain { value, depth },
+            ),
+        }
+    }
+}
+
+impl<'de, 'a, 'py> de::EnumAccess<'de> for EnumAccess<'a, 'py> {
     type Error = Error;
-    type Variant = ExternalVariantAccess<'a, 'py>;
+    type Variant = VariantAccess<'a, 'py>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Error> {
-        let name: de::value::StrDeserializer<'_, Error> = self.wire_name.into_deserializer();
-        let variant = seed.deserialize(name)?;
-        Ok((
-            variant,
-            ExternalVariantAccess {
-                variant: self.variant,
-                value: self.value,
-                depth: self.depth,
-            },
-        ))
+        let (tag, variant) = self.into_parts();
+        let parsed = seed.deserialize(tag)?;
+        Ok((parsed, variant))
     }
 }
 
-struct ExternalVariantAccess<'a, 'py> {
-    variant: &'a ExternalVariant,
-    value: Bound<'py, PyAny>,
-    depth: usize,
+enum VariantAccess<'a, 'py> {
+    Unit,
+    External {
+        variant: &'a ExternalVariant,
+        value: Bound<'py, PyAny>,
+        depth: usize,
+    },
+    Plain {
+        value: Bound<'py, PyAny>,
+        depth: usize,
+    },
 }
 
-impl<'de> de::VariantAccess<'de> for ExternalVariantAccess<'_, '_> {
+impl<'a, 'py> VariantAccess<'a, 'py> {
+    #[inline(never)]
+    fn into_newtype_reader(self) -> Result<Reader<'a, 'py>, Error> {
+        match self {
+            Self::Plain { value, depth } => Ok(Reader {
+                source: ReaderSource::Plain(value),
+                depth,
+            }),
+            Self::External {
+                variant,
+                value,
+                depth,
+            } if variant.form == ExternalForm::Value => {
+                let (payload, plan) = external_value_payload(&value, &variant.model)?;
+                Ok(Reader {
+                    source: ReaderSource::Native(payload, plan),
+                    depth,
+                })
+            }
+            Self::Unit => Err(de::Error::invalid_type(
+                Unexpected::UnitVariant,
+                &"newtype variant",
+            )),
+            Self::External { .. } => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn into_tuple_items(self, length: usize) -> Result<Items<'a, 'py>, Error> {
+        match self {
+            Self::Plain { value, depth } => Items::plain(value, Some(length), depth),
+            Self::Unit => Err(de::Error::invalid_type(
+                Unexpected::UnitVariant,
+                &"tuple variant",
+            )),
+            Self::External { .. } => Err(Error::Revalidate),
+        }
+    }
+
+    #[inline(never)]
+    fn into_struct_map(self) -> Result<PythonMap<'a, 'py>, Error> {
+        match self {
+            Self::Plain { value, depth } => Ok(PythonMap::Entries(Entries::plain(value, depth)?)),
+            Self::External {
+                variant,
+                value,
+                depth,
+            } if variant.form == ExternalForm::Fields => Ok(PythonMap::Fields(Fields::of(
+                &value,
+                &variant.model,
+                depth,
+            )?)),
+            Self::Unit => Err(de::Error::invalid_type(
+                Unexpected::UnitVariant,
+                &"struct variant",
+            )),
+            Self::External { .. } => Err(Error::Revalidate),
+        }
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for VariantAccess<'_, '_> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<(), Error> {
-        if self.variant.form == ExternalForm::Unit {
-            Ok(())
-        } else {
-            Err(Error(None))
+        match self {
+            Self::Unit | Self::Plain { .. } => Ok(()),
+            Self::External { variant, .. } if variant.form == ExternalForm::Unit => Ok(()),
+            Self::External { .. } => Err(Error::Revalidate),
         }
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Error> {
-        if self.variant.form != ExternalForm::Value {
-            return Err(Error(None));
-        }
-        let (value, plan) = external_value_payload(&self.value, &self.variant.model)?;
-        seed.deserialize(Reader {
-            value,
-            plan,
-            depth: self.depth,
-        })
+        seed.deserialize(self.into_newtype_reader()?)
     }
 
-    fn tuple_variant<V: Visitor<'de>>(
-        self,
-        _length: usize,
-        _visitor: V,
-    ) -> Result<V::Value, Error> {
-        Err(Error(None))
+    fn tuple_variant<V: Visitor<'de>>(self, length: usize, visitor: V) -> Result<V::Value, Error> {
+        visitor.visit_seq(self.into_tuple_items(length)?)
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -656,102 +1634,77 @@ impl<'de> de::VariantAccess<'de> for ExternalVariantAccess<'_, '_> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Error> {
-        if self.variant.form != ExternalForm::Fields {
-            return Err(Error(None));
+        visitor.visit_map(self.into_struct_map()?)
+    }
+}
+
+/// Payload shape for a single-entry `{wire_name: payload}` map read through
+/// `deserialize_any`.
+enum SingleMode<'a> {
+    Value(&'a Plan),
+    Fields(&'a ModelPlan),
+}
+
+enum SingleState<'a, 'py> {
+    Ready {
+        name: &'a str,
+        value: Bound<'py, PyAny>,
+        mode: SingleMode<'a>,
+    },
+    Pending {
+        value: Bound<'py, PyAny>,
+        mode: SingleMode<'a>,
+    },
+    Done,
+}
+
+struct SingleEntry<'a, 'py> {
+    state: SingleState<'a, 'py>,
+    depth: usize,
+}
+
+impl<'a, 'py> SingleEntry<'a, 'py> {
+    fn new(name: &'a str, value: Bound<'py, PyAny>, mode: SingleMode<'a>, depth: usize) -> Self {
+        Self {
+            state: SingleState::Ready { name, value, mode },
+            depth,
         }
-        visitor.visit_map(Fields::of(&self.value, &self.variant.model, self.depth)?)
-    }
-}
-
-/// Single-entry `{wire_name: payload}` map for an `ExternalForm::Value` variant
-/// read through `deserialize_any` (such as inside an internally tagged enum).
-struct SingleValueEntry<'a, 'py> {
-    entry: Option<(&'a str, Bound<'py, PyAny>, &'a Plan)>,
-    pending: Option<(Bound<'py, PyAny>, &'a Plan)>,
-    depth: usize,
-}
-
-impl<'de> de::MapAccess<'de> for SingleValueEntry<'_, '_> {
-    type Error = Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
-        let Some((name, value, plan)) = self.entry.take() else {
-            return Ok(None);
-        };
-        self.pending = Some((value, plan));
-        let key: de::value::StrDeserializer<'_, Error> = name.into_deserializer();
-        seed.deserialize(key).map(Some)
     }
 
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        let (value, plan) = self.pending.take().ok_or(Error(None))?;
-        seed.deserialize(Reader {
-            value,
-            plan,
-            depth: self.depth,
-        })
-    }
-}
-
-/// Single-entry `{wire_name: {fields...}}` map for an `ExternalForm::Fields`
-/// variant read through `deserialize_any`.
-struct SingleFieldsEntry<'a, 'py> {
-    entry: Option<(&'a str, Bound<'py, PyAny>, &'a ModelPlan)>,
-    pending: Option<(Bound<'py, PyAny>, &'a ModelPlan)>,
-    depth: usize,
-}
-
-impl<'de> de::MapAccess<'de> for SingleFieldsEntry<'_, '_> {
-    type Error = Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Error> {
-        let Some((name, value, model)) = self.entry.take() else {
-            return Ok(None);
-        };
-        self.pending = Some((value, model));
-        let key: de::value::StrDeserializer<'_, Error> = name.into_deserializer();
-        seed.deserialize(key).map(Some)
+    fn next_key(&mut self) -> Option<&'a str> {
+        let state = std::mem::replace(&mut self.state, SingleState::Done);
+        match state {
+            SingleState::Ready { name, value, mode } => {
+                self.state = SingleState::Pending { value, mode };
+                Some(name)
+            }
+            other => {
+                self.state = other;
+                None
+            }
+        }
     }
 
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        let (value, model) = self.pending.take().ok_or(Error(None))?;
-        seed.deserialize(ModelFieldsDeserializer {
-            value,
-            model,
-            depth: self.depth,
-        })
-    }
-}
-
-/// Deserializes a struct-variant model's fields map for [`SingleFieldsEntry`].
-struct ModelFieldsDeserializer<'a, 'py> {
-    value: Bound<'py, PyAny>,
-    model: &'a ModelPlan,
-    depth: usize,
-}
-
-impl<'de> de::Deserializer<'de> for ModelFieldsDeserializer<'_, '_> {
-    type Error = Error;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-        visitor.visit_map(Fields::of(&self.value, self.model, self.depth)?)
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map struct enum identifier ignored_any
+    fn next_value_reader(&mut self) -> Result<Reader<'a, 'py>, Error> {
+        let state = std::mem::replace(&mut self.state, SingleState::Done);
+        match state {
+            SingleState::Pending { value, mode } => {
+                let source = match mode {
+                    SingleMode::Value(plan) => ReaderSource::Native(value, plan),
+                    SingleMode::Fields(model) => ReaderSource::Fields(value, model),
+                };
+                Ok(Reader {
+                    source,
+                    depth: self.depth,
+                })
+            }
+            _ => Err(Error::Revalidate),
+        }
     }
 }
 
 /// The marker around an argument that Pydantic dumped, which the extension
-/// reads as `pythonize` does.
+/// reads in plain mode.
 #[pyclass(frozen, module = "bimetal", name = "Dumped", skip_from_py_object)]
 pub(crate) struct Dumped(pub(crate) Py<PyAny>);
 

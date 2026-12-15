@@ -1,5 +1,6 @@
 //! Python conversion primitives used by generated native wrappers.
 
+use std::any::TypeId;
 use std::borrow::Borrow;
 use std::ffi::CStr;
 use std::fmt::Display;
@@ -8,7 +9,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::{mem, ptr, slice};
 
-use bimetal_ir::BufferElement;
+use bimetal_ir::{BufferElement, DefinitionId};
 use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::exceptions::{PyBufferError, PyException, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::intern;
@@ -29,7 +30,7 @@ use crate::convert::{parameter, python_deserializer, python_plan, python_seriali
 use crate::owned::Owned;
 use crate::runtime::{
     self, Callback, CallbackArguments, CallbackError, ContractError, ReachedResources, Resource,
-    ResourceError, executor, rules,
+    ResourceError, ValueError, executor, rules,
 };
 use crate::{ContractType, crossing};
 
@@ -48,9 +49,7 @@ impl Parameter {
             return error;
         }
         let cause = error.value(py).to_string();
-        // pythonize prefixes the message of a value of the wrong type.
-        let message =
-            self.python_message(cause.strip_prefix("unexpected type: ").unwrap_or(&cause));
+        let message = self.python_message(&cause);
         if error.is_instance_of::<PyTypeError>(py) {
             PyTypeError::new_err(message)
         } else if error.is_instance_of::<PyBufferError>(py) {
@@ -68,7 +67,7 @@ impl Parameter {
 /// read as they are. An argument that the plan cannot read as it is, such as
 /// a dictionary passed for a model, raises `Revalidate`, and the generated
 /// code calls again with Pydantic's dump inside a `Dumped`, which is read as
-/// `pythonize` reads it.
+/// a plain Python value.
 ///
 /// # Errors
 ///
@@ -82,36 +81,69 @@ pub fn from_host<T: DeserializeOwned + ContractType>(
     parameter: &Parameter,
 ) -> PyResult<T> {
     let py = value.py();
-    // `Dumped` has no subclasses, so its exact type tells it apart.
-    let dumped = value
-        .cast_exact::<Dumped>()
-        .ok()
-        .map(|dumped| dumped.get().0.bind(py).clone());
-    let value = dumped.as_ref().unwrap_or(value);
-    let native = plan
-        .reads::<T>()
-        .filter(|_| dumped.is_none() && python_plan::classes(py).is_some());
-    let decoded: T = if let Some(plan) = native {
-        python_deserializer::from_python(value, plan).map_err(|error| match error.0 {
-            Some(error) if !error.is_instance_of::<PyException>(py) => error,
-            _ => Revalidate::new_err(()),
-        })?
+    let decoded: T = if T::NEEDS_PLAN {
+        let dumped = unwrap_dumped(value);
+        let value = dumped.as_ref().unwrap_or(value);
+        let native = plan
+            .reads::<T>()
+            .filter(|_| dumped.is_none() && python_plan::classes(py).is_some());
+        if let Some(plan) = native {
+            python_deserializer::from_python(value, plan)
+                .map_err(|error| map_native_error(py, error))?
+        } else {
+            read_plain::<T>(value).map_err(|error| parameter.error(py, error))?
+        }
     } else {
-        read_plain(value).map_err(|error| parameter.error(py, error))?
+        read_plain::<T>(value).map_err(|error| parameter.error(py, error))?
     };
-    rules::checked(decoded)
-        .map_err(|violation| parameter.error(py, PyValueError::new_err(violation.to_string())))
+    if T::HAS_RULES {
+        rules::checked(decoded).map_err(|violation| map_rule_error(py, parameter, &violation))
+    } else {
+        Ok(decoded)
+    }
 }
 
-/// Read `value` as `pythonize` does.
+fn unwrap_dumped<'py>(value: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    // `Dumped` has no subclasses, so its exact type tells it apart.
+    value
+        .cast_exact::<Dumped>()
+        .ok()
+        .map(|dumped| dumped.get().0.bind(value.py()).clone())
+}
+
+#[cold]
+#[inline(never)]
+fn map_native_error(py: Python<'_>, error: python_deserializer::Error) -> PyErr {
+    match error {
+        python_deserializer::Error::Python(error) if !error.is_instance_of::<PyException>(py) => {
+            error
+        }
+        _ => Revalidate::new_err(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn map_rule_error(py: Python<'_>, parameter: &Parameter, violation: &ValueError) -> PyErr {
+    parameter.error(py, PyValueError::new_err(violation.to_string()))
+}
+
+/// Read `value` as a plain Python value.
 fn read_plain<T: DeserializeOwned + ContractType>(value: &Bound<'_, PyAny>) -> PyResult<T> {
-    // pythonize would read a `str` as the list of its characters.
+    // Python's `str` is a `Sequence`, which would otherwise read as a list of
+    // single-character strings.
     if let Some(sequence) = T::SEQUENCE
         && value.is_instance_of::<PyString>()
     {
-        return Err(PyTypeError::new_err(format!("must be {sequence}, not str")));
+        return Err(reject_str_sequence(sequence));
     }
-    Ok(pythonize::depythonize(value)?)
+    python_deserializer::from_plain(value)
+}
+
+#[cold]
+#[inline(never)]
+fn reject_str_sequence(sequence: &str) -> PyErr {
+    PyTypeError::new_err(format!("must be {sequence}, not str"))
 }
 
 /// Copy a Python bytes argument into Rust-owned memory.
@@ -321,8 +353,7 @@ pub fn buffer_to_host<T: PythonBufferElement>(py: Python<'_>, value: &[T]) -> Py
 /// Python through Serde, by `plan`, which the call site keeps: a model
 /// becomes an instance of its generated class, and a date-time a `datetime`,
 /// as Pydantic would validate them, so the generated code validates nothing.
-/// An extension without its generated package makes plain values, as
-/// `pythonize` does.
+/// An extension without its generated package makes plain Python values.
 ///
 /// # Errors
 ///
@@ -335,11 +366,18 @@ pub fn to_host<T: Serialize + ContractType>(
     value: &T,
     callable: &str,
 ) -> PyResult<Py<PyAny>> {
-    rules::checked_return(value, callable).map_err(PyRuntimeError::new_err)?;
-    make(py, plan.of::<T>(), value).map(Bound::unbind)
+    if T::HAS_RULES {
+        rules::checked_return(value, callable).map_err(PyRuntimeError::new_err)?;
+    }
+    let result = if T::NEEDS_PLAN {
+        make(py, plan.of::<T>(), value)
+    } else {
+        python_serializer::to_plain(py, value)
+    };
+    result.map(Bound::unbind)
 }
 
-/// Make the Python value of `value` by `plan`, or as `pythonize` does when
+/// Make the Python value of `value` by `plan`, or as a plain Python value when
 /// there is none, for a value that reaches a numeric buffer, or when the
 /// extension has no generated package.
 fn make<'py, T: Serialize + ?Sized>(
@@ -351,8 +389,7 @@ fn make<'py, T: Serialize + ?Sized>(
         Some(plan) if python_plan::classes(py).is_some() => {
             python_serializer::to_python(py, plan, value)
         }
-        _ => pythonize::pythonize(py, value)
-            .map_err(|error| PyValueError::new_err(error.to_string())),
+        _ => python_serializer::to_plain(py, value),
     }
 }
 
@@ -360,11 +397,29 @@ fn make<'py, T: Serialize + ?Sized>(
 /// class for it, with its details as their model, or, for an extension
 /// without a generated package, into a `RuntimeError` of its code, message
 /// and details.
+#[cold]
 #[must_use]
 pub fn contract_error<E: ContractError + 'static>(error: &E) -> PyErr {
-    let (code, message, details) = (error.code(), error.to_string(), error.details());
+    build_contract_error(
+        TypeId::of::<E>(),
+        E::type_identity,
+        error.code(),
+        error.to_string(),
+        error.details(),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn build_contract_error(
+    type_id: TypeId,
+    identity: fn() -> DefinitionId,
+    code: &'static str,
+    message: String,
+    details: Option<String>,
+) -> PyErr {
     Python::attach(|py| {
-        let class = python_plan::error_class::<E>(py)?;
+        let class = python_plan::error_class_by_id(py, type_id, identity)?;
         Some(typed_error(&class, code, &message, details.as_deref()))
     })
     .unwrap_or_else(|| PyRuntimeError::new_err((code, message, details)))
@@ -837,13 +892,14 @@ where
         arguments.cast_into::<PyTuple>().map_err(PyErr::from)?
     };
     let result = function.bind(py).call1(arguments)?;
-    let read = match plans
-        .result
-        .of::<R>()
-        .filter(|_| python_plan::classes(py).is_some())
-    {
+    let plan = if R::NEEDS_PLAN {
+        plans.result.of::<R>()
+    } else {
+        Some(&python_plan::Plan::Plain)
+    };
+    let read = match plan.filter(|_| python_plan::classes(py).is_some()) {
         Some(plan) => python_deserializer::from_python(&result, plan)
-            .map_err(|error| error.0.unwrap_or_else(|| Revalidate::new_err(()))),
+            .map_err(|error| map_native_error(py, error)),
         None => read_plain(&result),
     };
     let decoded: R = match read {
@@ -855,5 +911,9 @@ where
                 .call_method1(intern!(py, "dump"), (result,))?,
         )?,
     };
-    rules::checked(decoded).map_err(|violation| PyValueError::new_err(violation.to_string()))
+    if R::HAS_RULES {
+        rules::checked(decoded).map_err(|violation| PyValueError::new_err(violation.to_string()))
+    } else {
+        Ok(decoded)
+    }
 }

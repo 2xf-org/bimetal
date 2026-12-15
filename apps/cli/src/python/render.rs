@@ -452,70 +452,217 @@ pub(super) fn python_scalar(value: &ScalarValue) -> String {
     }
 }
 
+/// Where one line of [`push_python_json_lines`] starts.
+enum JsonLineStart<'a> {
+    /// An explicit caller prefix (at the outermost call).
+    Prefix(&'a str),
+    /// The current indentation buffer (for an array element).
+    Indent,
+    /// The current indentation buffer followed by a quoted object key and `: `.
+    IndentKey(&'a str),
+}
+
+/// Count Unicode scalar values, skipping decoding for ASCII strings.
+#[must_use]
+fn char_count(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+/// Count characters of [`literal::quoted`] without allocating for clean ASCII.
+#[must_use]
+fn quoted_char_count(text: &str) -> usize {
+    if text
+        .bytes()
+        .all(|byte| matches!(byte, 0x20..=0x7e) && byte != b'"' && byte != b'\\')
+    {
+        text.len() + 2
+    } else {
+        char_count(&literal::quoted(text))
+    }
+}
+
+/// Return the rendered character length of `value` when it fits within `budget`.
+#[must_use]
+fn python_json_chars(value: &Value, budget: usize) -> Option<usize> {
+    match value {
+        Value::Null => (4 <= budget).then_some(4),
+        Value::Bool(true) => (4 <= budget).then_some(4),
+        Value::Bool(false) => (5 <= budget).then_some(5),
+        Value::Number(number) => {
+            let len = number.to_string().len();
+            (len <= budget).then_some(len)
+        }
+        Value::String(text) => {
+            let len = quoted_char_count(text);
+            (len <= budget).then_some(len)
+        }
+        Value::Array(values) => {
+            let mut total = 2;
+            if total > budget {
+                return None;
+            }
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    total += 2;
+                    if total > budget {
+                        return None;
+                    }
+                }
+                total += python_json_chars(item, budget - total)?;
+            }
+            Some(total)
+        }
+        Value::Object(values) => {
+            let mut total = 2;
+            if total > budget {
+                return None;
+            }
+            for (index, (key, item)) in values.iter().enumerate() {
+                if index > 0 {
+                    total += 2;
+                }
+                total += quoted_char_count(key) + 2;
+                if total > budget {
+                    return None;
+                }
+                total += python_json_chars(item, budget - total)?;
+            }
+            Some(total)
+        }
+    }
+}
+
+/// Append `value` as Python source into `out`, splitting across lines when a
+/// non-empty list or map exceeds [`LINE_WIDTH`].
+fn push_python_json_lines(
+    out: &mut String,
+    start: JsonLineStart<'_>,
+    value: &Value,
+    end: &str,
+    indent: &mut String,
+) {
+    let start_chars = match start {
+        JsonLineStart::Prefix(prefix) => char_count(prefix),
+        JsonLineStart::Indent => char_count(indent),
+        JsonLineStart::IndentKey(key) => char_count(indent) + quoted_char_count(key) + 2,
+    };
+    let can_split = matches!(value, Value::Array(values) if !values.is_empty())
+        || matches!(value, Value::Object(values) if !values.is_empty());
+    let fits = !can_split
+        || LINE_WIDTH
+            .checked_sub(start_chars + char_count(end))
+            .is_some_and(|budget| python_json_chars(value, budget).is_some());
+
+    match start {
+        JsonLineStart::Prefix(prefix) => out.push_str(prefix),
+        JsonLineStart::Indent => out.push_str(indent),
+        JsonLineStart::IndentKey(key) => {
+            out.push_str(indent);
+            literal::push_quoted(out, key);
+            out.push_str(": ");
+        }
+    }
+    if fits {
+        push_python_json(out, value);
+        out.push_str(end);
+        return;
+    }
+    match value {
+        Value::Array(values) => {
+            out.push_str("[\n");
+            let base = indent.len();
+            indent.push_str("    ");
+            for item in values {
+                push_python_json_lines(out, JsonLineStart::Indent, item, ",", indent);
+                out.push('\n');
+            }
+            indent.truncate(base);
+            out.push_str(indent);
+            out.push(']');
+            out.push_str(end);
+        }
+        Value::Object(values) => {
+            out.push_str("{\n");
+            let base = indent.len();
+            indent.push_str("    ");
+            for (key, item) in values {
+                push_python_json_lines(out, JsonLineStart::IndentKey(key), item, ",", indent);
+                out.push('\n');
+            }
+            indent.truncate(base);
+            out.push_str(indent);
+            out.push('}');
+            out.push_str(end);
+        }
+        _ => {
+            push_python_json(out, value);
+            out.push_str(end);
+        }
+    }
+}
+
 /// Render `value` as Python source between `start` and `end`, on one line
 /// when it fits, and otherwise with each item of its outermost list or map on
 /// a line of its own, laid out the same way, below `start`, whose line is
 /// indented by `indent`.
 #[must_use]
 pub(super) fn python_json_lines(start: &str, value: &Value, end: &str, indent: &str) -> String {
-    let line = format!("{start}{}{end}", python_json(value));
-    if line.chars().count() <= LINE_WIDTH {
-        return line;
+    let mut out = String::new();
+    let mut indent_buf = indent.to_owned();
+    push_python_json_lines(
+        &mut out,
+        JsonLineStart::Prefix(start),
+        value,
+        end,
+        &mut indent_buf,
+    );
+    out
+}
+
+/// Append arbitrary JSON as deterministic Python source into `out`.
+fn push_python_json(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => out.push_str("None"),
+        Value::Bool(value) => out.push_str(if *value { "True" } else { "False" }),
+        Value::Number(value) => {
+            let _ = write!(out, "{value}");
+        }
+        Value::String(value) => literal::push_quoted(out, value),
+        Value::Array(values) => {
+            out.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_python_json(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(values) => {
+            out.push('{');
+            for (index, (key, item)) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                literal::push_quoted(out, key);
+                out.push_str(": ");
+                push_python_json(out, item);
+            }
+            out.push('}');
+        }
     }
-    let (open, close, items): (&str, &str, Vec<(String, &Value)>) = match value {
-        Value::Array(values) if !values.is_empty() => (
-            "[",
-            "]",
-            values.iter().map(|value| (String::new(), value)).collect(),
-        ),
-        Value::Object(values) if !values.is_empty() => (
-            "{",
-            "}",
-            values
-                .iter()
-                .map(|(key, value)| (format!("{}: ", literal::quoted(key)), value))
-                .collect(),
-        ),
-        _ => return line,
-    };
-    let inner = format!("{indent}    ");
-    let mut text = format!("{start}{open}\n");
-    for (key, item) in items {
-        let _ = writeln!(
-            text,
-            "{}",
-            python_json_lines(&format!("{inner}{key}"), item, ",", &inner)
-        );
-    }
-    let _ = write!(text, "{indent}{close}{end}");
-    text
 }
 
 /// Render arbitrary JSON as deterministic Python source.
 #[must_use]
 pub(super) fn python_json(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(value) => if *value { "True" } else { "False" }.to_owned(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => literal::quoted(value),
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(python_json)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Object(values) => format!(
-            "{{{}}}",
-            values
-                .iter()
-                .map(|(key, value)| format!("{}: {}", literal::quoted(key), python_json(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+    let mut out = String::new();
+    push_python_json(&mut out, value);
+    out
 }
 
 /// Return whether Python's literal of a value that Serde wrote is already
@@ -544,9 +691,7 @@ pub(super) fn python_adapter_constant(
     context: &PythonContext<'_>,
 ) -> Result<String> {
     let annotation = python_adapter_type(reference, context)?;
-    let buffers = context
-        .contract
-        .reaches(reference, |item| matches!(item, TypeRef::Buffer { .. }))?;
+    let buffers = context.contract.reaches_buffer(reference)?;
     let options = if buffers {
         ", arbitrary_types=True"
     } else {
@@ -644,12 +789,7 @@ pub(super) fn python_restored(
     reference: &TypeRef,
     context: &PythonContext<'_>,
 ) -> Result<String> {
-    let restores = context.contract.reaches(reference, |item| {
-        matches!(
-            item,
-            TypeRef::Bytes | TypeRef::FixedBytes { .. } | TypeRef::Buffer { .. }
-        )
-    })?;
+    let restores = context.contract.reaches_bytes_or_buffer(reference)?;
     Ok(if restores {
         format!(
             "{}({value}, {})",
@@ -702,7 +842,7 @@ pub(super) fn emit_python_callable_doc(
     let callable = documented.callable;
     let sections = documented.sections();
     let text = documentation::remove_rustdoc_link_brackets;
-    let mut blocks = vec![text(&sections.summary)];
+    let mut blocks = vec![text(&sections.summary).into_owned()];
     if !sections.notes.is_empty() {
         blocks.push(python_doc_section("Notes", &text(&sections.notes)));
     }

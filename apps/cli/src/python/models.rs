@@ -4,14 +4,14 @@
 //! models use explicit module aliases, while post-definition `model_rebuild`
 //! calls resolve forward references deterministically.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 use anyhow::{Result, bail};
 use bimetal_ir::python_names;
 use bimetal_ir::{
-    BufferElement, DefinitionId, EnumVariantDef, ExternalVariantDef, FieldConstraints, FieldDef,
-    TypeDef, TypeRef, TypeShape, VariantPayload,
+    BufferElement, EnumVariantDef, ExternalVariantDef, FieldConstraints, FieldDef, TypeDef,
+    TypeRef, TypeShape, VariantPayload,
 };
 
 use crate::contract::{self, NamespaceItems};
@@ -157,40 +157,67 @@ fn ordered_python_types<'a>(items: &NamespaceItems<'a>) -> Result<Vec<&'a TypeDe
         .copied()
         .filter(|definition| !matches!(definition.shape, TypeShape::Alias { .. }))
         .collect();
-    let mut pending: Vec<&TypeDef> = items
+    let aliases: Vec<&TypeDef> = items
         .types
         .iter()
         .copied()
         .filter(|definition| matches!(definition.shape, TypeShape::Alias { .. }))
         .collect();
-    let local_aliases: BTreeMap<DefinitionId, &str> = pending
+    if aliases.is_empty() {
+        return Ok(ordered);
+    }
+    let local_aliases: HashMap<(&'a str, &'a str), usize> = aliases
         .iter()
-        .map(|definition| (definition.identity(), definition.name.as_str()))
+        .enumerate()
+        .map(|(index, definition)| ((definition.owner.0.as_str(), definition.id.as_str()), index))
         .collect();
-    let mut emitted: BTreeSet<DefinitionId> = BTreeSet::new();
-    while !pending.is_empty() {
-        let Some(index) = pending.iter().position(|definition| {
-            let TypeShape::Alias { target } = &definition.shape else {
-                return true;
-            };
-            contract::nodes(target)
-                .filter_map(|reference| match reference {
-                    TypeRef::Named { identity } => Some(identity),
-                    _ => None,
-                })
-                .filter(|identity| local_aliases.contains_key(*identity))
-                .all(|identity| emitted.contains(identity))
-        }) else {
-            let names = pending
-                .iter()
-                .map(|definition| definition.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            bail!("Python aliases form a dependency cycle: {names}");
+    let mut indegree = vec![0_usize; aliases.len()];
+    let mut dependents = vec![Vec::new(); aliases.len()];
+    for (index, definition) in aliases.iter().enumerate() {
+        let TypeShape::Alias { target } = &definition.shape else {
+            continue;
         };
-        let definition = pending.remove(index);
-        emitted.insert(definition.identity());
-        ordered.push(definition);
+        let mut deps = Vec::new();
+        for reference in contract::nodes(target) {
+            if let TypeRef::Named { identity } = reference
+                && let Some(&dependency) =
+                    local_aliases.get(&(identity.owner.0.as_str(), identity.id.as_str()))
+                && !deps.contains(&dependency)
+            {
+                deps.push(dependency);
+                dependents[dependency].push(index);
+            }
+        }
+        indegree[index] = deps.len();
+    }
+    let mut ready: BTreeSet<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &degree)| (degree == 0).then_some(index))
+        .collect();
+    let mut emitted = vec![false; aliases.len()];
+    let mut emitted_count = 0_usize;
+    while let Some(index) = ready.pop_first() {
+        emitted[index] = true;
+        emitted_count += 1;
+        ordered.push(aliases[index]);
+        for &dependent in &dependents[index] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if emitted_count < aliases.len() {
+        let names: Vec<&str> = aliases
+            .iter()
+            .enumerate()
+            .filter_map(|(index, definition)| (!emitted[index]).then_some(definition.name.as_str()))
+            .collect();
+        bail!(
+            "Python aliases form a dependency cycle: {}",
+            names.join(" -> ")
+        );
     }
     Ok(ordered)
 }

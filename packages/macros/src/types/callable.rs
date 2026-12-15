@@ -172,19 +172,19 @@ impl<'syntax> Signature<'syntax> {
         let params = self.params.iter().map(|param| &param.definition);
         let error = match self.returns.error {
             Some(error) => {
-                quote!(Some(<#error as ::bimetal::runtime::ContractError>::type_identity()))
+                quote!(::core::option::Option::Some(<#error as ::bimetal::runtime::ContractError>::type_identity()))
             }
-            None => quote!(None),
+            None => quote!(::core::option::Option::None),
         };
-        quote!(::bimetal::ir::CallableDef {
-            rust_name: #rust_name.to_owned(),
-            host_name: #host_name.to_owned(),
-            docs: #docs,
-            params: vec![#(#params),*],
-            error: #error,
-            is_async: #is_async,
-            brief: #brief,
-        })
+        quote!(::bimetal::registry::callable_def(
+            #rust_name,
+            #host_name,
+            #docs,
+            vec![#(#params),*],
+            #error,
+            #is_async,
+            #brief,
+        ))
     }
 }
 
@@ -272,12 +272,12 @@ impl<'syntax> Param<'syntax> {
             value,
             python_name: String::new(),
             javascript_name,
-            definition: quote!(::bimetal::ir::ParamDef {
-                rust_name: #rust_name.to_owned(),
-                host_name: #host_name.to_owned(),
-                ty: #type_ref,
-                default: #default,
-            }),
+            definition: quote!(::bimetal::registry::param_def(
+                #rust_name,
+                #host_name,
+                #type_ref,
+                #default,
+            )),
         })
     }
 

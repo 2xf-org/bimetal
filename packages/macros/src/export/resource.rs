@@ -78,11 +78,11 @@ pub(super) fn expand_resource(mut item: ItemImpl) -> syn::Result<TokenStream2> {
             }
             None => quote!(::core::option::Option::None),
         };
-        quote!(#(#gates)* ::bimetal::ir::MethodDef {
-            callable: #callable,
-            returns: #returns,
-            protocol: #protocol,
-        })
+        quote!(#(#gates)* ::bimetal::registry::method_def(
+            #callable,
+            #returns,
+            #protocol,
+        ))
     });
     let send_checks: TokenStream2 = plan
         .members()
@@ -99,22 +99,22 @@ pub(super) fn expand_resource(mut item: ItemImpl) -> syn::Result<TokenStream2> {
     let python_wrapper = python::resource(&plan, resource_ty, &resource_name, &native_name);
     let node_wrapper = node::resource(&plan, resource_ty, &resource_name, &native_name);
     let wasm_wrapper = wasm::resource(&plan, resource_ty, &resource_name, &native_name);
-    let origin = registration::origin();
     let id = quote!(concat!(module_path!(), "::", #resource_name));
     let registration = registration::submit(
         "ResourceRegistration",
         &quote!(::bimetal::ir::ResourceDef),
         &quote! {
-            ::bimetal::ir::ResourceDef {
-                #origin
-                id: #id.to_owned(),
-                name: #resource_name.to_owned(),
-                native_name: #native_name.to_owned(),
-                docs: #docs,
-                constructor: #constructor,
-                factories: ::std::vec::Vec::from([#(#factories),*]),
-                methods: ::std::vec::Vec::from([#(#methods),*]),
-            }
+            ::bimetal::registry::resource_def(
+                env!("CARGO_PKG_NAME"),
+                module_path!(),
+                #id,
+                #resource_name,
+                #native_name,
+                #docs,
+                #constructor,
+                ::std::vec::Vec::from([#(#factories),*]),
+                ::std::vec::Vec::from([#(#methods),*]),
+            )
         },
     );
     // The plan borrows `item`, so strip the Bimetal attributes only after the
@@ -127,13 +127,15 @@ pub(super) fn expand_resource(mut item: ItemImpl) -> syn::Result<TokenStream2> {
     Ok(quote! {
         #item
         impl ::bimetal::runtime::ResourceType for #resource_ty {
+            #[cold]
             fn identity() -> ::bimetal::ir::DefinitionId {
-                ::bimetal::ir::DefinitionId::new(env!("CARGO_PKG_NAME"), #id)
+                ::bimetal::__private::definition_id(env!("CARGO_PKG_NAME"), #id)
             }
         }
         impl ::bimetal::ContractType for #resource_ty {
             type Crossing = ::bimetal::crossing::Resource;
 
+            #[cold]
             fn type_ref() -> ::bimetal::ir::TypeRef {
                 ::bimetal::ir::TypeRef::Resource {
                     identity: <Self as ::bimetal::runtime::ResourceType>::identity(),

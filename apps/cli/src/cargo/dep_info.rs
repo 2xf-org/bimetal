@@ -15,9 +15,9 @@ use std::mem;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
 
 use super::config_files::ConfigFiles;
+use super::messages::CargoMessage;
 
 /// What one build read.
 #[derive(Debug, Default)]
@@ -89,23 +89,25 @@ pub(crate) fn base_directory(directory: &Path, config: &ConfigFiles) -> Option<P
 /// crate, whose environment Bimetal sets, and build scripts, which read the
 /// environment when they run, add no dep-info file.
 #[must_use]
-pub(crate) fn local_records(messages: &[Value]) -> Vec<PathBuf> {
+pub(crate) fn local_records(messages: &[CargoMessage]) -> Vec<PathBuf> {
     let mut records = Vec::new();
     for message in messages {
-        let local = message["package_id"]
-            .as_str()
-            .is_some_and(|id| id.contains("path+file://"));
-        if !local {
-            continue;
+        match message {
+            CargoMessage::CompilerArtifact {
+                package_id,
+                target,
+                filenames,
+            } if package_id.contains("path+file://") => {
+                records.extend(library_dep_info(&target.name, filenames));
+            }
+            CargoMessage::BuildScriptExecuted {
+                package_id,
+                out_dir,
+            } if package_id.contains("path+file://") && !out_dir.is_empty() => {
+                records.push(Path::new(out_dir).with_file_name("output"));
+            }
+            _ => {}
         }
-        let record = match message["reason"].as_str() {
-            Some("compiler-artifact") => library_dep_info(message),
-            Some("build-script-executed") => message["out_dir"]
-                .as_str()
-                .map(|directory| Path::new(directory).with_file_name("output")),
-            _ => None,
-        };
-        records.extend(record);
     }
     records
 }
@@ -114,10 +116,12 @@ pub(crate) fn local_records(messages: &[Value]) -> Vec<PathBuf> {
 /// `compiler-artifact` message: `<crate>-<hash>.d` in the `deps` directory
 /// that holds the library.
 #[must_use]
-fn library_dep_info(message: &Value) -> Option<PathBuf> {
-    let name = message["target"]["name"].as_str()?.replace('-', "_");
-    let filenames = message["filenames"].as_array()?;
-    filenames.iter().filter_map(Value::as_str).find_map(|file| {
+fn library_dep_info(target_name: &str, filenames: &[String]) -> Option<PathBuf> {
+    if target_name.is_empty() {
+        return None;
+    }
+    let name = target_name.replace('-', "_");
+    filenames.iter().find_map(|file| {
         let file = Path::new(file);
         if file.parent()?.file_name()? != "deps" {
             return None;
@@ -319,7 +323,7 @@ mod tests {
 
     #[test]
     fn records_are_found_for_local_libraries_and_build_scripts() {
-        let messages: Vec<Value> = [
+        let messages: Vec<CargoMessage> = [
             r#"{"reason":"compiler-artifact","package_id":"path+file:///a/app#0.1.0","target":{"name":"my-app"},"filenames":["/t/debug/libmy_app.rlib","/t/debug/deps/libmy_app-1a2b.rmeta"]}"#,
             r#"{"reason":"compiler-artifact","package_id":"path+file:///a/macros#0.1.0","target":{"name":"macros"},"filenames":["/t/debug/deps/macros-3c4d.dll"]}"#,
             r#"{"reason":"compiler-artifact","package_id":"path+file:///a/app#0.1.0","target":{"name":"build-script-build"},"filenames":["/t/debug/build/app-5e6f/build-script-build"]}"#,

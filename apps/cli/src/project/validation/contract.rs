@@ -350,7 +350,6 @@ fn namespace_exports(items: &NamespaceItems<'_>) -> Vec<Export> {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs;
     use std::path::{Path, PathBuf};
 
     use bimetal_ir::{
@@ -619,12 +618,11 @@ mod tests {
         );
         // The npm package keeps `models.js` beside the folder `models/`.
         assert!(folder_problems_for(&manifest, &layout, None, Some("test-app")).is_empty());
-        let stage = tempfile::tempdir().unwrap();
         let native = crate::typescript::Native::Node {
             contract_hash: "hash",
         };
         let contract = folders_contract(&manifest, &layout);
-        crate::typescript::emit("test-app", &contract, &native, stage.path()).unwrap();
+        let staged = crate::typescript::emit_modules("test-app", &contract, native).unwrap();
         for file in [
             "sources/models.js",
             "sources/models/index.js",
@@ -632,8 +630,8 @@ mod tests {
             "quotes/api.js",
             "quotes/api/api.js",
         ] {
-            let path = stage.path().join("test-app").join(file);
-            assert!(path.is_file(), "{} is missing", path.display());
+            let path = format!("test-app/{file}");
+            assert!(staged.contains(&path), "{path} is missing");
         }
     }
 
@@ -676,13 +674,18 @@ mod tests {
         validate_namespaces(&contract, &packages, &mut problems).expect("the contract resolves");
         assert!(problems.is_empty(), "{problems:?}");
 
-        let stage = tempfile::tempdir().unwrap();
-        crate::python::emit("test_app", &contract, "hash", stage.path()).unwrap();
+        let python_staged = crate::python::emit("test_app", &contract, "hash").unwrap();
         let native = crate::typescript::Native::Node {
             contract_hash: "hash",
         };
-        crate::typescript::emit("test-app", &contract, &native, stage.path()).unwrap();
-        let read = |path: &str| fs::read_to_string(stage.path().join(path)).unwrap();
+        let ts_staged = crate::typescript::emit_modules("test-app", &contract, native).unwrap();
+        let read = |path: &str| {
+            python_staged
+                .read_text(path)
+                .or_else(|| ts_staged.read_text(path))
+                .unwrap()
+                .to_owned()
+        };
 
         let python_markets = read("test_app/sources/venues/polymarket/markets/api.py");
         for import in [
@@ -1321,20 +1324,19 @@ mod tests {
         assert_eq!(contract.namespaces().len(), 1);
         assert!(contract.namespaces().contains_key(&Namespace::root()));
 
-        let stage = tempfile::tempdir().unwrap();
-        crate::python::emit("test_app", &contract, "hash", stage.path()).unwrap();
+        let py_staged = crate::python::emit("test_app", &contract, "hash").unwrap();
         let native = crate::typescript::Native::Node {
             contract_hash: "hash",
         };
-        crate::typescript::emit("test-app", &contract, &native, stage.path()).unwrap();
+        let ts_staged = crate::typescript::emit_modules("test-app", &contract, native).unwrap();
 
-        let py_api = fs::read_to_string(stage.path().join("test_app/api.py")).unwrap();
+        let py_api = py_staged.read_text("test_app/api.py").unwrap();
         assert!(
             py_api.contains("import acme.core.geo.models as bimetal_ext_models_"),
             "{py_api}"
         );
-        assert!(!stage.path().join("test_app/geo").exists());
-        let py_runtime = fs::read_to_string(stage.path().join("test_app/bimetal.py")).unwrap();
+        assert!(!py_staged.has_prefix("test_app/geo"));
+        let py_runtime = py_staged.read_text("test_app/bimetal.py").unwrap();
         assert!(
             py_runtime.contains("NATIVE_DEPENDENCIES: tuple[str, ...] = (\"acme.core\",)"),
             "{py_runtime}"
@@ -1346,14 +1348,14 @@ mod tests {
             "{py_runtime}"
         );
 
-        let ts_dts = fs::read_to_string(stage.path().join("test-app/api.d.ts")).unwrap();
-        let ts_js = fs::read_to_string(stage.path().join("test-app/api.js")).unwrap();
+        let ts_dts = ts_staged.read_text("test-app/api.d.ts").unwrap();
+        let ts_js = ts_staged.read_text("test-app/api.js").unwrap();
         assert!(ts_dts.contains("from \"@acme/core/geo\";"), "{ts_dts}");
         assert!(
             ts_js.contains("import * as api_ext_") && ts_js.contains("from \"@acme/core/geo\";"),
             "{ts_js}"
         );
-        assert!(!stage.path().join("test-app/geo").exists());
+        assert!(!ts_staged.has_prefix("test-app/geo"));
     }
 
     #[test]

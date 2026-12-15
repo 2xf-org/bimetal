@@ -2,13 +2,15 @@
 //! a commit has that can change the build, and the inputs of a build that
 //! only this machine has.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ignore::IncrementalIgnore;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::cargo::dep_info::Reads;
 use crate::config::Config;
@@ -17,6 +19,89 @@ use crate::paths;
 
 use super::link;
 use super::{LockPackageKey, Project, SourceRoot};
+
+/// Short-lived cache shared while resolving dependency applications of one
+/// command so workspace `Cargo.toml`, `Cargo.lock`, and shared local package
+/// manifests are read and parsed once across all dependency apps.
+#[derive(Debug, Default)]
+pub(super) struct WorkspaceCache {
+    workspace_manifests: HashMap<PathBuf, toml::Table>,
+    lockfiles: HashMap<PathBuf, Option<String>>,
+    local_manifests: HashMap<PathBuf, LocalManifestCache>,
+}
+
+#[derive(Debug)]
+struct LocalManifestCache {
+    bytes: Option<Vec<u8>>,
+    inherited: Option<BTreeSet<String>>,
+}
+
+impl WorkspaceCache {
+    fn workspace_manifest(&mut self, workspace_root: &Path) -> Result<&toml::Table> {
+        if !self.workspace_manifests.contains_key(workspace_root) {
+            let table = link::read_workspace_manifest(workspace_root)?;
+            self.workspace_manifests
+                .insert(workspace_root.to_path_buf(), table);
+        }
+        Ok(&self.workspace_manifests[workspace_root])
+    }
+
+    fn lockfile_source(&mut self, workspace_root: &Path) -> Result<Option<&str>> {
+        if !self.lockfiles.contains_key(workspace_root) {
+            let path = workspace_root.join("Cargo.lock");
+            let source = match fs::read_to_string(&path) {
+                Ok(source) => Some(source),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read {}", path.display()));
+                }
+            };
+            self.lockfiles.insert(workspace_root.to_path_buf(), source);
+        }
+        Ok(self.lockfiles[workspace_root].as_deref())
+    }
+
+    fn local_manifest(&mut self, source_root: &Path) -> Result<&LocalManifestCache> {
+        if !self.local_manifests.contains_key(source_root) {
+            let path = source_root.join("Cargo.toml");
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read {}", path.display()));
+                }
+            };
+            self.local_manifests.insert(
+                source_root.to_path_buf(),
+                LocalManifestCache {
+                    bytes,
+                    inherited: None,
+                },
+            );
+        }
+        Ok(&self.local_manifests[source_root])
+    }
+
+    fn local_inherited(&mut self, source_root: &Path) -> Result<&BTreeSet<String>> {
+        let _ = self.local_manifest(source_root)?;
+        let entry = self
+            .local_manifests
+            .get_mut(source_root)
+            .expect("local_manifest populated entry");
+        if entry.inherited.is_none() {
+            let path = source_root.join("Cargo.toml");
+            let bytes = entry
+                .bytes
+                .as_deref()
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let names = parse_inherited_dependencies(&path, bytes)?;
+            entry.inherited = Some(names);
+        }
+        Ok(entry.inherited.as_ref().expect("inherited populated above"))
+    }
+}
 
 /// Hash what every checkout of the commit has that can change this
 /// application's build: the relevant tables of the workspace manifest, the
@@ -32,59 +117,87 @@ pub(super) fn source_fingerprint(
     config: &Config,
     inputs: &[String],
 ) -> Result<Sources> {
-    let mut checkout = Checkout::new(project);
+    let mut cache = WorkspaceCache::default();
+    source_fingerprint_cached(project, config, inputs, &mut cache)
+}
+
+/// Compute [`source_fingerprint`] reusing workspace and local manifest reads
+/// stored in `cache` across dependency applications.
+pub(super) fn source_fingerprint_cached(
+    project: &Project,
+    config: &Config,
+    inputs: &[String],
+    cache: &mut WorkspaceCache,
+) -> Result<Sources> {
     let mut fingerprint = Fingerprint::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    for source_root in &project.source_roots {
+        let _ = cache.local_manifest(&source_root.path)?;
+    }
     add_workspace_manifest(
         &mut fingerprint,
         &project.workspace_root,
         &project.source_roots,
+        cache,
     )?;
     add_lockfile(
         &mut fingerprint,
         &project.workspace_root,
         &project.resolved_packages,
+        cache,
+        &mut buffer,
     )?;
     // Cargo builds a package's `build.rs` when there is one, so creating it
     // changes the build before any dep-info file lists it.
     for source_root in &project.source_roots {
-        for file in ["Cargo.toml", "build.rs"] {
-            let name = format!("{}/{file}", source_root.identity);
-            fingerprint.add_input("manifest:", &name, &source_root.path.join(file))?;
+        let manifest_name = format!("{}/Cargo.toml", source_root.identity);
+        fingerprint.add_bytes(b"manifest:");
+        fingerprint.add_bytes(manifest_name.as_bytes());
+        fingerprint.add_bytes(&[0]);
+        match cache.local_manifest(&source_root.path)?.bytes.as_deref() {
+            Some(bytes) => {
+                fingerprint.add_bytes(&[1]);
+                fingerprint.add_bytes(bytes);
+                fingerprint.add_bytes(&[0]);
+            }
+            None => fingerprint.add_bytes(&[0]),
         }
+        let build_script = format!("{}/build.rs", source_root.identity);
+        fingerprint.add_input_with_buffer(
+            "manifest:",
+            &build_script,
+            &source_root.path.join("build.rs"),
+            &mut buffer,
+        )?;
     }
-    fingerprint.add(
-        "toolchain:"
-            .bytes()
-            .chain(project.toolchain.identity().bytes()),
-    );
-    // Cargo configuration changes flags, features, and patches.
-    for path in project.configuration.paths() {
-        let path = resolved(path)?;
-        if let Some(name) = checkout.name(&path)? {
-            fingerprint.add_input("configuration:", &name, &path)?;
+    fingerprint.add_bytes(b"toolchain:");
+    fingerprint.add_bytes(project.toolchain.identity().as_bytes());
+    // Cargo configuration changes flags, features, and patches. Skip building
+    // ignore matchers when no Cargo configuration file exists.
+    if !project.configuration.paths().is_empty() {
+        let mut checkout = Checkout::new(project);
+        for path in project.configuration.paths() {
+            let path = resolved(path)?;
+            if let Some(name) = checkout.name(&path)? {
+                fingerprint.add_input_with_buffer("configuration:", &name, &path, &mut buffer)?;
+            }
         }
     }
     let unique: BTreeSet<&String> = inputs.iter().collect();
     let inputs: Vec<String> = unique.into_iter().cloned().collect();
     for input in &inputs {
         let path = project.workspace_root.join(paths::parse(input)?);
-        fingerprint.add_input("input:", input, &path)?;
+        fingerprint.add_input_with_buffer("input:", input, &path, &mut buffer)?;
     }
-    fingerprint.add(env!("BIMETAL_GENERATOR_FINGERPRINT").bytes());
-    fingerprint.add(config.settings_fingerprint_source()?.bytes());
+    fingerprint.add_bytes(env!("BIMETAL_GENERATOR_FINGERPRINT").as_bytes());
+    fingerprint.add_bytes(config.settings_fingerprint_source()?.as_bytes());
     for dependency in &project.external_apps {
-        fingerprint.add(
-            "dependency:"
-                .bytes()
-                .chain(dependency.fingerprint_source().bytes()),
-        );
+        fingerprint.add_bytes(b"dependency:");
+        fingerprint.add_bytes(dependency.fingerprint_source().as_bytes());
     }
     if let Some(folders) = &project.folders {
-        fingerprint.add(
-            "namespaces:"
-                .bytes()
-                .chain(folders.fingerprint_source().bytes()),
-        );
+        fingerprint.add_bytes(b"namespaces:");
+        fingerprint.add_bytes(folders.fingerprint_source().as_bytes());
     }
     Ok(Sources {
         fingerprint: fingerprint.finish(),
@@ -102,12 +215,29 @@ fn add_workspace_manifest(
     fingerprint: &mut Fingerprint,
     workspace_root: &Path,
     source_roots: &[SourceRoot],
+    cache: &mut WorkspaceCache,
 ) -> Result<()> {
-    let manifest = link::read_workspace_manifest(workspace_root)?;
+    let has_workspace_deps = cache
+        .workspace_manifest(workspace_root)?
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .is_some();
+    let inherited_names = if has_workspace_deps {
+        let mut names = BTreeSet::new();
+        for root in source_roots {
+            names.extend(cache.local_inherited(&root.path)?.iter().cloned());
+        }
+        Some(names)
+    } else {
+        None
+    };
+    let manifest = cache.workspace_manifest(workspace_root)?;
     let mut scoped = toml::Table::new();
     scoped.insert(
         "resolver".to_owned(),
-        toml::Value::String(link::resolver(&manifest)),
+        toml::Value::String(link::resolver(manifest)),
     );
     for section in ["patch", "replace", "profile"] {
         if let Some(value) = manifest.get(section) {
@@ -123,8 +253,8 @@ fn add_workspace_manifest(
     let dependencies = workspace
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table);
-    if let Some(dependencies) = dependencies {
-        let inherited: toml::Table = inherited_dependencies(source_roots)?
+    if let (Some(dependencies), Some(names)) = (dependencies, inherited_names) {
+        let inherited: toml::Table = names
             .into_iter()
             .filter_map(|name| Some((name.clone(), dependencies.get(&name)?.clone())))
             .collect();
@@ -135,48 +265,564 @@ fn add_workspace_manifest(
     }
     let rendered =
         toml::to_string(&scoped).context("failed to render the workspace manifest's settings")?;
-    fingerprint.add("workspace:".bytes().chain(rendered.bytes()));
+    fingerprint.add_bytes(b"workspace:");
+    fingerprint.add_bytes(rendered.as_bytes());
     Ok(())
 }
 
-/// Return the entries of `[workspace.dependencies]` that the manifests of
-/// `source_roots` inherit with `workspace = true`, in their
-/// `[dependencies]` and `[build-dependencies]`, for any target. Their
-/// `[dev-dependencies]` never reach the application's build.
-fn inherited_dependencies(source_roots: &[SourceRoot]) -> Result<BTreeSet<String>> {
-    fn collect(table: &toml::Table, names: &mut BTreeSet<String>) {
-        for section in ["dependencies", "build-dependencies"] {
-            let Some(dependencies) = table.get(section).and_then(toml::Value::as_table) else {
-                continue;
-            };
-            for (name, specification) in dependencies {
-                let inherited = specification
-                    .get("workspace")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false);
-                if inherited {
-                    names.insert(name.clone());
+/// Extract names of `[workspace.dependencies]` inherited with `workspace = true`
+/// in `[dependencies]`, `[build-dependencies]`, or `[target.*]` without
+/// building a full `toml::Table` AST.
+fn parse_inherited_dependencies(path: &Path, bytes: &[u8]) -> Result<BTreeSet<String>> {
+    let source =
+        std::str::from_utf8(bytes).with_context(|| format!("failed to read {}", path.display()))?;
+    let deserializer = toml::Deserializer::parse(source)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let mut names = BTreeSet::new();
+    ManifestDepsSeed(&mut names)
+        .deserialize(deserializer)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(names)
+}
+
+struct ManifestDepsSeed<'a>(&'a mut BTreeSet<String>);
+
+impl<'de> DeserializeSeed<'de> for ManifestDepsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ManifestDepsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a Cargo.toml manifest table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "dependencies" | "build-dependencies" => {
+                    map.next_value_seed(DepSectionSeed(self.0))?;
+                }
+                "target" => {
+                    map.next_value_seed(TargetsSeed(self.0))?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
                 }
             }
         }
-        let targets = table.get("target").and_then(toml::Value::as_table);
-        for target in targets.into_iter().flat_map(toml::Table::values) {
-            if let Some(target) = target.as_table() {
-                collect(target, names);
-            }
-        }
+        Ok(())
+    }
+}
+
+struct TargetsSeed<'a>(&'a mut BTreeSet<String>);
+
+impl<'de> DeserializeSeed<'de> for TargetsSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TargetsSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a target table")
     }
 
-    let mut names = BTreeSet::new();
-    for root in source_roots {
-        let path = root.path.join("Cargo.toml");
-        let source = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let manifest: toml::Table = toml::from_str(&source)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
-        collect(&manifest, &mut names);
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while map.next_key::<IgnoredAny>()?.is_some() {
+            map.next_value_seed(TargetTableSeed(self.0))?;
+        }
+        Ok(())
     }
-    Ok(names)
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct TargetTableSeed<'a>(&'a mut BTreeSet<String>);
+
+impl<'de> DeserializeSeed<'de> for TargetTableSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TargetTableSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a target dependency table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "dependencies" | "build-dependencies" => {
+                    map.next_value_seed(DepSectionSeed(self.0))?;
+                }
+                "target" => {
+                    map.next_value_seed(TargetsSeed(self.0))?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct DepSectionSeed<'a>(&'a mut BTreeSet<String>);
+
+impl<'de> DeserializeSeed<'de> for DepSectionSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DepSectionSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a dependencies table")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        while let Some(name) = map.next_key::<String>()? {
+            if map.next_value_seed(IsWorkspaceDepSeed)? {
+                self.0.insert(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+struct IsWorkspaceDepSeed;
+
+impl<'de> DeserializeSeed<'de> for IsWorkspaceDepSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for IsWorkspaceDepSeed {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a dependency specification")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+        let mut inherited = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "workspace" {
+                inherited = map.next_value_seed(OptBoolSeed)?;
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(inherited)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+struct OptBoolSeed;
+
+impl<'de> DeserializeSeed<'de> for OptBoolSeed {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptBoolSeed {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a workspace bool flag")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> std::result::Result<bool, E> {
+        Ok(value)
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+/// Selective `Cargo.lock` parse result holding only the `[[package]]` tables
+/// needed by `resolved_packages`.
+struct ParsedLockfile {
+    version: Option<toml::Value>,
+    entries: BTreeMap<LockPackageKey, Vec<toml::Table>>,
+    problem: Option<String>,
+}
+
+/// Deserialize `Cargo.lock` while skipping allocations for `[[package]]`
+/// entries outside `resolved`.
+struct LockfileSeed<'a> {
+    resolved: &'a HashSet<(&'a str, &'a str)>,
+    path: &'a Path,
+}
+
+impl<'de> DeserializeSeed<'de> for LockfileSeed<'_> {
+    type Value = ParsedLockfile;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LockfileSeed<'_> {
+    type Value = ParsedLockfile;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a Cargo.lock table")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut parsed = ParsedLockfile {
+            version: None,
+            entries: BTreeMap::new(),
+            problem: None,
+        };
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "version" => {
+                    parsed.version = Some(map.next_value()?);
+                }
+                "package" => {
+                    let seed = PackagesSeed {
+                        resolved: self.resolved,
+                        path: self.path,
+                        entries: &mut parsed.entries,
+                        problem: &mut parsed.problem,
+                    };
+                    map.next_value_seed(seed)?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// Deserialize the `package` field of `Cargo.lock`: either an array of
+/// package tables or any other TOML value (ignored if not an array).
+struct PackagesSeed<'a> {
+    resolved: &'a HashSet<(&'a str, &'a str)>,
+    path: &'a Path,
+    entries: &'a mut BTreeMap<LockPackageKey, Vec<toml::Table>>,
+    problem: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for PackagesSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PackagesSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a Cargo.lock packages array")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(PackageEntrySeed {
+                resolved: self.resolved,
+                path: self.path,
+                entries: self.entries,
+                problem: self.problem,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+/// Deserialize one `[[package]]` entry, skipping its remaining fields as soon
+/// as `(name, version)` proves the package is not in `resolved`.
+struct PackageEntrySeed<'a> {
+    resolved: &'a HashSet<(&'a str, &'a str)>,
+    path: &'a Path,
+    entries: &'a mut BTreeMap<LockPackageKey, Vec<toml::Table>>,
+    problem: &'a mut Option<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for PackageEntrySeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PackageEntrySeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a Cargo.lock package table")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut table = toml::Table::new();
+        let mut name: Option<String> = None;
+        let mut version: Option<String> = None;
+        let mut keep: Option<bool> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if keep == Some(false) {
+                let _: IgnoredAny = map.next_value()?;
+                continue;
+            }
+            let value: toml::Value = map.next_value()?;
+            if key == "name" {
+                name = value.as_str().map(str::to_owned);
+            } else if key == "version" {
+                version = value.as_str().map(str::to_owned);
+            }
+            table.insert(key, value);
+            if keep.is_none()
+                && let (Some(name_ref), Some(version_ref)) = (name.as_deref(), version.as_deref())
+            {
+                let needed = self.resolved.contains(&(name_ref, version_ref));
+                keep = Some(needed);
+                if !needed {
+                    table.clear();
+                }
+            }
+        }
+        let (Some(name), Some(version)) = (name, version) else {
+            if self.problem.is_none() {
+                *self.problem = Some(format!(
+                    "{} holds a package without a name or a version",
+                    self.path.display()
+                ));
+            }
+            return Ok(());
+        };
+        if keep == Some(true) {
+            self.entries
+                .entry(LockPackageKey { name, version })
+                .or_default()
+                .push(table);
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E>(mut self, _: bool) -> std::result::Result<(), E> {
+        self.record_non_table();
+        Ok(())
+    }
+    fn visit_i64<E>(mut self, _: i64) -> std::result::Result<(), E> {
+        self.record_non_table();
+        Ok(())
+    }
+    fn visit_u64<E>(mut self, _: u64) -> std::result::Result<(), E> {
+        self.record_non_table();
+        Ok(())
+    }
+    fn visit_f64<E>(mut self, _: f64) -> std::result::Result<(), E> {
+        self.record_non_table();
+        Ok(())
+    }
+    fn visit_str<E>(mut self, _: &str) -> std::result::Result<(), E> {
+        self.record_non_table();
+        Ok(())
+    }
+    fn visit_seq<A>(mut self, mut seq: A) -> std::result::Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.record_non_table();
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+}
+
+impl PackageEntrySeed<'_> {
+    fn record_non_table(&mut self) {
+        if self.problem.is_none() {
+            *self.problem = Some(format!(
+                "{} holds a package that is not a table",
+                self.path.display()
+            ));
+        }
+    }
 }
 
 /// Hash the entries of `Cargo.lock` for `resolved_packages`, the packages
@@ -196,45 +842,37 @@ fn add_lockfile(
     fingerprint: &mut Fingerprint,
     workspace_root: &Path,
     resolved_packages: &BTreeSet<LockPackageKey>,
+    cache: &mut WorkspaceCache,
+    buffer: &mut [u8],
 ) -> Result<()> {
     let path = workspace_root.join("Cargo.lock");
-    let source = match fs::read_to_string(&path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return fingerprint.add_input("manifest:", "Cargo.lock", &path);
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()));
-        }
+    let Some(source) = cache.lockfile_source(workspace_root)? else {
+        return fingerprint.add_input_with_buffer("manifest:", "Cargo.lock", &path, buffer);
     };
-    let lockfile: toml::Table =
-        toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))?;
-    let mut entries: BTreeMap<LockPackageKey, Vec<&toml::Table>> = BTreeMap::new();
-    let packages = lockfile.get("package").and_then(toml::Value::as_array);
-    for entry in packages.into_iter().flatten() {
-        let entry = entry
-            .as_table()
-            .with_context(|| format!("{} holds a package that is not a table", path.display()))?;
-        let field = |name: &str| entry.get(name).and_then(toml::Value::as_str);
-        let (Some(name), Some(version)) = (field("name"), field("version")) else {
-            bail!(
-                "{} holds a package without a name or a version",
-                path.display()
-            );
-        };
-        let key = LockPackageKey {
-            name: name.to_owned(),
-            version: version.to_owned(),
-        };
-        entries.entry(key).or_default().push(entry);
+    let resolved_set: HashSet<(&str, &str)> = resolved_packages
+        .iter()
+        .map(|key| (key.name.as_str(), key.version.as_str()))
+        .collect();
+    let deserializer = toml::Deserializer::parse(source)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let parsed = LockfileSeed {
+        resolved: &resolved_set,
+        path: &path,
     }
-    let version = lockfile
-        .get("version")
+    .deserialize(deserializer)
+    .with_context(|| format!("failed to parse {}", path.display()))?;
+    if let Some(problem) = parsed.problem {
+        bail!("{problem}");
+    }
+    let version = parsed
+        .version
+        .as_ref()
         .map(toml::Value::to_string)
         .unwrap_or_default();
-    fingerprint.add("lockfile:".bytes().chain(version.bytes()));
+    fingerprint.add_bytes(b"lockfile:");
+    fingerprint.add_bytes(version.as_bytes());
     for key in resolved_packages {
-        let matched = entries.get(key).with_context(|| {
+        let matched = parsed.entries.get(key).with_context(|| {
             format!(
                 "{} does not list `{} {}`; run `cargo update -p {}`",
                 path.display(),
@@ -244,9 +882,9 @@ fn add_lockfile(
             )
         })?;
         for entry in matched {
-            let rendered = toml::to_string(*entry)
+            let rendered = toml::to_string(entry)
                 .with_context(|| format!("failed to render the entry of `{}`", key.name))?;
-            fingerprint.add(rendered.bytes());
+            fingerprint.add_bytes(rendered.as_bytes());
         }
     }
     Ok(())
@@ -583,7 +1221,10 @@ mod tests {
         let assets = root.join("app/assets");
         let fingerprint = || {
             let mut fingerprint = Fingerprint::new();
-            fingerprint.add_input("input:", "assets", &assets).unwrap();
+            let mut buffer = [0_u8; 64 * 1024];
+            fingerprint
+                .add_input_with_buffer("input:", "assets", &assets, &mut buffer)
+                .unwrap();
             fingerprint.finish()
         };
         let first = fingerprint();
@@ -647,8 +1288,10 @@ mod tests {
         ]);
         let compute = || {
             let mut fingerprint = Fingerprint::new();
-            add_workspace_manifest(&mut fingerprint, &root, &source_roots)?;
-            add_lockfile(&mut fingerprint, &root, &resolved)?;
+            let mut cache = WorkspaceCache::default();
+            let mut buffer = [0_u8; 64 * 1024];
+            add_workspace_manifest(&mut fingerprint, &root, &source_roots, &mut cache)?;
+            add_lockfile(&mut fingerprint, &root, &resolved, &mut cache, &mut buffer)?;
             anyhow::Ok(fingerprint.finish())
         };
         let before = compute().unwrap();

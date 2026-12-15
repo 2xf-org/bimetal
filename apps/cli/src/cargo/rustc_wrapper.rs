@@ -10,6 +10,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
@@ -60,38 +61,86 @@ pub(crate) fn run() -> Option<i32> {
         return Some(1);
     };
     let mut arguments: Vec<OsString> = arguments.collect();
-    let flags: Vec<&str> = flags.split(SEPARATOR).collect();
-    let expanded = expand(&arguments);
-    let for_target = compiles_for_target(&expanded);
-    // Cargo gives every compilation the directory of its package.
-    if for_target && let Some(manifest_directory) = env::var_os("CARGO_MANIFEST_DIR") {
-        let metadata = portable_metadata(&expanded, Path::new(&manifest_directory), &flags);
-        if let Err(error) = set_metadata(&mut arguments, &metadata) {
-            eprintln!("error: {error:#}");
-            return Some(1);
-        }
+    let has_response_files = arguments
+        .iter()
+        .any(|argument| argument.to_str().is_some_and(|text| text.starts_with('@')));
+    let direct_target = arguments.iter().any(|argument| {
+        argument
+            .to_str()
+            .is_some_and(|text| text == "--target" || text.starts_with("--target="))
+    });
+    // Build scripts, proc-macros, and version queries have neither `--target`
+    // nor `@file` response files, so pass them straight through.
+    if !direct_target && !has_response_files {
+        let mut command = Command::new(&program);
+        command.args(&arguments);
+        return Some(execute(command, &program));
     }
+    let response_files = if has_response_files {
+        read_response_files(&arguments)
+    } else {
+        Vec::new()
+    };
+    let for_target = direct_target || response_files_target(&response_files);
     let mut command = Command::new(&program);
-    command.args(&arguments);
     if for_target {
+        let flags: Vec<&str> = flags.split(SEPARATOR).collect();
+        // Cargo gives every compilation the directory of its package.
+        if let Some(manifest_directory) = env::var_os("CARGO_MANIFEST_DIR") {
+            let expanded = expand(&arguments, &response_files);
+            let metadata = portable_metadata(&expanded, Path::new(&manifest_directory), &flags);
+            if let Err(error) = set_metadata(&mut arguments, &response_files, &metadata) {
+                eprintln!("error: {error:#}");
+                return Some(1);
+            }
+        }
+        command.args(&arguments);
         command.args(&flags);
+    } else {
+        command.args(&arguments);
     }
     Some(execute(command, &program))
+}
+
+/// Read every `@path` response file named in `arguments` once.
+fn read_response_files(arguments: &[OsString]) -> Vec<(String, io::Result<String>)> {
+    let mut files = Vec::new();
+    for argument in arguments {
+        if let Some(file) = argument.to_str().and_then(|text| text.strip_prefix('@')) {
+            files.push((file.to_owned(), fs::read_to_string(file)));
+        }
+    }
+    files
+}
+
+/// Return whether any read `@path` response file names an explicit target.
+fn response_files_target(files: &[(String, io::Result<String>)]) -> bool {
+    files.iter().any(|(_, contents)| {
+        contents.as_ref().is_ok_and(|text| {
+            text.lines()
+                .any(|line| line == "--target" || line.starts_with("--target="))
+        })
+    })
 }
 
 /// Return the arguments of a rustc call that are UTF-8, with the lines of each
 /// `@path` file in its place. Cargo moves the arguments into such a file, one
 /// per line, when the command line is too long.
 #[must_use]
-fn expand(arguments: &[OsString]) -> Vec<String> {
-    let mut expanded = Vec::new();
+fn expand<'a>(
+    arguments: &'a [OsString],
+    files: &'a [(String, io::Result<String>)],
+) -> Vec<&'a str> {
+    let mut expanded = Vec::with_capacity(arguments.len());
+    let mut file_index = 0;
     for argument in arguments.iter().filter_map(|argument| argument.to_str()) {
-        match argument.strip_prefix('@') {
-            Some(file) => {
-                let contents = fs::read_to_string(file).unwrap_or_default();
-                expanded.extend(contents.lines().map(str::to_owned));
+        if argument.starts_with('@') {
+            if let Some((_, Ok(contents))) = files.get(file_index) {
+                expanded.extend(contents.lines());
             }
-            None => expanded.push(argument.to_owned()),
+            file_index += 1;
+        } else {
+            expanded.push(argument);
         }
     }
     expanded
@@ -99,11 +148,12 @@ fn expand(arguments: &[OsString]) -> Vec<String> {
 
 /// Return whether rustc compiles for an explicit target, as Cargo has it do
 /// for each crate of a build that names one.
+#[cfg(test)]
 #[must_use]
-fn compiles_for_target(arguments: &[String]) -> bool {
+fn compiles_for_target(arguments: &[&str]) -> bool {
     arguments
         .iter()
-        .any(|argument| argument == "--target" || argument.starts_with("--target="))
+        .any(|argument| *argument == "--target" || argument.starts_with("--target="))
 }
 
 /// Set the `-C metadata` among `arguments`, and in the `@path` files that they
@@ -111,18 +161,22 @@ fn compiles_for_target(arguments: &[String]) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error when an `@path` file cannot be rewritten.
-fn set_metadata(arguments: &mut [OsString], metadata: &str) -> Result<()> {
+/// Returns an error when an `@path` file cannot be read or rewritten.
+fn set_metadata(
+    arguments: &mut [OsString],
+    files: &[(String, io::Result<String>)],
+    metadata: &str,
+) -> Result<()> {
     replace_metadata(arguments, metadata);
-    for argument in arguments.iter() {
-        let Some(file) = argument
-            .to_str()
-            .and_then(|argument| argument.strip_prefix('@'))
-        else {
-            continue;
+    for (file, contents) in files {
+        let contents = match contents {
+            Ok(contents) => contents,
+            Err(error) => {
+                return Err(anyhow::Error::msg(format!(
+                    "failed to read {file}: {error}"
+                )));
+            }
         };
-        let contents =
-            fs::read_to_string(file).with_context(|| format!("failed to read {file}"))?;
         let mut lines: Vec<OsString> = contents.lines().map(OsString::from).collect();
         if replace_metadata(&mut lines, metadata) {
             let mut rewritten = String::with_capacity(contents.len());
@@ -140,23 +194,32 @@ fn set_metadata(arguments: &mut [OsString], metadata: &str) -> Result<()> {
 /// `arguments` compile, which hashes only what every host and checkout sees
 /// the same.
 #[must_use]
-fn portable_metadata(arguments: &[String], manifest_directory: &Path, flags: &[&str]) -> String {
-    let mut identity = portable_path(manifest_directory, flags);
+fn portable_metadata(
+    arguments: &[impl AsRef<str>],
+    manifest_directory: &Path,
+    flags: &[&str],
+) -> String {
+    let mut hasher = hash::Fnv1a::new();
+    hasher.update(portable_path(manifest_directory, flags).as_bytes());
     for (index, argument) in arguments.iter().enumerate() {
+        let argument = argument.as_ref();
         for option in ["--crate-name", "--crate-type", "--cfg"] {
             let value = if argument == option {
-                arguments.get(index + 1).map(String::as_str)
+                arguments.get(index + 1).map(AsRef::as_ref)
             } else {
                 argument
                     .strip_prefix(option)
                     .and_then(|value| value.strip_prefix('='))
             };
             if let Some(value) = value {
-                identity.push_str(&format!("\0{option}={value}"));
+                hasher.update(b"\0");
+                hasher.update(option.as_bytes());
+                hasher.update(b"=");
+                hasher.update(value.as_bytes());
             }
         }
     }
-    format!("{:016x}", hash::fnv1a(identity.as_bytes()))
+    format!("{:016x}", hasher.finish())
 }
 
 /// Write `path` as rustc does under the `--remap-path-prefix` flags among
@@ -241,7 +304,9 @@ mod tests {
     }
 
     fn for_target(values: &[&str]) -> bool {
-        compiles_for_target(&expand(&arguments(values)))
+        let args = arguments(values);
+        let files = read_response_files(&args);
+        compiles_for_target(&expand(&args, &files))
     }
 
     #[test]
@@ -330,8 +395,13 @@ mod tests {
         let flags = ["--remap-path-prefix=/work/app="];
         let mut command_line =
             arguments(&["rustc", "-Cmetadata=4567", &format!("@{}", file.display())]);
-        let metadata = portable_metadata(&expand(&command_line), Path::new("/work/app"), &flags);
-        set_metadata(&mut command_line, &metadata).unwrap();
+        let files = read_response_files(&command_line);
+        let metadata = portable_metadata(
+            &expand(&command_line, &files),
+            Path::new("/work/app"),
+            &flags,
+        );
+        set_metadata(&mut command_line, &files, &metadata).unwrap();
 
         assert_eq!(
             command_line[1],

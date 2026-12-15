@@ -23,6 +23,10 @@ const LINK_CRATES_NAME: &str = "/bimetal-link";
 pub(super) struct LinkCrate {
     pub(super) manifest: PathBuf,
     pub(super) target_directory: PathBuf,
+    /// Per-workspace link-crate directory under `target_directory`, used to
+    /// isolate uplifted cdylib and `.d` outputs across git worktrees sharing
+    /// `CARGO_TARGET_DIR` while sharing compiled dependency caches.
+    pub(super) link_crates: PathBuf,
     pub(super) package_id: String,
     pub(super) package_name: String,
     /// The host's target triple, which the host builds name, so that a
@@ -58,37 +62,64 @@ pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
 
     let link_manifest = root.join("Cargo.toml");
     let workspace = read_workspace_manifest(&project.workspace_root)?;
-    output::persist(
-        &link_manifest,
-        render_manifest(project, &package_name, &workspace)?.as_bytes(),
-    )?;
+    let rendered_manifest = render_manifest(project, &package_name, &workspace)?;
+    output::persist(&link_manifest, rendered_manifest.as_bytes())?;
+
     // The application's lockfile pins every dependency of the link crate's
     // own workspace, and resolving it here lets every build run `--locked`.
+    // When neither the link manifest, the workspace lockfile, nor Cargo's
+    // configuration changed, reuse the already-resolved link lockfile and
+    // package ID to skip a redundant `cargo metadata` invocation.
     let workspace_lock = project.workspace_root.join("Cargo.lock");
-    if workspace_lock.is_file() {
-        fs::copy(&workspace_lock, root.join("Cargo.lock"))
-            .context("failed to seed the Bimetal link crate lockfile")?;
-    }
-    // The link crate's lockfile gains the link crate itself, so only the
-    // application's own lockfile can be locked.
-    let resolution = Resolution {
-        locked: false,
-        ..project.resolution
+    let link_lock = root.join("Cargo.lock");
+    let stamp_path = root.join(".bimetal-resolved");
+    let stamp = if workspace_lock.is_file() {
+        Some(resolution_stamp(
+            &rendered_manifest,
+            &workspace_lock,
+            project,
+        )?)
+    } else {
+        None
     };
-    let package_id = cargo::metadata(&link_manifest, &project.root, resolution)
-        .context("failed to resolve the generated Bimetal link crate")?
-        .workspace_members
-        .first()
-        .context("generated Bimetal link crate metadata has no package")?
-        .clone();
+    let package_id = match (
+        &stamp,
+        cached_package_id(&stamp_path, &link_lock, stamp.as_deref()),
+    ) {
+        (Some(_), Some(cached)) => cached,
+        _ => {
+            let _ = fs::remove_file(&stamp_path);
+            if workspace_lock.is_file() {
+                fs::copy(&workspace_lock, &link_lock)
+                    .context("failed to seed the Bimetal link crate lockfile")?;
+            }
+            // The link crate's lockfile gains the link crate itself, so only
+            // the application's own lockfile can be locked.
+            let resolution = Resolution {
+                locked: false,
+                ..project.resolution
+            };
+            let package_id = cargo::metadata(&link_manifest, &project.root, resolution)
+                .context("failed to resolve the generated Bimetal link crate")?
+                .workspace_members
+                .first()
+                .context("generated Bimetal link crate metadata has no package")?
+                .clone();
+            if let Some(stamp) = &stamp {
+                let record = format!("{stamp}\n{package_id}\n");
+                output::persist(&stamp_path, record.as_bytes())?;
+            }
+            package_id
+        }
+    };
 
     let remaps = path_remaps(
         project,
         cargo::home(&project.root),
         &project.toolchain,
-        link_crates,
+        link_crates.clone(),
         key,
-    );
+    )?;
     // An empty `RUSTC_WRAPPER` turns a configured one off, as in Cargo.
     let rustc_wrapper = project
         .configuration
@@ -97,6 +128,7 @@ pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
     Ok(LinkCrate {
         manifest: link_manifest,
         target_directory: project.target_directory.clone(),
+        link_crates,
         package_id,
         package_name,
         host: project.toolchain.host().to_owned(),
@@ -104,6 +136,52 @@ pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
         remaps,
         rustc_wrapper,
     })
+}
+
+/// Fingerprint all inputs that determine the link crate's resolved `Cargo.lock`
+/// and package ID.
+fn resolution_stamp(
+    rendered_manifest: &str,
+    workspace_lock: &Path,
+    project: &Project,
+) -> Result<String> {
+    let mut fingerprint = output::Fingerprint::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    fingerprint.add_bytes(b"manifest:");
+    fingerprint.add_bytes(rendered_manifest.as_bytes());
+    fingerprint.add_bytes(&[0]);
+    fingerprint.add_bytes(b"lock:");
+    fingerprint.add_file_with_buffer(workspace_lock, &mut buffer)?;
+    fingerprint.add_bytes(&[0]);
+    for path in project.configuration.paths() {
+        fingerprint.add_input_with_buffer("config:", &path.to_string_lossy(), path, &mut buffer)?;
+    }
+    fingerprint.add_bytes(&[
+        u8::from(project.resolution.offline),
+        u8::from(project.resolution.locked),
+    ]);
+    Ok(fingerprint.finish())
+}
+
+/// Return the cached link-crate `package_id` when `link_lock` exists and
+/// `stamp_path` matches `expected_stamp`.
+#[must_use]
+fn cached_package_id(
+    stamp_path: &Path,
+    link_lock: &Path,
+    expected_stamp: Option<&str>,
+) -> Option<String> {
+    let expected = expected_stamp?;
+    if !link_lock.is_file() {
+        return None;
+    }
+    let contents = fs::read_to_string(stamp_path).ok()?;
+    let (stamp, rest) = contents.split_once('\n')?;
+    if stamp != expected {
+        return None;
+    }
+    let package_id = rest.trim();
+    (!package_id.is_empty()).then(|| package_id.to_owned())
 }
 
 /// Parse the `Cargo.toml` at the root of the workspace.
@@ -273,7 +351,7 @@ fn path_remaps(
     toolchain: &Toolchain,
     link_crates: PathBuf,
     key: u64,
-) -> PathRemaps {
+) -> Result<PathRemaps> {
     // Every flag depends only on the workspace, so that its applications
     // share their dependencies' builds.
     let mut remaps = PathRemaps::default();
@@ -293,7 +371,7 @@ fn path_remaps(
     // With `rust-src` installed, code that the standard library inlines names
     // its local copy of the sources instead of the name it was built with.
     remaps.insert(
-        toolchain.library_source_directory(),
+        toolchain.library_source_directory()?,
         toolchain.library_source_name(),
     );
     // Path dependencies outside the workspace, such as a Bimetal checkout, by
@@ -312,7 +390,7 @@ fn path_remaps(
         remaps.insert(package.directory.clone(), format!("/source/{name}"));
     }
     remaps.insert(link_crates, LINK_CRATES_NAME.to_owned());
-    remaps
+    Ok(remaps)
 }
 
 #[cfg(test)]
