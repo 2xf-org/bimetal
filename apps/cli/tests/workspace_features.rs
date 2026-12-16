@@ -113,7 +113,7 @@ fn workspace_manifest(features_setting: Option<&str>) -> String {
     );
     if let Some(setting) = features_setting {
         manifest.push_str(&format!(
-            "\n[workspace.metadata.bimetal]\nfeatures = \"{setting}\"\n"
+            "\n[workspace.metadata.bimetal]\nfeatures = \"{setting}\"\napplications = [\"app-a\", \"app-b\", \"app-native\"]\nwasm = [\"app-a\", \"app-b\"]\n"
         ));
     }
     manifest
@@ -302,6 +302,63 @@ fn workspace_features_unify_shared_crates_and_isolate_wasm_from_native() {
         assert_ok(&output, &format!("bimetal check --rebuild {app}"));
     }
 
+    // Removing sibling bimetal.toml files and stubbing sibling sources (as in a
+    // partial Docker build stage) must keep the same fingerprint and Wasm manifest.
+    let saved_app_b_config =
+        fs::read_to_string(root.join("app-b/bimetal.toml")).expect("read app-b/bimetal.toml");
+    let saved_app_native_config = fs::read_to_string(root.join("app-native/bimetal.toml"))
+        .expect("read app-native/bimetal.toml");
+    fs::remove_file(root.join("app-b/bimetal.toml")).expect("remove app-b/bimetal.toml");
+    fs::remove_file(root.join("app-native/bimetal.toml")).expect("remove app-native/bimetal.toml");
+    write_file(&root.join("app-b/src/lib.rs"), "");
+    write_file(&root.join("app-native/src/lib.rs"), "");
+
+    let partial_target = tempfile::tempdir().expect("create fresh partial target");
+    let partial_check = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", partial_target.path())
+        .args(["check", "--config", "app-a"])
+        .output()
+        .expect("run bimetal check in partial checkout");
+    assert_ok(&partial_check, "bimetal check app-a in partial checkout");
+
+    let partial_rebuild = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", partial_target.path())
+        .args(["check", "--rebuild", "--config", "app-a"])
+        .output()
+        .expect("run bimetal check --rebuild in partial checkout");
+    assert_ok(
+        &partial_rebuild,
+        "bimetal check --rebuild app-a in partial checkout",
+    );
+    let partial_manifests = find_link_manifests(partial_target.path(), "app-a");
+    let partial_wasm = partial_manifests
+        .iter()
+        .find(|(kind, _)| kind == "wasm")
+        .map(|(_, content)| content.as_str())
+        .expect("partial-checkout app-a wasm manifest");
+    assert!(
+        partial_wasm.contains("package = \"shared\"")
+            && partial_wasm.contains("\"extra\"")
+            && partial_wasm.contains("package = \"memchr\""),
+        "partial checkout must produce identical unified Wasm manifest:\n{partial_wasm}"
+    );
+
+    write_file(&root.join("app-b/bimetal.toml"), &saved_app_b_config);
+    write_file(
+        &root.join("app-native/bimetal.toml"),
+        &saved_app_native_config,
+    );
+    write_file(
+        &root.join("app-b/src/lib.rs"),
+        "#[bimetal::export]\npub fn status() -> String {\n    extra_only::label().to_owned()\n}\n",
+    );
+    write_file(
+        &root.join("app-native/src/lib.rs"),
+        "#[bimetal::export]\npub fn status() -> String {\n    native_only::label().to_owned()\n}\n",
+    );
+
     // Editing `app-b`'s Rust implementation leaves `app-a` up-to-date.
     write_file(
         &root.join("app-b/src/lib.rs"),
@@ -365,6 +422,65 @@ fn workspace_features_unify_shared_crates_and_isolate_wasm_from_native() {
             "expected two separate `{crate_name}` rlibs in application mode"
         );
     }
+
+    // `features = "workspace"` requires explicit `applications` and consistent `wasm` declarations.
+    let members_header = "[workspace]\nresolver = \"3\"\nmembers = [\n    \"shared\",\n    \"extra_only\",\n    \"native_only\",\n    \"app-a\",\n    \"app-b\",\n    \"app-native\",\n]\n";
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!("{members_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\n"),
+    );
+    let missing_apps = run_bimetal(root, &["check", "--config", "app-a"]);
+    assert!(!missing_apps.status.success());
+    let stderr = String::from_utf8_lossy(&missing_apps.stderr);
+    assert!(
+        stderr.contains("Cargo.toml") && stderr.contains("without `applications`"),
+        "unexpected error for missing applications:\n{stderr}"
+    );
+
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!(
+            "{members_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\", \"app-native\"]\nwasm = [\"app-b\"]\n"
+        ),
+    );
+    let missing_wasm = run_bimetal(root, &["check", "--config", "app-a"]);
+    assert!(!missing_wasm.status.success());
+    let stderr = String::from_utf8_lossy(&missing_wasm.stderr);
+    assert!(
+        stderr.contains("app-a")
+            && stderr.contains("must also be listed in `[workspace.metadata.bimetal].wasm`"),
+        "unexpected error for Wasm app missing from wasm list:\n{stderr}"
+    );
+
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!(
+            "{members_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\", \"app-native\"]\nwasm = [\"app-a\", \"app-b\", \"app-native\"]\n"
+        ),
+    );
+    let wrong_wasm = run_bimetal(root, &["check", "--config", "app-native"]);
+    assert!(!wrong_wasm.status.success());
+    let stderr = String::from_utf8_lossy(&wrong_wasm.stderr);
+    assert!(
+        stderr.contains("app-native")
+            && stderr.contains("must not be listed in `[workspace.metadata.bimetal].wasm`"),
+        "unexpected error for non-Wasm app listed in wasm:\n{stderr}"
+    );
+
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!(
+            "{members_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-b\", \"app-native\"]\nwasm = [\"app-b\"]\n"
+        ),
+    );
+    let unlisted_app = run_bimetal(root, &["check", "--config", "app-a"]);
+    assert!(!unlisted_app.status.success());
+    let stderr = String::from_utf8_lossy(&unlisted_app.stderr);
+    assert!(
+        stderr.contains("app-a")
+            && stderr.contains("not listed in `[workspace.metadata.bimetal].applications`"),
+        "unexpected error for unlisted application:\n{stderr}"
+    );
 
     // Invalid `[workspace.metadata.bimetal]` reports the workspace Cargo.toml.
     write_file(&root.join("Cargo.toml"), &workspace_manifest(Some("bogus")));
@@ -499,7 +615,7 @@ fn source_fingerprint_is_host_independent_and_wasm_cache_keys_include_host() {
 
     write_file(
         &root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\n    \"shared\",\n    \"host_linux\",\n    \"host_macos\",\n    \"build_shared\",\n    \"app-a\",\n    \"app-b\",\n]\n\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\n    \"shared\",\n    \"host_linux\",\n    \"host_macos\",\n    \"build_shared\",\n    \"app-a\",\n    \"app-b\",\n]\n\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\"]\nwasm = [\"app-a\", \"app-b\"]\n",
     );
     fs::copy(
         repo.join("apps/examples/billing/Cargo.lock"),

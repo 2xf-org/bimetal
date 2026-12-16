@@ -142,14 +142,16 @@ The rules:
 
 By default, each application builds through its own link crate, so Cargo resolves features for that application alone. When a workspace holds several applications and one depends on a crate that enables extra features on a shared dependency, Cargo compiles that dependency and `bimetal` again for that application.
 
-To resolve shared features once across the workspace, opt in from the workspace's root `Cargo.toml`:
+To resolve shared features once across the workspace, opt in from the workspace's root `Cargo.toml` and list the Cargo packages that participate:
 
 ```toml
 [workspace.metadata.bimetal]
 features = "workspace"
+applications = ["money", "tax", "invoices"]
+wasm = ["money", "invoices"]
 ```
 
-Native builds (contract discovery, Python extensions, and Node.js addons) unify features across every Bimetal application in the workspace. WebAssembly builds unify only across applications that build a WebAssembly module, so a Python-only or Node.js-only application never pulls native features into WebAssembly.
+`applications` lists every Bimetal application's primary package and any `additional_packages` it links, which native builds (contract discovery, Python extensions, and Node.js addons) unify across. `wasm` lists the subset that builds a WebAssembly module, so a Python-only or Node.js-only application never pulls native features into WebAssembly. Listing both scopes in the root manifest means Bimetal never scans for sibling `bimetal.toml` files, so a partial checkout or Docker stage that has the workspace's `Cargo.toml` files and only some applications still resolves the same features and `source_fingerprint`. Each application checks its own membership when it builds or checks.
 
 Each application's link crate receives unified features only for dependencies it already reaches, so crates that only another application uses stay out of its build. Editing another application's Rust code leaves this application's `source_fingerprint` unchanged, while changing a shared feature in another application's manifest invalidates the affected builds.
 

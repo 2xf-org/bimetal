@@ -213,7 +213,8 @@ impl Project {
             .unwrap_or_default();
 
         let workspace_root = index.metadata.workspace_root.clone();
-        let workspace_features = resolving.workspace_features(&workspace_root)?;
+        let workspace_settings = resolving.workspace_settings(&workspace_root)?;
+        let workspace_features = workspace_settings.features;
         let unified_features = if workspace_features == WorkspaceFeatures::Workspace {
             let mut kinds = vec![CompileKind::Discovery];
             if typescript.is_some() && backend == Backend::Wasm {
@@ -227,6 +228,7 @@ impl Project {
             }
             resolving.unified_features(
                 index,
+                &workspace_settings,
                 &configuration,
                 &bimetal_dependency,
                 toolchain.host(),
