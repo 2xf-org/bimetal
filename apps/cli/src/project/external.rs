@@ -11,11 +11,13 @@ use anyhow::{Context, Result, bail};
 use bimetal_ir::{CargoPackageId, Namespace};
 
 use crate::cargo::{self, ConfigFiles, Package as CargoPackage, Resolution, Toolchain};
-use crate::config::Config;
+use crate::config::{Config, WorkspaceFeatures, WorkspaceSettings};
 use crate::output;
 
-use super::packages::MetadataIndex;
+use super::compile::CompileKind;
+use super::packages::{BimetalDependency, MetadataIndex};
 use super::snapshot::cargo_manifest;
+use super::unify::{UnifiedFeatures, WorkspaceUnifier};
 use super::{Project, checkout};
 
 /// Another Bimetal application of the workspace, as its last build recorded
@@ -132,6 +134,7 @@ pub(super) struct Resolving {
     resolved: BTreeMap<PathBuf, Resolved>,
     build: Option<(CargoContext, Toolchain)>,
     workspace_cache: checkout::WorkspaceCache,
+    unifier: Option<WorkspaceUnifier>,
 }
 
 impl Resolving {
@@ -148,7 +151,56 @@ impl Resolving {
             resolved: BTreeMap::new(),
             build: Some((CargoContext::new(root, configuration), toolchain)),
             workspace_cache: checkout::WorkspaceCache::default(),
+            unifier: None,
         }
+    }
+
+    /// Return the workspace's `[workspace.metadata.bimetal].features` setting.
+    pub(super) fn workspace_features(
+        &mut self,
+        workspace_root: &Path,
+    ) -> Result<WorkspaceFeatures> {
+        let manifest = self.workspace_cache.workspace_manifest(workspace_root)?;
+        Ok(WorkspaceSettings::from_manifest(workspace_root, manifest)?.features)
+    }
+
+    /// Compute unified Cargo features for one application, reusing the
+    /// workspace-wide [`WorkspaceUnifier`] across main and dependency
+    /// applications.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unified_features(
+        &mut self,
+        index: &MetadataIndex<'_>,
+        configuration: &ConfigFiles,
+        bimetal_dependency: &BimetalDependency,
+        host: &str,
+        selected: &[&CargoPackage],
+        bimetal_id: &str,
+        kinds: &[CompileKind],
+        resolution: Resolution,
+    ) -> Result<UnifiedFeatures> {
+        if self.unifier.is_none() {
+            let manifest = self
+                .workspace_cache
+                .workspace_manifest(&index.metadata.workspace_root)?;
+            self.unifier = Some(WorkspaceUnifier::new(
+                index,
+                manifest,
+                bimetal_dependency,
+                host,
+            )?);
+        }
+        self.unifier
+            .as_mut()
+            .expect("unifier initialized above")
+            .for_application(
+                index,
+                configuration,
+                selected,
+                bimetal_id,
+                kinds,
+                resolution,
+            )
     }
 
     /// Return the toolchain of the application in `root`, which Cargo

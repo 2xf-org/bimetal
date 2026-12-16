@@ -67,13 +67,21 @@ Each host table turns its host on, even when it's empty, and Bimetal needs at le
 
 A `project` is a folder relative to `bimetal.toml`, and can climb out of it with `..`, as in `project = "../python"`. Bimetal stops when a project is the directory of `bimetal.toml` or one of its parents, lies inside Cargo's target directory, or is the same folder as another host's project, or inside it.
 
+## Workspace `Cargo.toml`
+
+A Cargo workspace with several Bimetal applications can set workspace-wide options in `[workspace.metadata.bimetal]` inside the workspace's root `Cargo.toml`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `features` | `"application"` | How Cargo features resolve across Bimetal applications in the workspace: `"application"` resolves each application on its own, and `"workspace"` unifies features on shared crates across applications (native builds across every Bimetal application, WebAssembly builds across WebAssembly applications), as [Workspaces](../guides/workspaces.md#sharing-cargo-features-across-applications) shows |
+
 ## `[generated]`
 
 Bimetal writes these tables. Don't edit them, and commit them with the generated files.
 
 | Key | What it holds |
 | --- | --- |
-| `source_fingerprint` | Covers what every checkout of the commit has that can change the build: the manifests of the local packages that the application builds; of the workspace's `Cargo.toml`, the settings that reach every build and the `[workspace.dependencies]` entries that those packages inherit; the entries of `Cargo.lock` that the application's packages resolve to; the Rust toolchain, the `.cargo/config.toml` files that git tracks, the files in `inputs`, the generator inside the `bimetal` command, the tables above `[generated]`, what each application in `dependencies` records of its names and namespaces, and with `namespaces = "folders"` the folders that name the namespaces, which a symlink's name can change |
+| `source_fingerprint` | Covers what every checkout of the commit has that can change the build: the manifests of the local packages that the application builds; of the workspace's `Cargo.toml`, the settings that reach every build and the `[workspace.dependencies]` entries that those packages inherit; the entries of `Cargo.lock` that the application's packages resolve to; the Rust toolchain, the `.cargo/config.toml` files that git tracks, the files in `inputs`, the generator inside the `bimetal` command, the tables above `[generated]`, what each application in `dependencies` records of its names and namespaces, with `namespaces = "folders"` the folders that name the namespaces, which a symlink's name can change, and with `[workspace.metadata.bimetal]` `features = "workspace"` the host-independent unified features |
 | `output_fingerprint` | Covers the generated files |
 | `inputs` | The files of the checkout that the WebAssembly build reads, relative to the workspace: the library's Rust sources, the files that `include_str!` and the like embed, and the paths that build scripts watch |
 | `[generated.namespaces]` | The namespace of each Cargo package that declares something, as its segments below the root of the packages, by package name. An application that lists this one in `dependencies` imports that package's declarations from there |

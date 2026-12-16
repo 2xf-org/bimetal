@@ -7,7 +7,7 @@ use std::thread;
 use anyhow::{Context, Result, bail};
 
 use crate::cargo::{self, ConfigFiles, Resolution, Toolchain};
-use crate::config::{Backend, Config, Host, HostPackage, Namespaces};
+use crate::config::{Backend, Config, Host, HostPackage, Namespaces, WorkspaceFeatures};
 use crate::namespaces::Folders;
 use crate::output::{self, Platform};
 use crate::paths;
@@ -18,6 +18,7 @@ use super::external::{self, ExternalApplication, Resolving};
 use super::packages::{
     self, BimetalDependency, LocalPackage, LockPackageKey, MetadataIndex, SourceRoot,
 };
+use super::unify::UnifiedFeatures;
 use super::validation;
 
 /// Fully resolved inputs for one CLI invocation.
@@ -48,8 +49,14 @@ pub(crate) struct Project {
     pub(crate) resolved_packages: BTreeSet<LockPackageKey>,
     /// Every local package of the workspace's dependency graph.
     pub(super) local_packages: Vec<LocalPackage>,
+    /// Cargo package ID of the resolved `bimetal` runtime crate.
+    pub(super) bimetal_id: String,
     /// The `bimetal` runtime that every linked package uses.
     pub(super) bimetal_dependency: BimetalDependency,
+    /// Workspace feature unification mode from `[workspace.metadata.bimetal]`.
+    pub(super) workspace_features: WorkspaceFeatures,
+    /// Unified Cargo features projected onto this application's link crates.
+    pub(super) unified_features: UnifiedFeatures,
     /// Public application/package name.
     pub(crate) package_name: String,
     /// Version inherited from the primary Cargo package.
@@ -81,6 +88,7 @@ pub(super) struct NativeArtifact {
 
 #[derive(Debug, Clone)]
 pub(super) struct LinkedPackage {
+    pub(super) id: String,
     pub(super) name: String,
     pub(super) manifest: PathBuf,
 }
@@ -142,6 +150,8 @@ impl Project {
             .copied()
             .context("a Bimetal application must select a primary Cargo package")?;
         let bimetal_dependency = packages::resolve_bimetal_dependency(index, &selected)?;
+        let bimetal_id = packages::direct_bimetal_id(index, primary)?
+            .context("primary Bimetal application package has no direct `bimetal` dependency")?;
         let folders = match settings.application.namespaces {
             Namespaces::Packages => None,
             Namespaces::Folders => Some(packages::folders(
@@ -203,9 +213,36 @@ impl Project {
             .unwrap_or_default();
 
         let workspace_root = index.metadata.workspace_root.clone();
+        let workspace_features = resolving.workspace_features(&workspace_root)?;
+        let unified_features = if workspace_features == WorkspaceFeatures::Workspace {
+            let mut kinds = vec![CompileKind::Discovery];
+            if typescript.is_some() && backend == Backend::Wasm {
+                kinds.push(CompileKind::Wasm);
+            }
+            if python.is_some() {
+                kinds.push(CompileKind::Python);
+            }
+            if typescript.is_some() && backend == Backend::Node {
+                kinds.push(CompileKind::Native);
+            }
+            resolving.unified_features(
+                index,
+                &configuration,
+                &bimetal_dependency,
+                toolchain.host(),
+                &selected,
+                &bimetal_id,
+                &kinds,
+                resolution,
+            )?
+        } else {
+            UnifiedFeatures::default()
+        };
+
         let linked_packages: Vec<LinkedPackage> = selected
             .iter()
             .map(|package| LinkedPackage {
+                id: package.id.clone(),
                 name: package.name.clone(),
                 manifest: package.manifest_path.clone(),
             })
@@ -221,7 +258,10 @@ impl Project {
             source_roots,
             resolved_packages,
             local_packages,
+            bimetal_id,
             bimetal_dependency,
+            workspace_features,
+            unified_features,
             package_name,
             package_version,
             python,

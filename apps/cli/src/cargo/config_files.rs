@@ -113,6 +113,40 @@ impl ConfigFiles {
             Some(program(&file.root, value.into()))
         })
     }
+
+    /// Return the configured Cargo registry name whose index URL matches
+    /// `source`, checking environment variables and `.cargo/config.toml` files.
+    #[must_use]
+    pub(crate) fn registry_name(&self, source: &str) -> Option<String> {
+        let target = normalize_registry_index(source);
+        for (key, value) in env::vars() {
+            if let Some(name) = key
+                .strip_prefix("CARGO_REGISTRIES_")
+                .and_then(|rest| rest.strip_suffix("_INDEX"))
+                && normalize_registry_index(&value) == target
+            {
+                return Some(name.to_lowercase().replace('_', "-"));
+            }
+        }
+        self.files.iter().rev().find_map(|file| {
+            let registries = file.table.get("registries")?.as_table()?;
+            registries.iter().find_map(|(name, entry)| {
+                let index = entry.get("index")?.as_str()?;
+                (normalize_registry_index(index) == target).then(|| name.clone())
+            })
+        })
+    }
+}
+
+/// Strip Cargo's `registry+` / `sparse+` prefixes and trailing slash so
+/// configured index URLs compare equal with `cargo metadata` source strings.
+#[must_use]
+fn normalize_registry_index(value: &str) -> &str {
+    let trimmed = value
+        .strip_prefix("registry+")
+        .or_else(|| value.strip_prefix("sparse+"))
+        .unwrap_or(value);
+    trimmed.trim_end_matches('/')
 }
 
 /// Return one file's value at a dotted key.
@@ -220,5 +254,35 @@ mod tests {
             Path::new("/app/tools/wrap")
         );
         assert_eq!(program(root, "/bin/wrap".into()), Path::new("/bin/wrap"));
+    }
+
+    #[test]
+    fn registry_name_matches_configured_registries() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let cargo_dir = root.path().join(".cargo");
+        fs::create_dir_all(&cargo_dir).expect("cargo dir");
+        fs::write(
+            cargo_dir.join("config.toml"),
+            "[registries.corp]\nindex = \"sparse+https://crates.example.com/index/\"\n",
+        )
+        .expect("config");
+
+        let config = ConfigFiles::discover(root.path(), None).expect("discover");
+        assert_eq!(
+            config
+                .registry_name("sparse+https://crates.example.com/index/")
+                .as_deref(),
+            Some("corp")
+        );
+        assert_eq!(
+            config
+                .registry_name("registry+https://crates.example.com/index/")
+                .as_deref(),
+            Some("corp")
+        );
+        assert_eq!(
+            config.registry_name("sparse+https://other.example.com/index/"),
+            None
+        );
     }
 }
