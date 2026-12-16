@@ -39,7 +39,8 @@ use crate::convert::parameter;
 use crate::owned::Owned;
 use crate::runtime::local_lock::{OwnedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::runtime::{
-    self, Callback, CallbackError, ContractError, ReachedResources, Resource, ResourceError, rules,
+    self, Callback, CallbackError, ContractError, ReachedResources, Resource, ResourceError,
+    ValueError, rules,
 };
 use crate::{ContractType, crossing};
 
@@ -77,7 +78,7 @@ extern "C" {
 const WIRE_HAS_THROWN: u32 = 0x8000_0000;
 
 /// Bit set by `encodeWire` when the payload exceeded [`WIRE_FIXED_CAPACITY`]
-/// and was copied into `WIRE_IN_LARGE`.
+/// and was copied into the temporary large buffer.
 const WIRE_LARGE_BUF: u32 = 0x4000_0000;
 
 /// Payload byte-length mask for the value returned by `encodeWire`.
@@ -86,11 +87,53 @@ const WIRE_LEN_MASK: u32 = 0x3fff_ffff;
 /// Fixed inbound linear-memory buffer capacity cached permanently by `wire.js`.
 const WIRE_FIXED_CAPACITY: usize = 65_536;
 
+/// Inbound linear-memory buffers written by `wire.js` before Rust decodes them.
+struct WireIn {
+    /// Permanent 64 KiB buffer whose linear-memory pointer never moves.
+    fixed: Option<Box<[u8]>>,
+    /// Temporary buffer for payloads larger than 64 KiB, freed after each call.
+    large: Vec<u8>,
+}
+
+impl WireIn {
+    const fn new() -> Self {
+        Self {
+            fixed: None,
+            large: Vec::new(),
+        }
+    }
+
+    #[inline(never)]
+    fn reserve(&mut self, capacity: usize) -> usize {
+        if capacity <= WIRE_FIXED_CAPACITY {
+            let buf = self
+                .fixed
+                .get_or_insert_with(|| vec![0_u8; WIRE_FIXED_CAPACITY].into_boxed_slice());
+            return buf.as_mut_ptr() as usize;
+        }
+        if self.large.len() < capacity {
+            self.large.resize(capacity, 0);
+        }
+        self.large.as_mut_ptr() as usize
+    }
+
+    #[inline(never)]
+    fn payload(&self, encoded: u32) -> &[u8] {
+        let len = (encoded & WIRE_LEN_MASK) as usize;
+        if (encoded & WIRE_LARGE_BUF) != 0 {
+            &self.large[..len]
+        } else {
+            let buf = self
+                .fixed
+                .as_ref()
+                .expect("encodeWire reserved the fixed inbound buffer before returning");
+            &buf[..len]
+        }
+    }
+}
+
 thread_local! {
-    /// Fixed 64 KiB inbound buffer whose linear-memory pointer never moves.
-    static WIRE_IN_FIXED: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };
-    /// On-demand inbound buffer for payloads larger than 64 KiB, freed after each call.
-    static WIRE_IN_LARGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static WIRE_IN: RefCell<WireIn> = const { RefCell::new(WireIn::new()) };
 }
 
 /// Reserve inbound wire linear memory for `capacity` bytes and return its base
@@ -98,81 +141,104 @@ thread_local! {
 /// temporary large buffer otherwise.
 #[must_use]
 pub fn wire_reserve(capacity: usize) -> usize {
-    if capacity <= WIRE_FIXED_CAPACITY {
-        return WIRE_IN_FIXED.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let buf =
-                slot.get_or_insert_with(|| vec![0_u8; WIRE_FIXED_CAPACITY].into_boxed_slice());
-            buf.as_mut_ptr() as usize
-        });
-    }
-    WIRE_IN_LARGE.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < capacity {
-            buf.resize(capacity, 0);
-        }
-        buf.as_mut_ptr() as usize
-    })
+    WIRE_IN.with(|cell| cell.borrow_mut().reserve(capacity))
 }
 
-/// Outcome of decoding a JavaScript value through `wire.js`.
-enum DecodeFailure {
-    /// A Serde type or shape mismatch message to wrap with parameter context.
-    Message(String),
-    /// An original JavaScript exception raised while reading the value.
-    Thrown(JsValue),
+#[cold]
+#[inline(never)]
+fn release_large_wire_in() {
+    WIRE_IN.with(|cell| {
+        cell.borrow_mut().large = Vec::new();
+    });
 }
 
-fn decode_from_js<T: DeserializeOwned>(value: &JsValue) -> Result<T, DecodeFailure> {
+#[cold]
+#[inline(never)]
+fn clear_thrown_wire() {
+    let _ = finish_thrown_wire(-1);
+}
+
+#[inline(never)]
+fn decode_wire_bytes(value: &JsValue, decode: &mut dyn FnMut(&mut js_wire::WireReader<'_>)) -> u32 {
     let encoded = encode_wire(value);
-    let has_thrown = (encoded & WIRE_HAS_THROWN) != 0;
-    let is_large = (encoded & WIRE_LARGE_BUF) != 0;
-    let len = (encoded & WIRE_LEN_MASK) as usize;
-    let result = if is_large {
-        WIRE_IN_LARGE.with(|cell| {
-            let mut buf = cell.borrow_mut();
-            let decoded = js_wire::from_bytes(&buf[..len]);
-            *buf = Vec::new();
-            decoded
-        })
-    } else {
-        WIRE_IN_FIXED.with(|cell| {
-            let slot = cell.borrow();
-            let buf = slot
-                .as_ref()
-                .expect("encodeWire reserved WIRE_IN_FIXED before returning");
-            js_wire::from_bytes(&buf[..len])
-        })
+    WIRE_IN.with(|cell| {
+        let buffers = cell.borrow();
+        let mut reader = js_wire::WireReader::new(buffers.payload(encoded));
+        decode(&mut reader);
+    });
+    if (encoded & WIRE_LARGE_BUF) != 0 {
+        release_large_wire_in();
+    }
+    encoded
+}
+
+#[cold]
+#[inline(never)]
+fn finish_argument_decode_err(
+    encoded: u32,
+    error: Option<WireError>,
+    parameter: &Parameter,
+) -> JsValue {
+    let Some(error) = error else {
+        return argument_error(&parameter.javascript_message("missing wire payload"));
     };
-    match result {
-        Ok(decoded) => {
-            if has_thrown {
-                let _ = finish_thrown_wire(-1);
-            }
-            Ok(decoded)
-        }
-        Err(WireError::Thrown(id)) => {
+    match error.into_kind() {
+        js_wire::WireErrorKind::Thrown(id) => {
             let rethrow_id = i32::try_from(id).unwrap_or(-1);
-            Err(DecodeFailure::Thrown(finish_thrown_wire(rethrow_id)))
+            finish_thrown_wire(rethrow_id)
         }
-        Err(WireError::Message(message)) => {
-            if has_thrown {
-                let _ = finish_thrown_wire(-1);
+        js_wire::WireErrorKind::Message(message) => {
+            if (encoded & WIRE_HAS_THROWN) != 0 {
+                clear_thrown_wire();
             }
-            Err(DecodeFailure::Message(message))
+            argument_error(&parameter.javascript_message(&message))
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_callback_decode_err(encoded: u32, error: Option<WireError>) -> JsValue {
+    let Some(error) = error else {
+        return runtime_error_message("missing wire payload");
+    };
+    match error.into_kind() {
+        js_wire::WireErrorKind::Thrown(id) => {
+            let rethrow_id = i32::try_from(id).unwrap_or(-1);
+            finish_thrown_wire(rethrow_id)
+        }
+        js_wire::WireErrorKind::Message(message) => {
+            if (encoded & WIRE_HAS_THROWN) != 0 {
+                clear_thrown_wire();
+            }
+            runtime_error_message(&message)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn argument_rule_error(violation: &ValueError, parameter: &Parameter) -> JsValue {
+    JsRangeError::new(&parameter.javascript_message(&violation.to_string())).into()
+}
+
+#[inline(never)]
+fn decode_wire_slice(bytes: &[u8]) -> Result<JsValue, WireError> {
+    let ptr = u32::try_from(bytes.as_ptr() as usize)
+        .map_err(|_| WireError::message("pointer exceeds 32-bit Wasm address space"))?;
+    let len =
+        u32::try_from(bytes.len()).map_err(|_| WireError::message("wire payload exceeds 4 GiB"))?;
+    Ok(decode_wire(ptr, len))
+}
+
+#[cold]
+#[inline(never)]
+fn wire_runtime_error(error: WireError) -> JsValue {
+    runtime_error(&error)
 }
 
 fn encode_to_js<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsValue> {
-    js_wire::with_serialized(value, |bytes| {
-        let ptr = u32::try_from(bytes.as_ptr() as usize)
-            .map_err(|_| WireError::message("pointer exceeds 32-bit Wasm address space"))?;
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| WireError::message("wire payload exceeds 4 GiB"))?;
-        Ok::<_, WireError>(decode_wire(ptr, len))
-    })
-    .map_err(|error| runtime_error(&error))
+    js_wire::with_serialized(value, decode_wire_slice).map_err(wire_runtime_error)
 }
 
 /// Deserialize a JavaScript argument through the shared binary wire codec, and
@@ -187,14 +253,21 @@ pub fn from_host<T: DeserializeOwned + ContractType>(
     value: JsValue,
     parameter: &Parameter,
 ) -> Result<T, JsValue> {
-    let decoded: T = decode_from_js(&value).map_err(|failure| match failure {
-        DecodeFailure::Message(message) => argument_error(&parameter.javascript_message(&message)),
-        DecodeFailure::Thrown(exception) => exception,
-    })?;
+    let mut out: Result<T, Option<WireError>> = Err(None);
+    let encoded = decode_wire_bytes(&value, &mut |reader| {
+        out = js_wire::from_reader(reader).map_err(Some);
+    });
+    let decoded = match out {
+        Ok(decoded) => {
+            if (encoded & WIRE_HAS_THROWN) != 0 {
+                clear_thrown_wire();
+            }
+            decoded
+        }
+        Err(error) => return Err(finish_argument_decode_err(encoded, error, parameter)),
+    };
     if T::HAS_RULES {
-        rules::checked(decoded).map_err(|violation| {
-            JsRangeError::new(&parameter.javascript_message(&violation.to_string())).into()
-        })
+        rules::checked(decoded).map_err(|violation| argument_rule_error(&violation, parameter))
     } else {
         Ok(decoded)
     }
@@ -204,6 +277,34 @@ pub fn from_host<T: DeserializeOwned + ContractType>(
 #[must_use]
 pub(super) fn argument_error(message: &str) -> JsValue {
     JsTypeError::new(message).into()
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_signed_argument(integer: i64, expected: &'static str, parameter: &Parameter) -> JsValue {
+    let error: WireError =
+        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(integer), &expected);
+    argument_error(&parameter.javascript_message(&error.to_string()))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_unsigned_argument(
+    integer: u64,
+    expected: &'static str,
+    parameter: &Parameter,
+) -> JsValue {
+    let error: WireError =
+        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(integer), &expected);
+    argument_error(&parameter.javascript_message(&error.to_string()))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_float_argument(value: f64, expected: &'static str, parameter: &Parameter) -> JsValue {
+    let error: WireError =
+        serde::de::Error::invalid_type(serde::de::Unexpected::Float(value), &expected);
+    argument_error(&parameter.javascript_message(&error.to_string()))
 }
 
 /// A narrow Rust integer that crosses WebAssembly as an `f64` and checks its
@@ -232,21 +333,9 @@ macro_rules! impl_signed_wasm_int {
                         if let Ok(converted) = Self::try_from(integer) {
                             return Ok(converted);
                         }
-                        let error: WireError = serde::de::Error::invalid_value(
-                            serde::de::Unexpected::Signed(integer),
-                            &$name,
-                        );
-                        return Err(argument_error(
-                            &parameter.javascript_message(&error.to_string()),
-                        ));
+                        return Err(invalid_signed_argument(integer, $name, parameter));
                     }
-                    let error: WireError = serde::de::Error::invalid_type(
-                        serde::de::Unexpected::Float(value),
-                        &$name,
-                    );
-                    Err(argument_error(
-                        &parameter.javascript_message(&error.to_string()),
-                    ))
+                    Err(invalid_float_argument(value, $name, parameter))
                 }
             }
         )+
@@ -268,21 +357,9 @@ macro_rules! impl_unsigned_wasm_int {
                         if let Ok(converted) = Self::try_from(integer) {
                             return Ok(converted);
                         }
-                        let error: WireError = serde::de::Error::invalid_value(
-                            serde::de::Unexpected::Unsigned(integer),
-                            &$name,
-                        );
-                        return Err(argument_error(
-                            &parameter.javascript_message(&error.to_string()),
-                        ));
+                        return Err(invalid_unsigned_argument(integer, $name, parameter));
                     }
-                    let error: WireError = serde::de::Error::invalid_type(
-                        serde::de::Unexpected::Float(value),
-                        &$name,
-                    );
-                    Err(argument_error(
-                        &parameter.javascript_message(&error.to_string()),
-                    ))
+                    Err(invalid_float_argument(value, $name, parameter))
                 }
             }
         )+
@@ -311,12 +388,7 @@ pub fn int_from_f64<T: WasmInt>(value: f64, parameter: &Parameter) -> Result<T, 
 /// outside `isize`'s 32-bit range on `wasm32`.
 #[inline]
 pub fn isize_from_i64(value: i64, parameter: &Parameter) -> Result<isize, JsValue> {
-    isize::try_from(value).map_err(|_| {
-        argument_error(
-            &parameter
-                .javascript_message(&format!("invalid value: integer `{value}`, expected isize")),
-        )
-    })
+    isize::try_from(value).map_err(|_| invalid_signed_argument(value, "isize", parameter))
 }
 
 /// Convert a 64-bit unsigned integer parameter to `usize` on `wasm32`.
@@ -327,12 +399,13 @@ pub fn isize_from_i64(value: i64, parameter: &Parameter) -> Result<isize, JsValu
 /// outside `usize`'s 32-bit range on `wasm32`.
 #[inline]
 pub fn usize_from_u64(value: u64, parameter: &Parameter) -> Result<usize, JsValue> {
-    usize::try_from(value).map_err(|_| {
-        argument_error(
-            &parameter
-                .javascript_message(&format!("invalid value: integer `{value}`, expected usize")),
-        )
-    })
+    usize::try_from(value).map_err(|_| invalid_unsigned_argument(value, "usize", parameter))
+}
+
+#[cold]
+#[inline(never)]
+fn fixed_bytes_argument_error(cause: &str, parameter: &Parameter) -> JsValue {
+    argument_error(&parameter.javascript_message(cause))
 }
 
 /// Take a byte argument of exactly `N` bytes as a Rust array.
@@ -345,8 +418,7 @@ pub fn fixed_bytes_from_host<const N: usize>(
     bytes: Vec<u8>,
     parameter: &Parameter,
 ) -> Result<[u8; N], JsValue> {
-    parameter::fixed_bytes(bytes)
-        .map_err(|cause| argument_error(&parameter.javascript_message(&cause)))
+    parameter::fixed_bytes(bytes).map_err(|cause| fixed_bytes_argument_error(&cause, parameter))
 }
 
 /// Check the field rules of what `callable` returned, and serialize it into
@@ -362,23 +434,20 @@ pub fn fixed_bytes_from_host<const N: usize>(
 /// a bug of the Rust code, or when Serde cannot represent the value.
 pub fn to_host<T: Serialize + ContractType>(value: &T, callable: &str) -> Result<JsValue, JsValue> {
     if T::HAS_RULES {
-        rules::checked_return(value, callable).map_err(|message| runtime_error(&message))?;
+        rules::checked_return(value, callable)
+            .map_err(|message| runtime_error_message(&message))?;
     }
     encode_to_js(value)
 }
 
-/// Convert a typed contract error into the payload that the generated wrapper
-/// turns into the error's class: `{bimetalErrorCode, message}`.
-#[must_use]
-pub fn contract_error(error: &impl ContractError) -> JsValue {
+#[cold]
+#[inline(never)]
+fn contract_error_payload(code: &str, message: &str, details: Option<&str>) -> JsValue {
     let payload = Object::new();
     let properties = [
-        (
-            typescript_names::ERROR_CODE_PROPERTY,
-            Some(error.code().to_owned()),
-        ),
-        ("message", Some(error.to_string())),
-        (typescript_names::ERROR_DETAILS_PROPERTY, error.details()),
+        (typescript_names::ERROR_CODE_PROPERTY, Some(code)),
+        ("message", Some(message)),
+        (typescript_names::ERROR_DETAILS_PROPERTY, details),
     ];
     for (key, value) in properties {
         if let Some(value) = value {
@@ -389,11 +458,24 @@ pub fn contract_error(error: &impl ContractError) -> JsValue {
     payload.into()
 }
 
+/// Convert a typed contract error into the payload that the generated wrapper
+/// turns into the error's class: `{bimetalErrorCode, message}`.
+#[must_use]
+pub fn contract_error(error: &impl ContractError) -> JsValue {
+    contract_error_payload(error.code(), &error.to_string(), error.details().as_deref())
+}
+
+#[cold]
+#[inline(never)]
+fn runtime_error_message(message: &str) -> JsValue {
+    JsError::new(message).into()
+}
+
 /// Convert an untyped wrapper failure, such as a closed resource, into a
 /// JavaScript `Error` that carries its message and a stack.
 #[must_use]
 pub fn runtime_error(error: &impl Display) -> JsValue {
-    JsError::new(&error.to_string()).into()
+    runtime_error_message(&error.to_string())
 }
 
 /// Install the panic hook that hands each panic's message to the listener of
@@ -659,6 +741,18 @@ impl<V: ResourceOutput> Return<V> for crossing::Resource {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn busy_resource_error(callable: &'static str) -> JsValue {
+    runtime_error(&ResourceError::Busy(callable))
+}
+
+#[cold]
+#[inline(never)]
+fn resource_runtime_error(error: &ResourceError) -> JsValue {
+    runtime_error(error)
+}
+
 /// Lock a resource's value for a synchronous call named `callable`, which
 /// shares it with other readers.
 ///
@@ -671,9 +765,7 @@ pub fn read<'value, T>(
     shared: &'value RwLock<T>,
     callable: &'static str,
 ) -> Result<RwLockReadGuard<'value, T>, JsValue> {
-    shared
-        .try_read()
-        .map_err(|_| runtime_error(&ResourceError::Busy(callable)))
+    shared.try_read().map_err(|_| busy_resource_error(callable))
 }
 
 /// Lock a resource's value for a synchronous call named `callable`, which
@@ -689,7 +781,7 @@ pub fn write<'value, T>(
 ) -> Result<RwLockWriteGuard<'value, T>, JsValue> {
     shared
         .try_write()
-        .map_err(|_| runtime_error(&ResourceError::Busy(callable)))
+        .map_err(|_| busy_resource_error(callable))
 }
 
 thread_local! {
@@ -702,6 +794,22 @@ thread_local! {
 /// Leave a resource for the call into Rust that is reading its host object.
 pub fn share<T: 'static>(resource: &Resource<T>) {
     SHARED.set(Some(Box::new(resource.clone())));
+}
+
+#[inline(never)]
+fn extract_shared_resource(value: &JsValue) -> Option<Box<dyn Any>> {
+    let share = Reflect::get(value, &JsValue::from("__bimetal_share"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    share.call0(value).ok()?;
+    SHARED.take()
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_resource_error(parameter: &Parameter, name: &'static str) -> JsValue {
+    argument_error(&parameter.javascript_message(&format!("must be a {name}")))
 }
 
 /// Reach the resource behind a JavaScript argument through `reach`, such as
@@ -719,25 +827,16 @@ pub fn resource_from_host<T: HostResource, R>(
     reached: &mut ReachedResources,
     reach: impl FnOnce(&Resource<T>, &'static str) -> Result<R, ResourceError>,
 ) -> Result<R, JsValue> {
-    let wrong_type = || -> JsValue {
-        JsTypeError::new(
-            &parameter
-                .javascript_message(&format!("must be a {}", parameter::resource_name::<T>())),
-        )
-        .into()
-    };
-    let share = Reflect::get(&value, &JsValue::from("__bimetal_share"))
-        .ok()
-        .and_then(|share| share.dyn_into::<Function>().ok())
-        .ok_or_else(wrong_type)?;
-    share.call0(&value).map_err(|_| wrong_type())?;
-    let shared = SHARED.take().ok_or_else(wrong_type)?;
-    let resource = shared.downcast::<Resource<T>>().map_err(|_| wrong_type())?;
+    let shared = extract_shared_resource(&value)
+        .ok_or_else(|| wrong_resource_error(parameter, parameter::resource_name::<T>()))?;
+    let resource = shared
+        .downcast::<Resource<T>>()
+        .map_err(|_| wrong_resource_error(parameter, parameter::resource_name::<T>()))?;
     let callable = parameter.callable;
     reached
         .add(&resource, callable)
         .and_then(|()| reach(&resource, callable))
-        .map_err(|error| runtime_error(&error))
+        .map_err(|error| resource_runtime_error(&error))
 }
 
 /// Reach the resource behind a JavaScript argument that may be `null` or
@@ -768,6 +867,12 @@ unsafe impl Send for SingleThreaded {}
 // SAFETY: as above.
 unsafe impl Sync for SingleThreaded {}
 
+#[cold]
+#[inline(never)]
+fn not_a_function_error(parameter: &Parameter) -> JsValue {
+    argument_error(&parameter.javascript_message("must be a function"))
+}
+
 /// Keep a JavaScript function as a [`Callback`].
 ///
 /// # Errors
@@ -782,14 +887,31 @@ where
     A: Serialize + 'static,
     R: DeserializeOwned + ContractType + 'static,
 {
-    let function = value.dyn_into::<Function>().map_err(|_| -> JsValue {
-        JsTypeError::new(&parameter.javascript_message("must be a function")).into()
-    })?;
+    let function = value
+        .dyn_into::<Function>()
+        .map_err(|_| not_a_function_error(parameter))?;
     let function = SingleThreaded(function);
     Ok(Callback::new(move |arguments: A| {
         call_javascript(&function.0, &arguments)
             .map_err(|error| CallbackError::new(exception_text(&error)))
     }))
+}
+
+#[inline(never)]
+fn apply_js_function(function: &Function, arguments: JsValue) -> Result<JsValue, JsValue> {
+    // A tuple of no items serializes as `null`.
+    let arguments: Array = if arguments.is_null() || arguments.is_undefined() {
+        Array::new()
+    } else {
+        arguments.unchecked_into()
+    };
+    Reflect::apply(function, &JsValue::UNDEFINED, &arguments)
+}
+
+#[cold]
+#[inline(never)]
+fn callback_rule_error(violation: &ValueError) -> JsValue {
+    runtime_error(violation)
 }
 
 /// Call a JavaScript function with the items of the tuple `arguments`.
@@ -798,19 +920,22 @@ fn call_javascript<A: Serialize, R: DeserializeOwned + ContractType>(
     arguments: &A,
 ) -> Result<R, JsValue> {
     let arguments = encode_to_js(arguments)?;
-    // A tuple of no items serializes as `null`.
-    let arguments: Array = if arguments.is_null() || arguments.is_undefined() {
-        Array::new()
-    } else {
-        arguments.unchecked_into()
+    let result = apply_js_function(function, arguments)?;
+    let mut out: Result<R, Option<WireError>> = Err(None);
+    let encoded = decode_wire_bytes(&result, &mut |reader| {
+        out = js_wire::from_reader(reader).map_err(Some);
+    });
+    let decoded = match out {
+        Ok(decoded) => {
+            if (encoded & WIRE_HAS_THROWN) != 0 {
+                clear_thrown_wire();
+            }
+            decoded
+        }
+        Err(error) => return Err(finish_callback_decode_err(encoded, error)),
     };
-    let result = Reflect::apply(function, &JsValue::UNDEFINED, &arguments)?;
-    let decoded: R = decode_from_js(&result).map_err(|failure| match failure {
-        DecodeFailure::Message(message) => runtime_error(&message),
-        DecodeFailure::Thrown(exception) => exception,
-    })?;
     if R::HAS_RULES {
-        rules::checked(decoded).map_err(|violation| runtime_error(&violation))
+        rules::checked(decoded).map_err(|violation| callback_rule_error(&violation))
     } else {
         Ok(decoded)
     }
@@ -818,6 +943,8 @@ fn call_javascript<A: Serialize, R: DeserializeOwned + ContractType>(
 
 /// Return what `String(error)` says of a JavaScript exception, or its message
 /// when it is not an object that can say.
+#[cold]
+#[inline(never)]
 fn exception_text(error: &JsValue) -> String {
     let message = Reflect::get(error, &JsValue::from("message")).ok();
     message

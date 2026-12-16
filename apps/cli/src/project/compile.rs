@@ -68,7 +68,7 @@ const NATIVE_SETTINGS: [&str; 2] = ["inherits='release'", "panic='unwind'"];
 const WASM_TARGET_DIRECTORY: &str = "wasm-2";
 
 /// Target-specific build of the link crate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CompileKind {
     Discovery,
     Python,
@@ -148,11 +148,12 @@ impl<'link> Compilation<'link> {
         } else {
             "--message-format=json"
         };
+        let target = link.target(kind);
         command
             .args(["rustc", "--lib", "--color", "never", message_format])
             .args(resolution.flags())
             .arg("--manifest-path")
-            .arg(&link.manifest);
+            .arg(&target.manifest);
         // Each build's own jobserver would start a job per core, and the
         // builds together several times as many rustc processes as cores.
         if env::var_os("CARGO_BUILD_JOBS").is_none()
@@ -235,7 +236,8 @@ impl<'link> Compilation<'link> {
                 remaps.restore_paths(&cargo)
             );
         }
-        let files = messages::cdylib_files(&messages, &self.link.package_id);
+        let target = self.link.target(self.kind);
+        let files = messages::cdylib_files(&messages, &target.package_id);
         let Some(library) = files.into_iter().find(|path| output::is_library(path)) else {
             bail!(
                 "Cargo did not report the {label} cdylib for `{}`",

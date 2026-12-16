@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::cargo::{Metadata as CargoMetadata, Node, Package as CargoPackage};
 use crate::literal;
@@ -17,9 +18,11 @@ use crate::paths;
 pub(super) struct MetadataIndex<'a> {
     pub(super) metadata: &'a CargoMetadata,
     packages_by_id: HashMap<&'a str, &'a CargoPackage>,
+    packages_by_name: HashMap<&'a str, Vec<&'a CargoPackage>>,
     nodes_by_id: HashMap<&'a str, &'a Node>,
     members_by_manifest: HashMap<PathBuf, &'a CargoPackage>,
     members_by_name: HashMap<&'a str, Vec<&'a CargoPackage>>,
+    workspace_members: Vec<&'a CargoPackage>,
     local_packages: Vec<LocalPackage>,
 }
 
@@ -33,22 +36,31 @@ impl<'a> MetadataIndex<'a> {
             .iter()
             .map(|package| (package.id.as_str(), package))
             .collect();
+        let mut packages_by_name: HashMap<&'a str, Vec<&'a CargoPackage>> =
+            HashMap::with_capacity(metadata.packages.len());
+        for package in &metadata.packages {
+            packages_by_name
+                .entry(package.name.as_str())
+                .or_default()
+                .push(package);
+        }
         let nodes_by_id: HashMap<&'a str, &'a Node> = metadata
             .resolve
             .nodes
             .iter()
             .map(|node| (node.id.as_str(), node))
             .collect();
-        let workspace_members: HashSet<&'a str> = metadata
+        let workspace_member_ids: HashSet<&'a str> = metadata
             .workspace_members
             .iter()
             .map(String::as_str)
             .collect();
-        let mut members_by_manifest = HashMap::with_capacity(workspace_members.len());
+        let mut members_by_manifest = HashMap::with_capacity(workspace_member_ids.len());
         let mut members_by_name: HashMap<&'a str, Vec<&'a CargoPackage>> =
-            HashMap::with_capacity(workspace_members.len());
+            HashMap::with_capacity(workspace_member_ids.len());
+        let mut workspace_members = Vec::with_capacity(workspace_member_ids.len());
         for package in &metadata.packages {
-            if workspace_members.contains(package.id.as_str()) {
+            if workspace_member_ids.contains(package.id.as_str()) {
                 if let Ok(canonical) = paths::canonical(&package.manifest_path) {
                     members_by_manifest.insert(canonical, package);
                 }
@@ -56,15 +68,19 @@ impl<'a> MetadataIndex<'a> {
                     .entry(package.name.as_str())
                     .or_default()
                     .push(package);
+                workspace_members.push(package);
             }
         }
+        workspace_members.sort_by(|left, right| left.manifest_path.cmp(&right.manifest_path));
         let local_packages = local_packages(metadata);
         Self {
             metadata,
             packages_by_id,
+            packages_by_name,
             nodes_by_id,
             members_by_manifest,
             members_by_name,
+            workspace_members,
             local_packages,
         }
     }
@@ -74,6 +90,34 @@ impl<'a> MetadataIndex<'a> {
     #[must_use]
     pub(super) fn is_member(&self, manifest: &Path) -> bool {
         self.members_by_manifest.contains_key(manifest)
+    }
+
+    /// Return every workspace member package sorted by manifest path.
+    #[must_use]
+    pub(super) fn workspace_members(&self) -> &[&'a CargoPackage] {
+        &self.workspace_members
+    }
+
+    /// Look up a resolved package by its Cargo package ID.
+    #[must_use]
+    pub(super) fn package_by_id(&self, id: &str) -> Option<&'a CargoPackage> {
+        self.packages_by_id.get(id).copied()
+    }
+
+    /// Look up all resolved packages matching `name` and `version`.
+    #[must_use]
+    pub(super) fn packages_by_name_version(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Vec<&'a CargoPackage> {
+        self.packages_by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|package| package.version == version)
+            .collect()
     }
 
     /// Return every local package of the workspace's dependency graph, sorted.
@@ -105,7 +149,7 @@ pub(crate) enum BimetalDependency {
 }
 
 /// The `branch`, `tag`, or `rev` key of a git dependency, with its value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct GitReference {
     /// `branch`, `tag`, or `rev`.
     pub(crate) key: String,
@@ -413,7 +457,10 @@ pub(super) fn resolve_bimetal_dependency(
 
 /// Resolve the package ID of a package's direct normal `bimetal` dependency,
 /// or `None` when it has none.
-fn direct_bimetal_id(index: &MetadataIndex<'_>, package: &CargoPackage) -> Result<Option<String>> {
+pub(super) fn direct_bimetal_id(
+    index: &MetadataIndex<'_>,
+    package: &CargoPackage,
+) -> Result<Option<String>> {
     let node = index
         .nodes_by_id
         .get(package.id.as_str())
@@ -442,7 +489,34 @@ fn direct_bimetal_id(index: &MetadataIndex<'_>, package: &CargoPackage) -> Resul
 
 /// The source that Cargo reports for a package from crates.io, whichever
 /// protocol fetched it.
-const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub(super) const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// Parse a Cargo git source string (`git+<url>[?<kind>=<value>]#<commit>`)
+/// into its repository URL and optional `branch`/`tag`/`rev` reference.
+pub(super) fn parse_git_source(source: &str) -> Result<Option<(String, Option<GitReference>)>> {
+    let Some(location) = source
+        .strip_prefix("git+")
+        .and_then(|location| location.split_once('#'))
+        .map(|(location, _commit)| location)
+    else {
+        return Ok(None);
+    };
+    let (url, reference) = match location.split_once('?') {
+        Some((url, reference)) => {
+            let (key, value) = reference
+                .split_once('=')
+                .filter(|(key, _)| matches!(*key, "branch" | "tag" | "rev"))
+                .with_context(|| format!("unsupported git reference in `{source}`"))?;
+            let reference = GitReference {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            };
+            (url, Some(reference))
+        }
+        None => (location, None),
+    };
+    Ok(Some((url.to_owned(), reference)))
+}
 
 /// Resolve where the selected `bimetal` package comes from.
 fn resolved_dependency(package: &CargoPackage) -> Result<BimetalDependency> {
@@ -458,34 +532,12 @@ fn resolved_dependency(package: &CargoPackage) -> Result<BimetalDependency> {
     if source == CRATES_IO {
         return Ok(BimetalDependency::Registry);
     }
-    // Cargo writes a git source as `git+<url>[?<kind>=<value>]#<commit>`.
-    let location = source
-        .strip_prefix("git+")
-        .and_then(|location| location.split_once('#'))
-        .map(|(location, _commit)| location)
-        .with_context(|| {
-            format!(
-                "the `bimetal` runtime must come from crates.io, a path, or a git repository, not `{source}`"
-            )
-        })?;
-    let (url, reference) = match location.split_once('?') {
-        Some((url, reference)) => {
-            let (key, value) = reference
-                .split_once('=')
-                .filter(|(key, _)| matches!(*key, "branch" | "tag" | "rev"))
-                .with_context(|| format!("unsupported git reference in `{source}`"))?;
-            let reference = GitReference {
-                key: key.to_owned(),
-                value: value.to_owned(),
-            };
-            (url, Some(reference))
-        }
-        None => (location, None),
+    let Some((url, reference)) = parse_git_source(source)? else {
+        bail!(
+            "the `bimetal` runtime must come from crates.io, a path, or a git repository, not `{source}`"
+        );
     };
-    Ok(BimetalDependency::Git {
-        url: url.to_owned(),
-        reference,
-    })
+    Ok(BimetalDependency::Git { url, reference })
 }
 
 #[cfg(test)]
@@ -510,6 +562,7 @@ mod tests {
                 .into_iter()
                 .filter(|target| !target.kind.is_empty())
                 .collect(),
+            features: BTreeMap::new(),
         }
     }
 
@@ -649,6 +702,7 @@ mod tests {
             ),
             source: Some(source.to_owned()),
             targets: Vec::new(),
+            features: BTreeMap::new(),
         };
 
         let tagged = resolved_dependency(&package(
@@ -700,6 +754,7 @@ mod tests {
                 manifest_path: manifest,
                 source: None,
                 targets: Vec::new(),
+                features: BTreeMap::new(),
             }
         };
         let packages = vec![

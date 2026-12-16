@@ -16,6 +16,8 @@ Bimetal writes a `cdylib` crate in `target/bimetal/link-<workspace>/<key>`, wher
 
 The link crate is its own workspace, with the application workspace's `[patch]`, `[replace]`, `[profile]` and `resolver`. Bimetal copies the application's `Cargo.lock` into it, so it builds with exactly the dependency versions the application tests. That lockfile also pins crates only the extension builds, such as pyo3: the runtime lists them a second time under `[target.'cfg(any())'.dependencies]`, a target that never holds, and Cargo locks the dependencies of every target but builds them for none.
 
+When the workspace's `Cargo.toml` sets `[workspace.metadata.bimetal]` `features = "workspace"`, `project::unify` resolves unified feature sets through `cargo tree` (native builds across every Bimetal application in the workspace, WebAssembly builds across WebAssembly applications) and caches the parsed graphs under `target/bimetal/link-<workspace>/unify/`. Each build target that receives unified features writes its own manifest under `target/bimetal/link-<workspace>/<key>/<target>`, requesting unified `[dependencies]` and `[build-dependencies]` only for shared crates that the application reaches.
+
 ## 4. Compile the targets
 
 Bimetal compiles the targets at once, each with `cargo rustc --locked` and an explicit `--target`, so a configured `build.target` changes none of them. Each build runs only when an enabled host needs it:
@@ -57,7 +59,7 @@ Bimetal maps each staged file to `<project>/<file>`, checks every destination, w
 
 ## 9. Install the native artifacts
 
-`build` copies the libraries of the Python and native builds into the hosts' projects, and record each one's size, modification time and content fingerprint in `.bimetal/native.json`, beside the source fingerprint and the local inputs. A later build hashes an artifact again only when its size or time changed. An artifact is copied beside its destination and renamed into place only when its bytes changed.
+`build` copies the libraries of the Python and native builds into the hosts' projects, and records each one's size, modification time and content fingerprint in `.bimetal/native.json`, beside the source fingerprint, the local inputs, and, when `[workspace.metadata.bimetal]` sets `features = "workspace"`, the fingerprint of the native unified features. A later build hashes an artifact again only when its size or time changed. An artifact is copied beside its destination and renamed into place only when its bytes changed.
 
 No artifact goes through `[generated]`. `output::native_file` names each platform's artifact from the file that implies it, the Python stub or the TypeScript runtime, so publication deletes every platform's artifacts with a stale one.
 

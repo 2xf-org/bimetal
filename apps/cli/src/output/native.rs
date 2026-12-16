@@ -127,6 +127,10 @@ impl StagedNative {
 struct Record {
     /// The source fingerprint of the sources they were built from.
     source_fingerprint: String,
+    /// Host-specific unified native feature fingerprint when workspace feature
+    /// unification is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_features_fingerprint: Option<String>,
     /// What else the builds read.
     local_inputs: LocalInputs,
     /// The fingerprint of the local inputs when they were built.
@@ -194,11 +198,12 @@ pub(crate) enum InstalledNative {
 }
 
 /// Return what a build must do about the native artifacts at `artifacts`,
-/// given the current source fingerprint.
+/// given the current source fingerprint and optional native unified features.
 pub(crate) fn installed_native(
     project_root: &Path,
     artifacts: &[PathBuf],
     source_fingerprint: &str,
+    native_features: Option<&str>,
 ) -> Result<InstalledNative> {
     let Some(record) = read(project_root)? else {
         return Ok(if artifacts.is_empty() {
@@ -213,7 +218,9 @@ pub(crate) fn installed_native(
     if artifacts.is_empty() {
         return Ok(InstalledNative::Current);
     }
-    if record.source_fingerprint != source_fingerprint || record.artifacts.len() != artifacts.len()
+    if record.source_fingerprint != source_fingerprint
+        || record.native_features_fingerprint.as_deref() != native_features
+        || record.artifacts.len() != artifacts.len()
     {
         return Ok(InstalledNative::Outdated);
     }
@@ -262,13 +269,20 @@ pub(crate) fn record_native(
     project_root: &Path,
     artifacts: &[PathBuf],
     source_fingerprint: &str,
+    native_features: Option<&str>,
     local_inputs: &LocalInputs,
 ) -> Result<()> {
     let artifacts = artifacts
         .iter()
         .map(|path| Artifact::installed(project_root, path))
         .collect::<Result<Vec<_>>>()?;
-    write_record(project_root, artifacts, source_fingerprint, local_inputs)
+    write_record(
+        project_root,
+        artifacts,
+        source_fingerprint,
+        native_features,
+        local_inputs,
+    )
 }
 
 /// Record already-fingerprinted installed native artifacts without re-reading
@@ -277,6 +291,7 @@ pub(crate) fn record_native_installed(
     project_root: &Path,
     artifacts: &[InstalledArtifact],
     source_fingerprint: &str,
+    native_features: Option<&str>,
     local_inputs: &LocalInputs,
 ) -> Result<()> {
     let artifacts = artifacts
@@ -290,17 +305,25 @@ pub(crate) fn record_native_installed(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    write_record(project_root, artifacts, source_fingerprint, local_inputs)
+    write_record(
+        project_root,
+        artifacts,
+        source_fingerprint,
+        native_features,
+        local_inputs,
+    )
 }
 
 fn write_record(
     project_root: &Path,
     artifacts: Vec<Artifact>,
     source_fingerprint: &str,
+    native_features: Option<&str>,
     local_inputs: &LocalInputs,
 ) -> Result<()> {
     let record = Record {
         source_fingerprint: source_fingerprint.to_owned(),
+        native_features_fingerprint: native_features.map(str::to_owned),
         local_inputs: local_inputs.clone(),
         local_fingerprint: fingerprint::local_fingerprint(local_inputs)?,
         artifacts,
@@ -339,23 +362,39 @@ mod tests {
     fn artifacts_are_current_only_for_their_sources_and_contents() {
         let (project, extension) = project();
         let artifacts = [extension.clone()];
-        let state = |fingerprint| installed_native(project.path(), &artifacts, fingerprint);
+        let state = |fingerprint, features| {
+            installed_native(project.path(), &artifacts, fingerprint, features)
+        };
         let local = LocalInputs::default();
-        assert_eq!(state("one").unwrap(), InstalledNative::Outdated);
+        assert_eq!(state("one", None).unwrap(), InstalledNative::Outdated);
 
         fs::write(&extension, "built from one").unwrap();
-        record_native(project.path(), &artifacts, "one", &local).unwrap();
-        assert_eq!(state("one").unwrap(), InstalledNative::Current);
+        record_native(project.path(), &artifacts, "one", Some("feat-a"), &local).unwrap();
+        assert_eq!(
+            state("one", Some("feat-a")).unwrap(),
+            InstalledNative::Current
+        );
+        // Changed native unified features rebuild native artifacts only.
+        assert_eq!(
+            state("one", Some("feat-b")).unwrap(),
+            InstalledNative::Outdated
+        );
         // Another branch's sources.
-        assert_eq!(state("two").unwrap(), InstalledNative::Outdated);
+        assert_eq!(
+            state("two", Some("feat-a")).unwrap(),
+            InstalledNative::Outdated
+        );
 
         // Another branch's extension, left behind because git ignores it.
         fs::write(&extension, "built from two!").unwrap();
-        assert_eq!(state("one").unwrap(), InstalledNative::Outdated);
+        assert_eq!(
+            state("one", Some("feat-a")).unwrap(),
+            InstalledNative::Outdated
+        );
 
-        record_native(project.path(), &artifacts, "two", &local).unwrap();
+        record_native(project.path(), &artifacts, "two", None, &local).unwrap();
         forget_native(project.path()).unwrap();
-        assert_eq!(state("two").unwrap(), InstalledNative::Outdated);
+        assert_eq!(state("two", None).unwrap(), InstalledNative::Outdated);
 
         forget_native(project.path()).unwrap();
         fs::write(
@@ -363,7 +402,7 @@ mod tests {
             "damaged",
         )
         .unwrap();
-        assert_eq!(state("two").unwrap(), InstalledNative::Outdated);
+        assert_eq!(state("two", None).unwrap(), InstalledNative::Outdated);
     }
 
     #[test]
@@ -371,9 +410,16 @@ mod tests {
         let (project, extension) = project();
         let artifacts = [extension.clone()];
         fs::write(&extension, "first").unwrap();
-        record_native(project.path(), &artifacts, "one", &LocalInputs::default()).unwrap();
+        record_native(
+            project.path(),
+            &artifacts,
+            "one",
+            None,
+            &LocalInputs::default(),
+        )
+        .unwrap();
         let installed = fs::metadata(&extension).unwrap().modified().unwrap();
-        let state = || installed_native(project.path(), &artifacts, "one").unwrap();
+        let state = || installed_native(project.path(), &artifacts, "one", None).unwrap();
 
         // The same size and time pass without a read.
         fs::write(&extension, "other").unwrap();
@@ -400,19 +446,19 @@ mod tests {
         fs::write(&extension, "extension").unwrap();
         fs::write(&addon, "addon").unwrap();
         let both = [extension.clone(), addon.clone()];
-        record_native(project.path(), &both, "one", &LocalInputs::default()).unwrap();
+        record_native(project.path(), &both, "one", None, &LocalInputs::default()).unwrap();
         assert_eq!(
-            installed_native(project.path(), &both, "one").unwrap(),
+            installed_native(project.path(), &both, "one", None).unwrap(),
             InstalledNative::Current
         );
 
         assert_eq!(
-            installed_native(project.path(), &[extension], "one").unwrap(),
+            installed_native(project.path(), &[extension], "one", None).unwrap(),
             InstalledNative::Outdated
         );
         fs::remove_file(&addon).unwrap();
         assert_eq!(
-            installed_native(project.path(), &both, "one").unwrap(),
+            installed_native(project.path(), &both, "one", None).unwrap(),
             InstalledNative::Outdated
         );
     }
@@ -420,10 +466,10 @@ mod tests {
     #[test]
     fn an_application_without_artifacts_is_current() {
         let project = tempfile::tempdir().unwrap();
-        let state = || installed_native(project.path(), &[], "one").unwrap();
+        let state = || installed_native(project.path(), &[], "one", None).unwrap();
         assert_eq!(state(), InstalledNative::Current);
 
-        record_native(project.path(), &[], "other", &LocalInputs::default()).unwrap();
+        record_native(project.path(), &[], "other", None, &LocalInputs::default()).unwrap();
 
         assert_eq!(state(), InstalledNative::Current);
     }
@@ -440,8 +486,8 @@ mod tests {
             environment: Vec::new(),
         };
         for artifacts in [vec![extension.clone()], Vec::new()] {
-            record_native(project.path(), &artifacts, "one", &local).unwrap();
-            let state = || installed_native(project.path(), &artifacts, "one").unwrap();
+            record_native(project.path(), &artifacts, "one", None, &local).unwrap();
+            let state = || installed_native(project.path(), &artifacts, "one", None).unwrap();
             assert_eq!(state(), InstalledNative::Current);
 
             fs::write(&macos, "edited").unwrap();
@@ -461,7 +507,14 @@ mod tests {
             files: vec![wasm_only.clone()],
             environment: vec!["API_URL".to_owned()],
         };
-        record_native(project.path(), slice::from_ref(&extension), "one", &full).unwrap();
+        record_native(
+            project.path(),
+            slice::from_ref(&extension),
+            "one",
+            None,
+            &full,
+        )
+        .unwrap();
         let recorded = |fingerprint| recorded_local_inputs(project.path(), fingerprint).unwrap();
 
         assert_eq!(recorded("two"), LocalInputs::default());

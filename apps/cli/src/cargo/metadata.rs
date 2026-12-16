@@ -5,6 +5,7 @@
 //! subset required by project discovery and link crate construction is modeled;
 //! Serde ignores the other fields that Cargo reports.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,6 +41,10 @@ pub(crate) struct Package {
     pub(crate) source: Option<String>,
     /// Compilation targets declared by the package.
     pub(crate) targets: Vec<Target>,
+    /// Public features declared by the package, including implicit optional
+    /// dependency features.
+    #[serde(default)]
+    pub(crate) features: BTreeMap<String, Vec<String>>,
 }
 
 /// Cargo target fields used to identify linkable libraries.
@@ -139,6 +144,54 @@ pub(crate) fn metadata(
         bail!("cargo metadata failed\n{stderr}");
     }
     serde_json::from_slice(&output.stdout).context("Cargo returned invalid metadata")
+}
+
+/// Run `cargo tree` with Cargo's active feature resolver for `target`, returning
+/// the ASCII indented dependency tree formatted as `{p}|{f}` without dev
+/// dependencies.
+///
+/// # Errors
+///
+/// Returns an error when Cargo cannot run or rejects the manifest or features.
+pub(crate) fn tree(
+    manifest: &Path,
+    directory: &Path,
+    target: &str,
+    features: Option<&str>,
+    resolution: Resolution,
+) -> Result<String> {
+    let mut command = Command::new(super::executable());
+    command
+        .args([
+            "tree",
+            "--color",
+            "never",
+            "--edges",
+            "no-dev",
+            "--charset",
+            "ascii",
+            "--prefix",
+            "indent",
+            "--format",
+            "{p}|{f}",
+            "--target",
+            target,
+        ])
+        .args(resolution.flags())
+        .arg("--manifest-path")
+        .arg(manifest);
+    if let Some(features) = features {
+        command.args(["--features", features]);
+    }
+    let output = command
+        .current_dir(directory)
+        .output()
+        .context("failed to run cargo tree")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("cargo tree failed\n{stderr}");
+    }
+    String::from_utf8(output.stdout).context("cargo tree returned non-UTF-8 output")
 }
 
 /// Return what is wrong with the lockfile when Cargo refused to write it

@@ -50,24 +50,35 @@ pub(crate) fn build(project: &Project, force: bool) -> Result<BuildReport<'_>> {
     let _lock = output::project_lock(&project.root, &project.package_name)?;
     let config = current_config(project)?;
     let sources = checkout::source_fingerprint(project, &config, &config.generated.inputs)?;
+    let native_features = project.unified_features.native_fingerprint();
     if !force && up_to_date(project, &config, &sources)? {
         let artifacts = native_destinations(project);
-        match output::installed_native(&project.root, &artifacts, &sources.fingerprint)? {
+        match output::installed_native(
+            &project.root,
+            &artifacts,
+            &sources.fingerprint,
+            native_features.as_deref(),
+        )? {
             InstalledNative::Current => {
                 return BuildReport::new(project, BuildStatus::Unchanged, &config.generated);
             }
             InstalledNative::Outdated => {
-                compile_native(project, &sources)?;
+                compile_native(project, &sources, native_features.as_deref())?;
                 return BuildReport::new(project, BuildStatus::Ok, &config.generated);
             }
             InstalledNative::LocalInputsChanged => {}
         }
     }
-    let link_crate = link::prepare_link_crate(project)?;
     let native_kinds = project.native_kinds();
     let generated_kinds = generated_kinds(project);
-    announce(project, generated_kinds.iter().chain(&native_kinds));
-    let builds = generated_kinds.len() + native_kinds.len();
+    let all_kinds: Vec<CompileKind> = generated_kinds
+        .iter()
+        .chain(&native_kinds)
+        .copied()
+        .collect();
+    let link_crate = link::prepare_link_crate(project, &all_kinds)?;
+    announce(project, &all_kinds);
+    let builds = all_kinds.len();
     let mut warnings = Warnings::default();
     // The native builds run alongside discovery and Wasm, and install after
     // the generated files.
@@ -94,6 +105,7 @@ pub(crate) fn build(project: &Project, force: bool) -> Result<BuildReport<'_>> {
     install_native(
         project,
         &sources,
+        native_features.as_deref(),
         native,
         staged.reads,
         skipped,
@@ -104,9 +116,13 @@ pub(crate) fn build(project: &Project, force: bool) -> Result<BuildReport<'_>> {
 
 /// Compile this platform's native artifacts from the sources with this
 /// fingerprint, and install them. The caller holds the project lock.
-fn compile_native(project: &Project, sources: &Sources) -> Result<()> {
-    let link_crate = link::prepare_link_crate(project)?;
+fn compile_native(
+    project: &Project,
+    sources: &Sources,
+    native_features: Option<&str>,
+) -> Result<()> {
     let kinds = project.native_kinds();
+    let link_crate = link::prepare_link_crate(project, &kinds)?;
     announce(project, &kinds);
     let builds = start(project, &link_crate, &kinds, kinds.len())?;
     // What discovery and Wasm read for these sources still holds.
@@ -114,6 +130,7 @@ fn compile_native(project: &Project, sources: &Sources) -> Result<()> {
     install_native(
         project,
         sources,
+        native_features,
         builds,
         Vec::new(),
         skipped,
@@ -129,6 +146,7 @@ fn compile_native(project: &Project, sources: &Sources) -> Result<()> {
 fn install_native(
     project: &Project,
     sources: &Sources,
+    native_features: Option<&str>,
     builds: Vec<Compilation<'_>>,
     mut reads: Vec<Reads>,
     skipped: LocalInputs,
@@ -175,7 +193,13 @@ fn install_native(
     for artifact in staged {
         installed.push(artifact.install()?);
     }
-    output::record_native_installed(&project.root, &installed, &sources.fingerprint, &local)?;
+    output::record_native_installed(
+        &project.root,
+        &installed,
+        &sources.fingerprint,
+        native_features,
+        &local,
+    )?;
     Ok(installed
         .into_iter()
         .map(|artifact| artifact.path)
@@ -203,8 +227,8 @@ pub(crate) fn check(project: &Project, rebuild: bool) -> Result<CheckReport<'_>>
     let mut config = current_config(project)?;
     let sources = checkout::source_fingerprint(project, &config, &config.generated.inputs)?;
     if rebuild || !up_to_date(project, &config, &sources)? {
-        let link_crate = link::prepare_link_crate(project)?;
         let generated_kinds = generated_kinds(project);
+        let link_crate = link::prepare_link_crate(project, &generated_kinds)?;
         announce(project, &generated_kinds);
         let staged = generate(
             project,
