@@ -37,7 +37,7 @@ A build that waits for the lock of a build directory another Cargo command holds
 
 ## 5. Discover the contract
 
-For a discovery library or Node.js addon, the CLI loads the library with `libloading` and calls `bimetal_discovery_v1_contract__<crate>`. For a Python extension, which references host `libpython` symbols, the CLI invokes the host Python interpreter (`PYO3_PYTHON`, then `python3`, then `python`) with `ctypes` to call the same C ABI symbols inside CPython. The function returns the contract as JSON, or a validation error. The discovery ABI never unwinds, and the CLI frees each payload with the paired `..._free` function. Contract discovery, validation, and host source rendering run as soon as the discovery artifact finishes, overlapping with any running WebAssembly link and aborting it early on a contract error.
+For a discovery library or Node.js addon, the CLI loads the library with `libloading` and calls `bimetal_discovery_v1_contract__<crate>`. For a Python extension, which references host `libpython` symbols, the CLI resolves the host Python interpreter using PyO3's precedence (`PYO3_PYTHON`, then `VIRTUAL_ENV` or `CONDA_PREFIX` when only one is set, then `python` and `python3` on `PATH`) and calls the same C ABI symbols through `ctypes` inside CPython. If loading the Python extension fails, `bimetal build` prints a note and falls back to compiling and reading the separate `CompileKind::Discovery` library while still installing the compiled Python extension. The function returns the contract as JSON, or a validation error. The discovery ABI never unwinds, and the CLI frees each payload with the paired `..._free` function. Contract discovery, validation, and host source rendering run as soon as the discovery artifact finishes, overlapping with any running WebAssembly link and aborting it early on a contract error.
 
 ## 6. Validate
 
@@ -65,7 +65,7 @@ No artifact goes through `[generated]`. `output::native_file` names each platfor
 
 ## Warmup
 
-`bimetal warmup` (`project/warmup.rs`) resolves all reachable external (non-workspace-member) normal and build dependencies with `cargo tree` (`unify::resolve_external_dependencies`), filtering out any crate that transitively reaches a workspace member, writes a synthetic `rlib` crate under `target/bimetal/link-<workspace>/warmup/<target>` (with a minimal `build.rs` when `[build-dependencies]` are present), and compiles it with the exact path remaps, rustc wrapper, profiles, and Cargo target/build directories of `bimetal build`.
+`bimetal warmup` (`project/warmup.rs`) resolves external (non-workspace-member) normal and build dependencies with `cargo tree` (`unify::resolve_external_dependencies`), separating unification roots (the full `applications` or `wasm` list under `features = "workspace"`) from reachability roots (narrowed by `--config` or `--package`), filtering out any crate that transitively reaches a workspace member, writing a synthetic `rlib` crate under `target/bimetal/link-<workspace>/warmup/<target>` (with a minimal `build.rs` when `[build-dependencies]` are present), and compiling it with the exact path remaps, rustc wrapper, profiles, and Cargo target/build directories of `bimetal build`.
 
 ## Locks
 

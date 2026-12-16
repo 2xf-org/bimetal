@@ -92,6 +92,7 @@ fn execute_check(args: CheckArgs, json: bool, stdout: &mut dyn Write) -> Result<
 fn execute_warmup(args: WarmupArgs, json: bool, stdout: &mut dyn Write) -> Result<()> {
     let resolution = resolution(&args.project);
     let options = WarmupOptions {
+        packages: args.package,
         only: args
             .only
             .iter()
@@ -99,10 +100,14 @@ fn execute_warmup(args: WarmupArgs, json: bool, stdout: &mut dyn Write) -> Resul
             .collect(),
         fast: args.fast,
     };
-    let (mut session, configs) = if args.project.workspace || !args.project.config.is_empty() {
+    let (mut session, configs) = if !options.packages.is_empty() {
+        let cwd = env::current_dir().context("cannot determine current directory")?;
+        let session = WorkspaceSession::open_in_directory(&cwd, resolution)?;
+        (session, Vec::new())
+    } else if args.project.workspace || !args.project.config.is_empty() {
         open_multi_session(&args.project, resolution)?
     } else {
-        // Without `--config` or `--workspace`, warm directly from
+        // Without `--package`, `--config`, or `--workspace`, warm directly from
         // `[workspace.metadata.bimetal]` when workspace features are enabled
         // (supporting Docker dependency layers with no `bimetal.toml` copied),
         // or else locate the nearest `bimetal.toml`.

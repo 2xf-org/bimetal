@@ -141,6 +141,16 @@ pub(crate) struct CheckArgs {
 pub(crate) struct WarmupArgs {
     #[command(flatten)]
     pub(crate) project: ProjectArgs,
+    /// Warm only third-party dependencies reachable from the named Cargo
+    /// workspace package(s) without requiring `bimetal.toml`. Under
+    /// `features = "workspace"`, workspace-unified features are preserved.
+    #[arg(
+        short = 'p',
+        long,
+        value_name = "PACKAGE",
+        conflicts_with_all = ["config", "workspace"]
+    )]
+    pub(crate) package: Vec<String>,
     /// Warm only the named target(s) (`python`, `wasm`, `node`, `discovery`).
     #[arg(long, value_enum, value_name = "TARGET")]
     pub(crate) only: Vec<WarmupTarget>,
@@ -281,6 +291,33 @@ mod tests {
         };
         assert!(args.project.locked);
         assert!(args.fast);
+        assert!(args.package.is_empty());
         assert_eq!(args.only, [WarmupTarget::Python, WarmupTarget::Wasm]);
+
+        let parsed = Cli::try_parse_from([
+            "bimetal",
+            "warmup",
+            "--locked",
+            "-p",
+            "hub",
+            "--package",
+            "contracts",
+            "--only",
+            "python",
+        ])
+        .expect("parse warmup with --package");
+        let Command::Warmup(args) = parsed.command else {
+            panic!("expected warmup command");
+        };
+        assert_eq!(args.package, ["hub", "contracts"]);
+        assert_eq!(args.only, [WarmupTarget::Python]);
+
+        assert!(
+            Cli::try_parse_from(["bimetal", "warmup", "--package", "hub", "--config", "hub"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["bimetal", "warmup", "--package", "hub", "--workspace"]).is_err()
+        );
     }
 }

@@ -172,10 +172,10 @@ During local iteration, pass `--only python` (or `wasm` / `node`) to compile onl
 In Docker images, pre-compile third-party crates in a dependency layer before copying application sources or `bimetal.toml` files:
 
 ```bash
-bimetal warmup --locked --only python
+bimetal warmup --locked --only python --package invoices
 ```
 
-When `[workspace.metadata.bimetal]` sets `features = "workspace"`, `bimetal warmup` reads `applications` and `wasm` from the root `Cargo.toml`, compiles only external dependencies with Bimetal's exact wrapper flags and unified features, and leaves every workspace crate unbuilt so later `bimetal build --locked` layers hit the cache.
+When `[workspace.metadata.bimetal]` sets `features = "workspace"`, `bimetal warmup` resolves unified features from `applications` and `wasm` in the root `Cargo.toml`, compiles only external dependencies with Bimetal's exact wrapper flags, and leaves every workspace crate unbuilt so later `bimetal build --locked` layers hit the cache. Passing `--package` (repeatable) or `--config` narrows the compiled crates to those reachable from the selected packages while keeping the full workspace's unified features; omit both to warm every package in `applications` and `wasm`.
 
 ## Moving things later
 

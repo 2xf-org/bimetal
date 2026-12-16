@@ -277,13 +277,14 @@ fn build_wave(
         .next()
         .copied()
         .expect("needed_by_kind is non-empty");
-    let (mut built_map, mut pre_staged) = run_wave_jobs(
+    let (mut built_map, (mut pre_staged, fallback_apps)) = run_wave_jobs(
         projects,
         &projects[first_dirty].configuration,
         &jobs,
         wasm_opt,
         |built_map| {
             let mut staged = HashMap::new();
+            let mut fallbacks = Vec::new();
             for (index, (project, plan)) in projects.iter().zip(&plans).enumerate() {
                 if let AppBuildPlan::Full {
                     config,
@@ -295,17 +296,75 @@ fn build_wave(
                     let discovery_built = built_map
                         .get(&(index, *discovery_kind))
                         .expect("discovery artifact finished before Wasm");
-                    let stage = with_app_context(
+                    match with_app_context(
                         prepare_pre_wasm_stage(project, config, selected, discovery_built),
                         project,
                         multi,
-                    )?;
-                    staged.insert(index, stage);
+                    )? {
+                        PreWasmOutcome::Ready(stage) => {
+                            staged.insert(index, stage);
+                        }
+                        PreWasmOutcome::FallbackDiscovery(error) => {
+                            fallbacks.push((index, error));
+                        }
+                    }
                 }
             }
-            Ok(staged)
+            Ok((staged, fallbacks))
         },
     )?;
+
+    if !fallback_apps.is_empty() {
+        let mut fallback_indices = Vec::with_capacity(fallback_apps.len());
+        for (index, error) in fallback_apps {
+            eprintln!(
+                "note: could not load {} Python extension for contract discovery ({error:#}); falling back to contract discovery",
+                projects[index].package_name
+            );
+            fallback_indices.push(index);
+        }
+        let mut fallback_needed = BTreeMap::new();
+        fallback_needed.insert(CompileKind::Discovery, fallback_indices.clone());
+        let fallback_jobs = prepare_batch_jobs(projects, &fallback_needed)?;
+        announce_wave(projects, &fallback_needed);
+        let fallback_refs: Vec<&BatchJob> = fallback_jobs.iter().collect();
+        let configuration = &projects[fallback_indices[0]].configuration;
+        let budget = cargo::jobserver::resolve_budget(configuration).max(1);
+        let mut warnings = Warnings::default();
+        run_job_chunks(
+            projects,
+            configuration,
+            &fallback_refs,
+            wasm_opt,
+            budget,
+            &mut warnings,
+            &mut built_map,
+        )?;
+        for index in fallback_indices {
+            if let AppBuildPlan::Full {
+                config,
+                selected,
+                discovery_kind,
+                ..
+            } = &mut plans[index]
+            {
+                *discovery_kind = CompileKind::Discovery;
+                let project = &projects[index];
+                let discovery_built = built_map
+                    .get(&(index, CompileKind::Discovery))
+                    .expect("fallback discovery build finished");
+                let PreWasmOutcome::Ready(stage) = with_app_context(
+                    prepare_pre_wasm_stage(project, config, selected, discovery_built),
+                    project,
+                    multi,
+                )?
+                else {
+                    unreachable!("CompileKind::Discovery never returns PythonLoadFailed");
+                };
+                pre_staged.insert(index, stage);
+            }
+        }
+    }
 
     let mut reports = Vec::with_capacity(projects.len());
     for (index, (project, plan)) in projects.iter().zip(plans).enumerate() {
@@ -366,7 +425,7 @@ fn build_wave(
                         discovery_kind,
                         partial,
                         index,
-                        stage,
+                        *stage,
                         &mut built_map,
                     ),
                     project,
@@ -453,7 +512,7 @@ fn check_wave(
                         builds_wasm: project.builds_wasm(),
                         skipped_enabled_host: false,
                     };
-                    let stage = with_app_context(
+                    let PreWasmOutcome::Ready(stage) = with_app_context(
                         prepare_pre_wasm_stage(
                             project,
                             &check_state.config,
@@ -462,7 +521,10 @@ fn check_wave(
                         ),
                         project,
                         multi,
-                    )?;
+                    )?
+                    else {
+                        unreachable!("CompileKind::Discovery never returns PythonLoadFailed");
+                    };
                     staged.insert(index, stage);
                 }
                 Ok(staged)
@@ -483,7 +545,7 @@ fn check_wave(
                 .remove(&index)
                 .expect("pre-wasm stage ran for dirty check");
             let staged = with_app_context(
-                finalize_staged_output(project, stage, &discovery_built, wasm_built.as_ref()),
+                finalize_staged_output(project, *stage, &discovery_built, wasm_built.as_ref()),
                 project,
                 multi,
             )?;
@@ -1072,6 +1134,15 @@ fn finish_native_only(
     Ok(())
 }
 
+/// Result of preparing the pre-Wasm contract stage from a discovery artifact.
+enum PreWasmOutcome {
+    /// Contract read, validated, and host source trees rendered.
+    Ready(Box<PreWasmStage>),
+    /// Loading the compiled Python extension in the host Python interpreter
+    /// failed, so the caller should fall back to `CompileKind::Discovery`.
+    FallbackDiscovery(anyhow::Error),
+}
+
 /// Read the contract from `discovery_built`, validate contract and manifests,
 /// and render selected host source files (which can run while Wasm finishes).
 fn prepare_pre_wasm_stage(
@@ -1079,15 +1150,18 @@ fn prepare_pre_wasm_stage(
     config: &Config,
     selected: &SelectedTargets,
     discovery_built: &Built,
-) -> Result<PreWasmStage> {
+) -> Result<PreWasmOutcome> {
     let discovered = match discovery::read_contract_for_kind(
         discovery_built.kind,
         &discovery_built.library,
         &discovery_built.package_name,
     ) {
         Ok(discovered) => discovered,
+        Err(discovery::DiscoveryError::PythonLoadFailed(error)) => {
+            return Ok(PreWasmOutcome::FallbackDiscovery(error));
+        }
         // The manifests are checked against what the last build needed.
-        Err(error) => {
+        Err(discovery::DiscoveryError::Fatal(error)) => {
             let recorded = recorded_dependencies(project, config).unwrap_or_default();
             return Err(combined(
                 error,
@@ -1166,14 +1240,14 @@ fn prepare_pre_wasm_stage(
     })?;
     drop(contract);
 
-    Ok(PreWasmStage {
+    Ok(PreWasmOutcome::Ready(Box::new(PreWasmStage {
         manifest: discovered.manifest,
         rule,
         dependencies,
         exports,
         python_staged,
         typescript_staged,
-    })
+    })))
 }
 
 /// Attach compiled Wasm outputs (if any) and dep-info reads to a

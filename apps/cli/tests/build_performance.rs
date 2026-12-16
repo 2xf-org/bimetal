@@ -1,9 +1,9 @@
 //! End-to-end tests for multi-app builds/checks, shared jobserver concurrency,
 //! native discovery reuse, `--only`, `--fast`, and `bimetal warmup`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::{env, fs};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -467,9 +467,26 @@ fn warmup_precompiles_only_third_party_crates_and_hits_build_cache() {
 
     // Docker dependency-layer layout: workspace Cargo.toml + Cargo.lock + stub
     // sources, with NO `bimetal.toml` files on disk yet.
+    // External (non-workspace) crate used only by `app-b` so narrowed warmup
+    // for `app-a` must skip it while full workspace warmup includes it.
+    let external_dir = tempfile::tempdir().expect("create external crate tempdir");
+    let only_b_dir = external_dir.path().join("only_b");
+    write_file(
+        &only_b_dir.join("Cargo.toml"),
+        "[package]\nname = \"only_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &only_b_dir.join("src/lib.rs"),
+        "pub fn marker() -> usize { 7 }\n",
+    );
+    let only_b_path = serde_json::to_string(&only_b_dir.to_string_lossy()).expect("quote path");
+
+    // `app-py` is Python-only (not in `wasm`); `app-a` builds Python + Wasm;
+    // `app-b` adds external `only_b` (unused by `app-a`/`app-py`) and enables
+    // `memchr/default` (unified across the workspace).
     write_file(
         &root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"shared\", \"app-a\", \"app-b\"]\n\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\"]\nwasm = [\"app-a\", \"app-b\"]\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"shared\", \"app-a\", \"app-b\", \"app-py\"]\n\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\", \"app-py\"]\nwasm = [\"app-a\", \"app-b\"]\n",
     );
     fs::copy(
         repo.join("apps/examples/billing/Cargo.lock"),
@@ -494,65 +511,103 @@ fn warmup_precompiles_only_third_party_crates_and_hits_build_cache() {
     write_file(
         &root.join("app-b/Cargo.toml"),
         &format!(
-            "[package]\nname = \"app-b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\nmemchr = \"2\"\nshared = {{ path = \"../shared\" }}\n"
+            "[package]\nname = \"app-b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\nmemchr = \"2\"\nonly_b = {{ path = {only_b_path} }}\nshared = {{ path = \"../shared\" }}\n"
         ),
     );
     write_file(&root.join("app-b/src/lib.rs"), "");
 
-    // Ensure the workspace Cargo.lock includes the workspace members before
-    // running `--locked` warmup.
-    let gen_lock = Command::new("cargo")
+    write_file(
+        &root.join("app-py/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app-py\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\nshared = {{ path = \"../shared\" }}\n"
+        ),
+    );
+    write_file(&root.join("app-py/src/lib.rs"), "");
+
+    // Refresh Cargo.lock with workspace members while keeping every locked
+    // third-party version from the seeded lockfile intact.
+    let seed_lock = Command::new("cargo")
         .current_dir(root)
-        .args(["generate-lockfile", "--offline"])
+        .args(["metadata", "--format-version", "1"])
         .output()
-        .expect("update workspace Cargo.lock");
-    assert_ok(&gen_lock, "cargo generate-lockfile --offline");
+        .expect("update workspace Cargo.lock via cargo metadata");
+    assert_ok(&seed_lock, "cargo metadata --format-version 1");
 
     let wrapper_dir = tempfile::tempdir().expect("create wrapper tempdir");
     let wrapper = write_logging_rustc_wrapper(wrapper_dir.path());
-    let warmup_log = wrapper_dir.path().join("warmup.log");
-    let build_log = wrapper_dir.path().join("build.log");
+    let pkg_warmup_log = wrapper_dir.path().join("pkg-warmup.log");
+    let pkg_build_log = wrapper_dir.path().join("pkg-build.log");
 
-    let warmup = Command::new(bimetal_bin())
+    // 1. Narrowed `--package app-a` warmup works with NO `bimetal.toml` on
+    // disk, skips `app-b`'s `only_b`, infers `["python", "wasm"]`, and preserves
+    // workspace-unified features on `bimetal`, `serde`, and `memchr`.
+    let pkg_warmup = Command::new(bimetal_bin())
         .current_dir(root)
         .env("RUSTC_WRAPPER", &wrapper)
-        .env("BIMETAL_TEST_RUSTC_LOG", &warmup_log)
-        .args([
-            "warmup", "--locked", "--only", "python", "--only", "wasm", "--json",
-        ])
+        .env("BIMETAL_TEST_RUSTC_LOG", &pkg_warmup_log)
+        .args(["warmup", "--locked", "--package", "app-a", "--json"])
         .output()
-        .expect("run bimetal warmup");
-    assert_ok(&warmup, "bimetal warmup --locked");
+        .expect("run bimetal warmup --package app-a");
+    assert_ok(&pkg_warmup, "bimetal warmup --locked --package app-a");
 
-    let warmup_json: serde_json::Value =
-        serde_json::from_slice(&warmup.stdout).expect("parse warmup JSON");
-    assert_eq!(warmup_json["status"], "ok");
+    let pkg_warmup_json: serde_json::Value =
+        serde_json::from_slice(&pkg_warmup.stdout).expect("parse --package warmup JSON");
+    assert_eq!(pkg_warmup_json["status"], "ok");
     assert_eq!(
-        warmup_json["targets"],
+        pkg_warmup_json["targets"],
         serde_json::json!(["python", "wasm"])
     );
-    assert!(warmup_json["packages"].as_u64().unwrap() > 0);
+    let pkg_count = pkg_warmup_json["packages"].as_u64().unwrap();
+    assert!(pkg_count > 0);
 
-    let warmed_crates: Vec<String> = fs::read_to_string(&warmup_log)
-        .expect("read warmup log")
+    let pkg_warmed_crates: Vec<String> = fs::read_to_string(&pkg_warmup_log)
+        .expect("read --package warmup log")
         .lines()
         .map(str::to_owned)
         .collect();
     assert!(
-        warmed_crates.iter().any(|name| name == "bimetal")
-            && warmed_crates.iter().any(|name| name == "serde")
-            && warmed_crates.iter().any(|name| name == "memchr"),
-        "expected warmup to compile bimetal, serde, and memchr:\n{warmed_crates:?}"
+        pkg_warmed_crates.iter().any(|name| name == "bimetal")
+            && pkg_warmed_crates.iter().any(|name| name == "serde")
+            && pkg_warmed_crates.iter().any(|name| name == "memchr"),
+        "expected narrowed warmup to compile bimetal, serde, and memchr:\n{pkg_warmed_crates:?}"
     );
     assert!(
-        !warmed_crates
-            .iter()
-            .any(|name| matches!(name.as_str(), "app_a" | "app_b" | "shared")),
-        "warmup must not compile workspace member crates:\n{warmed_crates:?}"
+        !pkg_warmed_crates.iter().any(|name| matches!(
+            name.as_str(),
+            "app_a" | "app_b" | "app_py" | "shared" | "only_b"
+        )),
+        "narrowed `--package app-a` warmup must exclude workspace crates and app-b's `only_b`:\n{pkg_warmed_crates:?}"
     );
 
-    // Copy real sources and `bimetal.toml` files (application Docker stage)
-    // and verify `bimetal build --locked --workspace` reuses warmed deps.
+    // Non-Wasm `--package app-py` infers `["python"]` only and rejects `--only wasm`.
+    let py_pkg_warmup = run_bimetal(
+        root,
+        &["warmup", "--locked", "--package", "app-py", "--json"],
+    );
+    assert_ok(&py_pkg_warmup, "bimetal warmup --locked --package app-py");
+    let py_pkg_json: serde_json::Value =
+        serde_json::from_slice(&py_pkg_warmup.stdout).expect("parse --package app-py JSON");
+    assert_eq!(py_pkg_json["targets"], serde_json::json!(["python"]));
+
+    let bad_wasm = run_bimetal(
+        root,
+        &[
+            "warmup",
+            "--locked",
+            "--package",
+            "app-py",
+            "--only",
+            "wasm",
+        ],
+    );
+    assert!(
+        !bad_wasm.status.success(),
+        "`--package app-py --only wasm` should reject a package omitted from `wasm`"
+    );
+
+    // 2. Copy real sources and `bimetal.toml` files and verify `bimetal build
+    // --locked --config app-a` hits 100% cache on warmed third-party crates
+    // across both Python and Wasm (proving unified features were preserved).
     write_file(
         &root.join("shared/src/lib.rs"),
         "pub fn tag() -> &'static str { \"ok\" }\n",
@@ -588,33 +643,109 @@ fn warmup_precompiles_only_third_party_crates_and_hits_build_cache() {
     );
     write_file(
         &root.join("app-b/src/lib.rs"),
-        "#[bimetal::export]\npub fn status_b() -> String {\n    let _ = memchr::memchr(b'o', shared::tag().as_bytes());\n    shared::tag().to_owned()\n}\n",
+        "#[bimetal::export]\npub fn status_b() -> String {\n    let _ = only_b::marker() + memchr::memchr(b'o', shared::tag().as_bytes()).unwrap_or(0);\n    shared::tag().to_owned()\n}\n",
     );
 
-    let build = Command::new(bimetal_bin())
+    let build_a = Command::new(bimetal_bin())
         .current_dir(root)
         .env("RUSTC_WRAPPER", &wrapper)
-        .env("BIMETAL_TEST_RUSTC_LOG", &build_log)
-        .args(["build", "--locked", "--workspace"])
+        .env("BIMETAL_TEST_RUSTC_LOG", &pkg_build_log)
+        .args(["build", "--locked", "--config", "app-a"])
         .output()
-        .expect("run bimetal build after warmup");
-    assert_ok(&build, "bimetal build --locked --workspace after warmup");
+        .expect("run bimetal build --config app-a after --package warmup");
+    assert_ok(
+        &build_a,
+        "bimetal build --locked --config app-a after --package warmup",
+    );
 
-    let built_crates: Vec<String> = fs::read_to_string(&build_log)
-        .expect("read build log")
+    let built_a_crates: Vec<String> = fs::read_to_string(&pkg_build_log)
+        .expect("read app-a build log")
         .lines()
         .map(str::to_owned)
         .collect();
     assert!(
-        built_crates.iter().any(|name| name == "app_a")
-            && built_crates.iter().any(|name| name == "app_b"),
-        "expected workspace crates to compile:\n{built_crates:?}"
+        built_a_crates.iter().any(|name| name == "app_a"),
+        "expected app_a to compile:\n{built_a_crates:?}"
     );
     assert!(
-        !built_crates
+        !built_a_crates
             .iter()
             .any(|name| matches!(name.as_str(), "bimetal" | "serde" | "memchr")),
-        "warmed third-party crates must hit Cargo cache instead of recompiling:\n{built_crates:?}"
+        "warmed third-party crates must hit Cargo cache with unified features:\n{built_a_crates:?}"
+    );
+
+    // 3. Narrowed `--config app-a` warmup under `features = "workspace"` also
+    // narrows warmed crates (skipping `only_b`) while preserving unified features.
+    let config_target = tempfile::tempdir().expect("create fresh target for --config warmup");
+    let config_warmup_log = wrapper_dir.path().join("config-warmup.log");
+    let config_warmup = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", config_target.path())
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("BIMETAL_TEST_RUSTC_LOG", &config_warmup_log)
+        .args(["warmup", "--locked", "--config", "app-a", "--json"])
+        .output()
+        .expect("run bimetal warmup --config app-a");
+    assert_ok(&config_warmup, "bimetal warmup --locked --config app-a");
+
+    let config_warmup_json: serde_json::Value =
+        serde_json::from_slice(&config_warmup.stdout).expect("parse --config warmup JSON");
+    assert_eq!(
+        config_warmup_json["targets"],
+        serde_json::json!(["python", "wasm"])
+    );
+    assert_eq!(config_warmup_json["packages"].as_u64().unwrap(), pkg_count);
+    let config_warmed_crates: Vec<String> = fs::read_to_string(&config_warmup_log)
+        .expect("read --config warmup log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        !config_warmed_crates.iter().any(|name| matches!(
+            name.as_str(),
+            "app_a" | "app_b" | "app_py" | "shared" | "only_b"
+        )),
+        "`--config app-a` warmup must exclude workspace crates and app-b's `only_b`:\n{config_warmed_crates:?}"
+    );
+
+    // 4. Full workspace warmup (no `--config`/`--package`) includes `app-b`'s
+    // `only_b`, warming more crates than narrowed `--package app-a`.
+    let full_warmup_log = wrapper_dir.path().join("full-warmup.log");
+    let full_warmup = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("BIMETAL_TEST_RUSTC_LOG", &full_warmup_log)
+        .args([
+            "warmup", "--locked", "--only", "python", "--only", "wasm", "--json",
+        ])
+        .output()
+        .expect("run full workspace bimetal warmup");
+    assert_ok(&full_warmup, "full workspace bimetal warmup --locked");
+
+    let full_warmup_json: serde_json::Value =
+        serde_json::from_slice(&full_warmup.stdout).expect("parse full warmup JSON");
+    assert_eq!(
+        full_warmup_json["targets"],
+        serde_json::json!(["python", "wasm"])
+    );
+    assert!(
+        full_warmup_json["packages"].as_u64().unwrap() > pkg_count,
+        "full workspace warmup should warm more crates than narrowed `--package app-a` ({full_warmup_json} vs {pkg_count})"
+    );
+    let full_warmed_crates: Vec<String> = fs::read_to_string(&full_warmup_log)
+        .expect("read full warmup log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        full_warmed_crates.iter().any(|name| name == "only_b"),
+        "full workspace warmup should include `only_b`:\n{full_warmed_crates:?}"
+    );
+    assert!(
+        !full_warmed_crates
+            .iter()
+            .any(|name| matches!(name.as_str(), "app_a" | "app_b" | "app_py" | "shared")),
+        "full workspace warmup must not compile workspace member crates:\n{full_warmed_crates:?}"
     );
 }
 
@@ -709,5 +840,159 @@ exec "$@"
     assert!(
         (1..=2).contains(&peak),
         "expected peak concurrent rustc <= 2 under CARGO_BUILD_JOBS=2, observed {peak}"
+    );
+}
+
+#[cfg(unix)]
+fn find_real_python3() -> String {
+    if let Ok(pyo3) = env::var("PYO3_PYTHON")
+        && !pyo3.is_empty()
+    {
+        return pyo3;
+    }
+    for candidate in ["python3", "python"] {
+        if let Ok(output) = Command::new(candidate)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            && output.status.success()
+        {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return path;
+            }
+        }
+    }
+    panic!("no working Python 3 interpreter found in test environment");
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    write_file(path, content);
+    let mut perms = fs::metadata(path).expect("stat script").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod script");
+}
+
+#[cfg(unix)]
+#[test]
+fn python_discovery_honors_virtual_env_and_falls_back_on_load_failure() {
+    let repo = repo_root();
+    let runtime = serde_json::to_string(&repo.join("packages/runtime").to_string_lossy())
+        .expect("quote runtime path");
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let root = temp.path();
+
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!(
+            "[package]\nname = \"pydisc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\nresolver = \"3\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\n"
+        ),
+    );
+    fs::copy(
+        repo.join("apps/examples/billing/Cargo.lock"),
+        root.join("Cargo.lock"),
+    )
+    .expect("seed Cargo.lock");
+    write_file(&root.join("bimetal.toml"), "[python]\n\n[typescript]\n");
+    write_file(
+        &root.join("python/pyproject.toml"),
+        &minimal_pyproject_toml("pydisc", "pydisc", None),
+    );
+    write_file(
+        &root.join("typescript/package.json"),
+        &minimal_package_json("pydisc", None),
+    );
+    write_file(
+        &root.join("src/lib.rs"),
+        "#[bimetal::export]\npub fn greet() -> String {\n    \"ok\".to_owned()\n}\n",
+    );
+
+    let real_python = find_real_python3();
+    let env_dir = tempfile::tempdir().expect("create python env tempdir");
+
+    // 1. VIRTUAL_ENV takes precedence over broken python/python3 first on PATH
+    // (matching PyO3), so Python extension discovery succeeds without fallback.
+    let broken_path_dir = env_dir.path().join("broken-path");
+    let broken_script = "#!/bin/sh\necho 'wrong older python on PATH' >&2\nexit 1\n";
+    write_executable(&broken_path_dir.join("python"), broken_script);
+    write_executable(&broken_path_dir.join("python3"), broken_script);
+
+    let venv_dir = env_dir.path().join("venv");
+    write_executable(
+        &venv_dir.join("bin/python"),
+        &format!("#!/bin/sh\nexec \"{real_python}\" \"$@\"\n"),
+    );
+    let existing_path = env::var("PATH").unwrap_or_default();
+    let shadowed_path = format!("{}:{existing_path}", broken_path_dir.display());
+
+    let venv_build = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env_remove("PYO3_PYTHON")
+        .env_remove("CONDA_PREFIX")
+        .env("VIRTUAL_ENV", &venv_dir)
+        .env("PATH", &shadowed_path)
+        .args(["build"])
+        .output()
+        .expect("run bimetal build with VIRTUAL_ENV");
+    assert_ok(&venv_build, "bimetal build honoring VIRTUAL_ENV");
+    let venv_stderr = String::from_utf8_lossy(&venv_build.stderr);
+    assert!(
+        !venv_stderr.contains("contract discovery"),
+        "VIRTUAL_ENV build should read contract directly from Python extension without fallback:\n{venv_stderr}"
+    );
+
+    // 2. When loading the compiled Python extension via ctypes fails (for
+    // example due to a symbol mismatch), `bimetal build` falls back cleanly to
+    // the separate `contract discovery` build and produces reproducible output.
+    let mismatched_python = env_dir.path().join("mismatched-python");
+    write_executable(
+        &mismatched_python,
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n    case \"$arg\" in\n        *ctypes.CDLL*)\n            echo \"OSError: dlopen(lib.so): symbol not found in flat namespace '_PyType_GetName'\" >&2\n            exit 1\n            ;;\n    esac\ndone\nexec \"{real_python}\" \"$@\"\n"
+        ),
+    );
+    let fallback_build = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env("PYO3_PYTHON", &mismatched_python)
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("CONDA_PREFIX")
+        .args(["build", "--force"])
+        .output()
+        .expect("run bimetal build with failing ctypes load");
+    assert_ok(&fallback_build, "bimetal build with Python load fallback");
+    let fallback_stderr = String::from_utf8_lossy(&fallback_build.stderr);
+    assert!(
+        fallback_stderr.contains("falling back to contract discovery")
+            && fallback_stderr.contains("Compiled the contract discovery"),
+        "expected fallback to contract discovery build:\n{fallback_stderr}"
+    );
+    assert_ok(
+        &run_bimetal(root, &["check", "--rebuild"]),
+        "bimetal check --rebuild after discovery fallback",
+    );
+
+    // 3. Genuine contract errors still fail directly without falling back.
+    write_file(
+        &root.join("src/lib.rs"),
+        "#[bimetal::export]\npub fn then() -> u32 {\n    1\n}\n",
+    );
+    let invalid_build = Command::new(bimetal_bin())
+        .current_dir(root)
+        .env("PYO3_PYTHON", &real_python)
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("CONDA_PREFIX")
+        .args(["build"])
+        .output()
+        .expect("run bimetal build with invalid contract");
+    assert!(
+        !invalid_build.status.success(),
+        "invalid contract `then` must fail"
+    );
+    let invalid_stderr = String::from_utf8_lossy(&invalid_build.stderr);
+    assert!(
+        invalid_stderr.contains("then") && !invalid_stderr.contains("falling back"),
+        "contract errors must fail directly without discovery fallback:\n{invalid_stderr}"
     );
 }

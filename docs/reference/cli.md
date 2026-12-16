@@ -73,7 +73,7 @@ Built bank 0.1.0.
   npm package bank in typescript
 ```
 
-A build compiles what the enabled hosts need: the WebAssembly module for a `[typescript]` table with the Wasm backend, the Python extension for `[python]`, and the addon for the Node.js backend. When a Node.js addon or Python extension is already being built and yields the same checkout `inputs` as `bimetal check --rebuild`, Bimetal reads the contract directly from that artifact instead of running a separate contract discovery build. It installs the native artifacts after it writes the generated files.
+A build compiles what the enabled hosts need: the WebAssembly module for a `[typescript]` table with the Wasm backend, the Python extension for `[python]`, and the addon for the Node.js backend. When a Node.js addon or Python extension is already being built and yields the same checkout `inputs` as `bimetal check --rebuild`, Bimetal reads the contract directly from that artifact instead of running a separate contract discovery build. For a Python extension, Bimetal uses the same Python interpreter lookup as PyO3 (`PYO3_PYTHON`, then `VIRTUAL_ENV` or `CONDA_PREFIX`, then `python` and `python3` on `PATH`), and falls back to the separate contract discovery build if loading the extension fails. It installs the native artifacts after it writes the generated files.
 
 If the sources and the generated files both match the fingerprints in `bimetal.toml`, and nothing that only this machine's last build read changed, the command compiles nothing and prints `bank 0.1.0 is up to date.` In a fresh clone, where only this platform's native artifacts are missing, it compiles only those. `--force` compiles everything and writes the packages again.
 
@@ -152,12 +152,12 @@ With `--json`, a passing single-application check prints `"status": "ok"` and th
 ## `bimetal warmup`
 
 ```text
-bimetal warmup [--config <path>...] [--workspace] [--only <python|wasm|node|discovery>...] [--fast] [--locked] [--offline] [--frozen]
+bimetal warmup [--config <path>...] [--workspace] [--package <name>...] [--only <python|wasm|node|discovery>...] [--fast] [--locked] [--offline] [--frozen]
 ```
 
 Pre-compiles third-party crates (`bimetal`, `pyo3`, and all reachable non-workspace dependencies and build dependencies) using the exact path remaps, rustc wrapper, profile settings, and unified features that `bimetal build` uses, while leaving workspace crates unbuilt and `bimetal.toml` untouched.
 
-When the workspace's root `Cargo.toml` configures `[workspace.metadata.bimetal]` with `features = "workspace"`, `bimetal warmup` resolves participating packages directly from `applications` and `wasm` without needing any `bimetal.toml` files on disk, which lets a Docker dependency layer cache third-party crates before copying application sources. Otherwise, pass `--config` or `--workspace`, or run inside an application directory.
+When the workspace's root `Cargo.toml` configures `[workspace.metadata.bimetal]` with `features = "workspace"`, `bimetal warmup` resolves unified features from `applications` and `wasm` without needing any `bimetal.toml` files on disk. Passing `--config` or `-p`/`--package` (repeatable) narrows the compiled crates to those reachable from the selected applications or packages while keeping the full workspace's unified features, which lets a service Docker image cache only the crates it uses before copying application sources or `bimetal.toml` files. Otherwise, pass `--config`, `--workspace`, or `--package`, or run inside an application directory.
 
 With `--json`:
 

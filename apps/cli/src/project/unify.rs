@@ -1018,8 +1018,12 @@ fn reachable_ids<'a>(
 }
 
 /// Resolve every external (non-workspace-member) normal and build dependency
-/// reachable from `root_packages` (plus `bimetal`) for `kind`, with the exact
-/// Cargo features resolved by `cargo tree`.
+/// reachable from `filter_roots` (plus `bimetal`) for `kind`, using the exact
+/// Cargo features resolved by `cargo tree` across `unify_roots`.
+///
+/// Separating `unify_roots` from `filter_roots` lets `bimetal warmup --config`
+/// and `bimetal warmup --package` narrow the compiled third-party crates to
+/// selected packages while keeping the full workspace's unified features.
 ///
 /// Any crate that is itself a workspace member or transitively depends on a
 /// workspace member (for example through `[patch]`) is excluded so warmup
@@ -1032,13 +1036,14 @@ pub(super) fn resolve_external_dependencies(
     bimetal_dependency: &BimetalDependency,
     bimetal_id: &str,
     host: &str,
-    root_packages: &[&CargoPackage],
+    unify_roots: &[&CargoPackage],
+    filter_roots: &[&CargoPackage],
     kind: CompileKind,
     resolution: Resolution,
 ) -> Result<TargetFeatures> {
     let workspace_root = &index.metadata.workspace_root;
     let mut roots_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
-    for package in root_packages {
+    for package in unify_roots {
         let manifest_dir = package
             .manifest_path
             .parent()
@@ -1133,7 +1138,7 @@ pub(super) fn resolve_external_dependencies(
         .iter()
         .map(String::as_str)
         .collect();
-    let mut seeds: Vec<NodeKey> = roots
+    let mut seeds: Vec<NodeKey> = filter_roots
         .iter()
         .map(|root| NodeKey {
             package_id: root.id.clone(),

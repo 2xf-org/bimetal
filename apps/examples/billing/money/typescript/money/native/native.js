@@ -48,11 +48,11 @@ function __wbg_get_imports() {
             const ret = arg0.call(arg1, arg2);
             return ret;
         }, arguments); },
-        __wbg_decodeWire_bf150586d914fde9: function(arg0, arg1) {
+        __wbg_decodeWire_38520eab72da3ec7: function(arg0, arg1) {
             const ret = decodeWire(arg0 >>> 0, arg1 >>> 0);
             return ret;
         },
-        __wbg_new_059640bd491f9fee: function(arg0, arg1) {
+        __wbg_new_5918d6d6e0b6b40b: function(arg0, arg1) {
             const ret = new TypeError(getStringFromWasm0(arg0, arg1));
             return ret;
         },

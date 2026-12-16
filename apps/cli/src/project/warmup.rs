@@ -27,6 +27,9 @@ use super::unify::{self, PackageKey, TargetFeatures, UnifiedDependency};
 /// Options controlling `bimetal warmup`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WarmupOptions {
+    /// Specific Cargo workspace package names to narrow warmup to (from
+    /// `-p`/`--package`) without requiring `bimetal.toml`.
+    pub(crate) packages: Vec<String>,
     /// Specific build targets to warm (`python`, `wasm`, `node`, `discovery`).
     /// When empty, Bimetal infers targets from the resolved applications or
     /// `[workspace.metadata.bimetal]`.
@@ -38,7 +41,11 @@ pub(crate) struct WarmupOptions {
 /// Target scope resolved for one warmup compilation.
 struct WarmupScope<'meta> {
     kind: CompileKind,
-    roots: Vec<&'meta CargoPackage>,
+    /// Workspace packages whose Cargo graph resolves unified features.
+    unify_roots: Vec<&'meta CargoPackage>,
+    /// Subset of workspace packages whose reachable third-party crates are
+    /// warmed.
+    filter_roots: Vec<&'meta CargoPackage>,
 }
 
 /// Pre-compile third-party dependencies for the workspace or selected
@@ -73,7 +80,13 @@ pub(crate) fn warmup(
     };
 
     let index = MetadataIndex::new(session.metadata());
-    let scopes = select_warmup_scopes(&index, &workspace_settings, &projects, &options.only)?;
+    let scopes = select_warmup_scopes(
+        &index,
+        &workspace_settings,
+        &projects,
+        &options.packages,
+        &options.only,
+    )?;
     if scopes.is_empty() {
         bail!("no build targets selected to warm up");
     }
@@ -84,7 +97,7 @@ pub(crate) fn warmup(
         let mut seen = BTreeSet::new();
         let mut list = Vec::new();
         for scope in &scopes {
-            for package in &scope.roots {
+            for package in &scope.unify_roots {
                 if seen.insert(package.id.as_str()) {
                     list.push(*package);
                 }
@@ -107,7 +120,8 @@ pub(crate) fn warmup(
                     let bimetal_id = bimetal_id.as_str();
                     let host = host.as_str();
                     let kind = warmup_scope.kind;
-                    let roots = &warmup_scope.roots;
+                    let unify_roots = &warmup_scope.unify_roots;
+                    let filter_roots = &warmup_scope.filter_roots;
                     scope.spawn(move || {
                         let features = unify::resolve_external_dependencies(
                             index,
@@ -116,7 +130,8 @@ pub(crate) fn warmup(
                             bimetal_dependency,
                             bimetal_id,
                             host,
-                            roots,
+                            unify_roots,
+                            filter_roots,
                             kind,
                             resolution,
                         )?;
@@ -220,11 +235,13 @@ pub(crate) fn warmup(
     })
 }
 
-/// Determine which [`CompileKind`]s and root workspace packages to warm up.
+/// Determine which [`CompileKind`]s, feature-unification roots, and narrowed
+/// filter roots to warm up.
 fn select_warmup_scopes<'meta>(
     index: &MetadataIndex<'meta>,
     workspace_settings: &WorkspaceSettings,
     projects: &[Project],
+    packages: &[String],
     only: &[CompileKind],
 ) -> Result<Vec<WarmupScope<'meta>>> {
     let members_by_name: HashMap<&str, &'meta CargoPackage> = index
@@ -236,23 +253,143 @@ fn select_warmup_scopes<'meta>(
         .collect();
 
     if workspace_settings.features == WorkspaceFeatures::Workspace {
-        let native_roots = resolve_named_members(
+        let native_unify = resolve_named_members(
             &members_by_name,
             &workspace_settings.applications,
             &index.metadata.workspace_root,
         )?;
-        let wasm_roots = resolve_named_members(
+        let wasm_unify = resolve_named_members(
             &members_by_name,
             &workspace_settings.wasm,
             &index.metadata.workspace_root,
         )?;
+
+        let apps_set: BTreeSet<&str> = workspace_settings
+            .applications
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let wasm_set: BTreeSet<&str> = workspace_settings.wasm.iter().map(String::as_str).collect();
+        let root_manifest = index.metadata.workspace_root.join("Cargo.toml");
+
+        if !packages.is_empty() {
+            let selected =
+                resolve_cli_packages(&members_by_name, packages, &index.metadata.workspace_root)?;
+            for package in &selected {
+                if !apps_set.contains(package.name.as_str()) {
+                    bail!(
+                        "package `{}` is not listed in `[workspace.metadata.bimetal].applications` of {}",
+                        package.name,
+                        root_manifest.display()
+                    );
+                }
+            }
+            let selected_wasm: Vec<&'meta CargoPackage> = selected
+                .iter()
+                .copied()
+                .filter(|package| wasm_set.contains(package.name.as_str()))
+                .collect();
+            let kinds = if !only.is_empty() {
+                dedup_kinds(only)
+            } else {
+                let mut inferred = vec![CompileKind::Python];
+                if !selected_wasm.is_empty() {
+                    inferred.push(CompileKind::Wasm);
+                }
+                inferred
+            };
+            let mut scopes = Vec::with_capacity(kinds.len());
+            for kind in kinds {
+                let (unify_roots, filter_roots) = match kind {
+                    CompileKind::Wasm => {
+                        if wasm_unify.is_empty() {
+                            bail!(
+                                "`bimetal warmup --only wasm` requires `[workspace.metadata.bimetal].wasm` to list at least one package"
+                            );
+                        }
+                        if selected_wasm.is_empty() {
+                            bail!(
+                                "none of the selected `--package` crates are listed in `[workspace.metadata.bimetal].wasm`"
+                            );
+                        }
+                        (wasm_unify.clone(), selected_wasm.clone())
+                    }
+                    CompileKind::Discovery | CompileKind::Python | CompileKind::Native => {
+                        (native_unify.clone(), selected.clone())
+                    }
+                };
+                scopes.push(WarmupScope {
+                    kind,
+                    unify_roots,
+                    filter_roots,
+                });
+            }
+            return Ok(scopes);
+        }
+
+        if !projects.is_empty() {
+            let kinds = if !only.is_empty() {
+                dedup_kinds(only)
+            } else {
+                inferred_project_kinds(projects)
+            };
+            let mut scopes = Vec::new();
+            for kind in kinds {
+                let filter_roots = project_packages_for_kind(index, projects, kind);
+                if filter_roots.is_empty() {
+                    if !only.is_empty() {
+                        bail!(
+                            "no selected application enables the {} target",
+                            kind.label()
+                        );
+                    }
+                    continue;
+                }
+                let unify_roots = match kind {
+                    CompileKind::Wasm => {
+                        if wasm_unify.is_empty() {
+                            bail!(
+                                "`bimetal warmup --only wasm` requires `[workspace.metadata.bimetal].wasm` to list at least one package"
+                            );
+                        }
+                        for package in &filter_roots {
+                            if !wasm_set.contains(package.name.as_str()) {
+                                bail!(
+                                    "package `{}` is not listed in `[workspace.metadata.bimetal].wasm` of {}",
+                                    package.name,
+                                    root_manifest.display()
+                                );
+                            }
+                        }
+                        wasm_unify.clone()
+                    }
+                    CompileKind::Discovery | CompileKind::Python | CompileKind::Native => {
+                        for package in &filter_roots {
+                            if !apps_set.contains(package.name.as_str()) {
+                                bail!(
+                                    "package `{}` is not listed in `[workspace.metadata.bimetal].applications` of {}",
+                                    package.name,
+                                    root_manifest.display()
+                                );
+                            }
+                        }
+                        native_unify.clone()
+                    }
+                };
+                scopes.push(WarmupScope {
+                    kind,
+                    unify_roots,
+                    filter_roots,
+                });
+            }
+            return Ok(scopes);
+        }
+
         let kinds: Vec<CompileKind> = if !only.is_empty() {
             dedup_kinds(only)
-        } else if !projects.is_empty() {
-            inferred_project_kinds(projects)
         } else {
             let mut inferred = vec![CompileKind::Python];
-            if !wasm_roots.is_empty() {
+            if !wasm_unify.is_empty() {
                 inferred.push(CompileKind::Wasm);
             }
             inferred
@@ -261,25 +398,48 @@ fn select_warmup_scopes<'meta>(
         for kind in kinds {
             let roots = match kind {
                 CompileKind::Wasm => {
-                    if wasm_roots.is_empty() {
+                    if wasm_unify.is_empty() {
                         bail!(
                             "`bimetal warmup --only wasm` requires `[workspace.metadata.bimetal].wasm` to list at least one package"
                         );
                     }
-                    wasm_roots.clone()
+                    wasm_unify.clone()
                 }
                 CompileKind::Discovery | CompileKind::Python | CompileKind::Native => {
-                    native_roots.clone()
+                    native_unify.clone()
                 }
             };
-            scopes.push(WarmupScope { kind, roots });
+            scopes.push(WarmupScope {
+                kind,
+                unify_roots: roots.clone(),
+                filter_roots: roots,
+            });
         }
+        return Ok(scopes);
+    }
+
+    if !packages.is_empty() {
+        let selected =
+            resolve_cli_packages(&members_by_name, packages, &index.metadata.workspace_root)?;
+        let kinds = if !only.is_empty() {
+            dedup_kinds(only)
+        } else {
+            vec![CompileKind::Python]
+        };
+        let scopes = kinds
+            .into_iter()
+            .map(|kind| WarmupScope {
+                kind,
+                unify_roots: selected.clone(),
+                filter_roots: selected.clone(),
+            })
+            .collect();
         return Ok(scopes);
     }
 
     if projects.is_empty() {
         bail!(
-            "cannot determine packages to warm up: pass `--config` or `--workspace`, or configure `[workspace.metadata.bimetal]` with `features = \"workspace\"`"
+            "cannot determine packages to warm up: pass `--config`, `--workspace`, or `--package`, or configure `[workspace.metadata.bimetal]` with `features = \"workspace\"`"
         );
     }
 
@@ -290,24 +450,8 @@ fn select_warmup_scopes<'meta>(
     };
     let mut scopes = Vec::new();
     for kind in kinds {
-        let mut by_id: BTreeMap<&str, &'meta CargoPackage> = BTreeMap::new();
-        for project in projects {
-            let matches_kind = match kind {
-                CompileKind::Discovery => true,
-                CompileKind::Python => project.python.is_some(),
-                CompileKind::Wasm => project.builds_wasm(),
-                CompileKind::Native => project.native_kinds().contains(&CompileKind::Native),
-            };
-            if !matches_kind {
-                continue;
-            }
-            for linked in &project.linked_packages {
-                if let Some(package) = index.package_by_id(&linked.id) {
-                    by_id.insert(package.id.as_str(), package);
-                }
-            }
-        }
-        if by_id.is_empty() {
+        let roots = project_packages_for_kind(index, projects, kind);
+        if roots.is_empty() {
             if !only.is_empty() {
                 bail!(
                     "no selected application enables the {} target",
@@ -318,10 +462,63 @@ fn select_warmup_scopes<'meta>(
         }
         scopes.push(WarmupScope {
             kind,
-            roots: by_id.into_values().collect(),
+            unify_roots: roots.clone(),
+            filter_roots: roots,
         });
     }
     Ok(scopes)
+}
+
+/// Collect the linked workspace Cargo packages of every project in `projects`
+/// that enables `kind`.
+fn project_packages_for_kind<'meta>(
+    index: &MetadataIndex<'meta>,
+    projects: &[Project],
+    kind: CompileKind,
+) -> Vec<&'meta CargoPackage> {
+    let mut by_id: BTreeMap<&str, &'meta CargoPackage> = BTreeMap::new();
+    for project in projects {
+        let matches_kind = match kind {
+            CompileKind::Discovery => true,
+            CompileKind::Python => project.python.is_some(),
+            CompileKind::Wasm => project.builds_wasm(),
+            CompileKind::Native => project.native_kinds().contains(&CompileKind::Native),
+        };
+        if !matches_kind {
+            continue;
+        }
+        for linked in &project.linked_packages {
+            if let Some(package) = index.package_by_id(&linked.id) {
+                by_id.insert(package.id.as_str(), package);
+            }
+        }
+    }
+    by_id.into_values().collect()
+}
+
+/// Resolve workspace member names passed to `--package`.
+fn resolve_cli_packages<'meta>(
+    members_by_name: &HashMap<&str, &'meta CargoPackage>,
+    names: &[String],
+    workspace_root: &Path,
+) -> Result<Vec<&'meta CargoPackage>> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::with_capacity(names.len());
+    for name in names {
+        let package = members_by_name
+            .get(name.as_str())
+            .copied()
+            .with_context(|| {
+                format!(
+                    "`--package {name}` is not a member of the Cargo workspace at {}",
+                    workspace_root.join("Cargo.toml").display()
+                )
+            })?;
+        if seen.insert(package.id.as_str()) {
+            resolved.push(package);
+        }
+    }
+    Ok(resolved)
 }
 
 /// Resolve workspace member names from `[workspace.metadata.bimetal]`.
