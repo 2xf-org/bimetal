@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::fmt::{self, Display, Write as _};
 use std::ptr;
 
-use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Unexpected, Visitor};
+use serde::de::{self, DeserializeOwned, DeserializeSeed, Unexpected, Visitor};
 use serde::ser::{self, Serialize};
 
 /// Maximum container nesting depth before stopping, matching `js_wire.js`.
@@ -66,10 +66,12 @@ const IN_LONE_SURROGATE: u8 = 21;
 const IN_THROWN: u8 = 22;
 const IN_OBJ_MIXED: u8 = 23;
 const IN_ARRAY_BUFFER: u8 = 24;
+// Internal tag used only by `BYTE_U8_TOKENS` to feed `Uint8Array` bytes into `WireDeserializer`.
+const IN_RAW_U8: u8 = 0xff;
 
-/// Error returned when serializing to or deserializing from the JS wire format.
+/// Underlying failure stored inside [`WireError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WireError {
+pub(crate) enum WireErrorKind {
     /// Serialization or deserialization error message.
     Message(String),
     /// A JavaScript property getter threw while encoding; the id indexes into
@@ -77,32 +79,109 @@ pub(crate) enum WireError {
     Thrown(u32),
 }
 
+/// Error returned when serializing to or deserializing from the JS wire format.
+///
+/// Boxed so `Result<(), WireError>` fits in one pointer register on Wasm and
+/// native hosts instead of spilling a `String` at every `?` in Serde impls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WireError(Box<WireErrorKind>);
+
 impl WireError {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn message(text: impl Into<String>) -> Self {
-        Self::Message(text.into())
+        Self::from_string(text.into())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_string(text: String) -> Self {
+        Self(Box::new(WireErrorKind::Message(text)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn thrown(id: u32) -> Self {
+        Self(Box::new(WireErrorKind::Thrown(id)))
+    }
+
+    pub(crate) fn into_kind(self) -> WireErrorKind {
+        *self.0
     }
 }
 
 impl Display for WireError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Message(text) => formatter.write_str(text),
-            Self::Thrown(_) => formatter.write_str("a JavaScript getter threw"),
+        match &*self.0 {
+            WireErrorKind::Message(text) => formatter.write_str(text),
+            WireErrorKind::Thrown(_) => formatter.write_str("a JavaScript getter threw"),
         }
     }
 }
 
 impl std::error::Error for WireError {}
 
+#[cold]
+#[inline(never)]
+fn custom_wire_error(message: &dyn Display) -> WireError {
+    WireError::from_string(message.to_string())
+}
+
 impl ser::Error for WireError {
+    #[cold]
     fn custom<T: Display>(message: T) -> Self {
-        Self::Message(message.to_string())
+        custom_wire_error(&message)
     }
 }
 
 impl de::Error for WireError {
+    #[cold]
     fn custom<T: Display>(message: T) -> Self {
-        Self::Message(message.to_string())
+        custom_wire_error(&message)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_type(unexpected: Unexpected<'_>, expected: &dyn de::Expected) -> Self {
+        Self::from_string(format!("invalid type: {unexpected}, expected {expected}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_value(unexpected: Unexpected<'_>, expected: &dyn de::Expected) -> Self {
+        Self::from_string(format!("invalid value: {unexpected}, expected {expected}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_length(len: usize, expected: &dyn de::Expected) -> Self {
+        Self::from_string(format!("invalid length {len}, expected {expected}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unknown_variant(variant: &str, expected: &'static [&'static str]) -> Self {
+        let error: de::value::Error = de::Error::unknown_variant(variant, expected);
+        Self::from_string(error.to_string())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
+        let error: de::value::Error = de::Error::unknown_field(field, expected);
+        Self::from_string(error.to_string())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_field(field: &'static str) -> Self {
+        Self::from_string(format!("missing field `{field}`"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn duplicate_field(field: &'static str) -> Self {
+        Self::from_string(format!("duplicate field `{field}`"))
     }
 }
 
@@ -120,6 +199,7 @@ struct OutBuffers {
 }
 
 impl OutBuffers {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn new() -> Self {
         Self {
             main: Vec::with_capacity(256),
@@ -129,6 +209,7 @@ impl OutBuffers {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn reset(&mut self) {
         self.main.clear();
         // Reserve 8-byte header: [u32 shapes_offset][u32 strings_offset].
@@ -138,6 +219,7 @@ impl OutBuffers {
         self.shapes.clear();
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn maybe_shrink(&mut self) {
         if self.main.capacity() > MAX_RETAINED_CAPACITY {
             self.main.clear();
@@ -168,6 +250,33 @@ impl OutBuffers {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_tag(&mut self, tag: u8) {
+        self.main.push(tag);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_tag_bytes4(&mut self, tag: u8, bytes: [u8; 4]) {
+        self.main.reserve(5);
+        self.main.push(tag);
+        self.main.extend_from_slice(&bytes);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_tag_bytes8(&mut self, tag: u8, bytes: [u8; 8]) {
+        self.main.reserve(9);
+        self.main.push(tag);
+        self.main.extend_from_slice(&bytes);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_tag_bytes16(&mut self, tag: u8, bytes: [u8; 16]) {
+        self.main.reserve(17);
+        self.main.push(tag);
+        self.main.extend_from_slice(&bytes);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn write_str_value(&mut self, text: &str) -> Result<(), WireError> {
         let utf16_len = if text.is_ascii() {
             text.len()
@@ -177,6 +286,90 @@ impl OutBuffers {
         self.strings.extend_from_slice(text.as_bytes());
         self.main.push(OUT_STR);
         self.write_varint(utf16_len)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_char_value(&mut self, value: char) -> Result<(), WireError> {
+        let mut encoded = [0_u8; 4];
+        self.write_str_value(value.encode_utf8(&mut encoded))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_display_value(&mut self, value: &dyn Display) -> Result<(), WireError> {
+        let start = self.strings.len();
+        write!(StringPoolWriter(&mut self.strings), "{value}")
+            .map_err(|error| WireError::message(error.to_string()))?;
+        let slice = &self.strings[start..];
+        let utf16_len = if slice.is_ascii() {
+            slice.len()
+        } else {
+            let text = std::str::from_utf8(slice).expect("fmt::Write always writes valid UTF-8");
+            text.encode_utf16().count()
+        };
+        self.main.push(OUT_STR);
+        self.write_varint(utf16_len)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_bytes_value(&mut self, value: &[u8]) -> Result<(), WireError> {
+        self.main.push(OUT_BYTES);
+        self.write_varint(value.len())?;
+        self.main.extend_from_slice(value);
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn push_key(&mut self, key: &'static str) {
+        self.key_stack.push(key);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_struct(&mut self) -> (usize, usize) {
+        self.main.push(OUT_STRUCT);
+        let patch_pos = self.main.len();
+        self.main.extend_from_slice(&[0_u8, 0_u8]);
+        let keys_start = self.key_stack.len();
+        (patch_pos, keys_start)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn end_struct(&mut self, patch_pos: usize, keys_start: usize) -> Result<(), WireError> {
+        let shape_id = self.intern_shape(keys_start)?;
+        self.main[patch_pos..patch_pos + 2].copy_from_slice(&shape_id.to_le_bytes());
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_variant_wrapper(&mut self, variant: &'static str) -> Result<(), WireError> {
+        let keys_start = self.key_stack.len();
+        self.key_stack.push(variant);
+        let shape_id = self.intern_shape(keys_start)?;
+        self.main.push(OUT_STRUCT);
+        self.main.extend_from_slice(&shape_id.to_le_bytes());
+        Ok(())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_container(
+        &mut self,
+        len: Option<usize>,
+        sized_tag: u8,
+        stream_tag: u8,
+    ) -> Result<bool, WireError> {
+        if let Some(len) = len {
+            self.main.push(sized_tag);
+            self.write_varint(len)?;
+            Ok(true)
+        } else {
+            self.main.push(stream_tag);
+            Ok(false)
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_fixed_array(&mut self, len: usize) -> Result<(), WireError> {
+        self.main.push(OUT_ARRAY);
+        self.write_varint(len)
     }
 
     fn intern_shape(&mut self, keys_start: usize) -> Result<u16, WireError> {
@@ -200,6 +393,7 @@ impl OutBuffers {
         Ok(id)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn finish(&mut self) -> Result<&[u8], WireError> {
         let shapes_offset = u32::try_from(self.main.len())
             .map_err(|_| WireError::message("serialized payload exceeds 4 GiB"))?;
@@ -246,25 +440,36 @@ where
     T: Serialize + ?Sized,
     E: From<WireError>,
 {
+    with_out_buffers(&mut |buf| value.serialize(WireSerializer { buf }), consume)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn with_out_buffers<R, E>(
+    serialize: &mut dyn FnMut(&mut OutBuffers) -> Result<(), WireError>,
+    consume: impl FnOnce(&[u8]) -> Result<R, E>,
+) -> Result<R, E>
+where
+    E: From<WireError>,
+{
     OUT_BUFFERS.with(|cell| {
-        if let Ok(mut buffers) = cell.try_borrow_mut() {
-            buffers.reset();
-            let result = match value.serialize(WireSerializer { buf: &mut buffers }) {
-                Ok(()) => match buffers.finish() {
-                    Ok(bytes) => consume(bytes),
-                    Err(error) => Err(E::from(error)),
-                },
+        let mut fallback = None;
+        let mut pooled = cell.try_borrow_mut().ok();
+        let buffers = match pooled.as_deref_mut() {
+            Some(buffers) => buffers,
+            None => fallback.insert(OutBuffers::new()),
+        };
+        buffers.reset();
+        let result = match serialize(buffers) {
+            Ok(()) => match buffers.finish() {
+                Ok(bytes) => consume(bytes),
                 Err(error) => Err(E::from(error)),
-            };
+            },
+            Err(error) => Err(E::from(error)),
+        };
+        if let Some(buffers) = pooled.as_deref_mut() {
             buffers.maybe_shrink();
-            result
-        } else {
-            let mut buffers = OutBuffers::new();
-            buffers.reset();
-            value.serialize(WireSerializer { buf: &mut buffers })?;
-            let bytes = buffers.finish()?;
-            consume(bytes)
         }
+        result
     })
 }
 
@@ -295,7 +500,7 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
     type SerializeStructVariant = WireStructVariantSerializer<'a>;
 
     fn serialize_bool(self, value: bool) -> Result<(), WireError> {
-        self.buf.main.push(if value { OUT_TRUE } else { OUT_FALSE });
+        self.buf.write_tag(if value { OUT_TRUE } else { OUT_FALSE });
         Ok(())
     }
 
@@ -308,20 +513,17 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
     }
 
     fn serialize_i32(self, value: i32) -> Result<(), WireError> {
-        self.buf.main.push(OUT_I32);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes4(OUT_I32, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_i64(self, value: i64) -> Result<(), WireError> {
-        self.buf.main.push(OUT_I64);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes8(OUT_I64, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_i128(self, value: i128) -> Result<(), WireError> {
-        self.buf.main.push(OUT_I128);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes16(OUT_I128, value.to_le_bytes());
         Ok(())
     }
 
@@ -334,38 +536,32 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
     }
 
     fn serialize_u32(self, value: u32) -> Result<(), WireError> {
-        self.buf.main.push(OUT_U32);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes4(OUT_U32, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_u64(self, value: u64) -> Result<(), WireError> {
-        self.buf.main.push(OUT_U64);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes8(OUT_U64, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_u128(self, value: u128) -> Result<(), WireError> {
-        self.buf.main.push(OUT_U128);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes16(OUT_U128, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_f32(self, value: f32) -> Result<(), WireError> {
-        self.buf.main.push(OUT_F32);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes4(OUT_F32, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_f64(self, value: f64) -> Result<(), WireError> {
-        self.buf.main.push(OUT_F64);
-        self.buf.main.extend_from_slice(&value.to_le_bytes());
+        self.buf.write_tag_bytes8(OUT_F64, value.to_le_bytes());
         Ok(())
     }
 
     fn serialize_char(self, value: char) -> Result<(), WireError> {
-        let mut encoded = [0_u8; 4];
-        self.serialize_str(value.encode_utf8(&mut encoded))
+        self.buf.write_char_value(value)
     }
 
     fn serialize_str(self, value: &str) -> Result<(), WireError> {
@@ -373,30 +569,15 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
     }
 
     fn collect_str<T: ?Sized + Display>(self, value: &T) -> Result<(), WireError> {
-        let start = self.buf.strings.len();
-        write!(StringPoolWriter(&mut self.buf.strings), "{value}")
-            .map_err(|error| WireError::Message(error.to_string()))?;
-        let slice = &self.buf.strings[start..];
-        let utf16_len = if slice.is_ascii() {
-            slice.len()
-        } else {
-            // SAFETY: `fmt::Write::write_str` only appends valid UTF-8 `&str` slices.
-            let text = std::str::from_utf8(slice).expect("fmt::Write always writes valid UTF-8");
-            text.encode_utf16().count()
-        };
-        self.buf.main.push(OUT_STR);
-        self.buf.write_varint(utf16_len)
+        self.buf.write_display_value(&value)
     }
 
     fn serialize_bytes(self, value: &[u8]) -> Result<(), WireError> {
-        self.buf.main.push(OUT_BYTES);
-        self.buf.write_varint(value.len())?;
-        self.buf.main.extend_from_slice(value);
-        Ok(())
+        self.buf.write_bytes_value(value)
     }
 
     fn serialize_none(self) -> Result<(), WireError> {
-        self.buf.main.push(OUT_NULL);
+        self.buf.write_tag(OUT_NULL);
         Ok(())
     }
 
@@ -405,12 +586,12 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
     }
 
     fn serialize_unit(self) -> Result<(), WireError> {
-        self.buf.main.push(OUT_NULL);
+        self.buf.write_tag(OUT_NULL);
         Ok(())
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<(), WireError> {
-        self.buf.main.push(OUT_NULL);
+        self.buf.write_tag(OUT_NULL);
         Ok(())
     }
 
@@ -438,22 +619,12 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
         variant: &'static str,
         value: &T,
     ) -> Result<(), WireError> {
-        let keys_start = self.buf.key_stack.len();
-        self.buf.key_stack.push(variant);
-        let shape_id = self.buf.intern_shape(keys_start)?;
-        self.buf.main.push(OUT_STRUCT);
-        self.buf.main.extend_from_slice(&shape_id.to_le_bytes());
+        self.buf.begin_variant_wrapper(variant)?;
         value.serialize(self)
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, WireError> {
-        let known = len.is_some();
-        if let Some(len) = len {
-            self.buf.main.push(OUT_ARRAY);
-            self.buf.write_varint(len)?;
-        } else {
-            self.buf.main.push(OUT_ARRAY_STREAM);
-        }
+        let known = self.buf.begin_container(len, OUT_ARRAY, OUT_ARRAY_STREAM)?;
         Ok(WireSeqSerializer {
             buf: self.buf,
             known,
@@ -461,8 +632,7 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, WireError> {
-        self.buf.main.push(OUT_ARRAY);
-        self.buf.write_varint(len)?;
+        self.buf.begin_fixed_array(len)?;
         Ok(WireFixedSeqSerializer { buf: self.buf })
     }
 
@@ -481,24 +651,13 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, WireError> {
-        let keys_start = self.buf.key_stack.len();
-        self.buf.key_stack.push(variant);
-        let shape_id = self.buf.intern_shape(keys_start)?;
-        self.buf.main.push(OUT_STRUCT);
-        self.buf.main.extend_from_slice(&shape_id.to_le_bytes());
-        self.buf.main.push(OUT_ARRAY);
-        self.buf.write_varint(len)?;
+        self.buf.begin_variant_wrapper(variant)?;
+        self.buf.begin_fixed_array(len)?;
         Ok(WireTupleVariantSerializer { buf: self.buf })
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, WireError> {
-        let known = len.is_some();
-        if let Some(len) = len {
-            self.buf.main.push(OUT_MAP);
-            self.buf.write_varint(len)?;
-        } else {
-            self.buf.main.push(OUT_MAP_STREAM);
-        }
+        let known = self.buf.begin_container(len, OUT_MAP, OUT_MAP_STREAM)?;
         Ok(WireMapSerializer {
             buf: self.buf,
             known,
@@ -510,10 +669,7 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
         _name: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStruct, WireError> {
-        self.buf.main.push(OUT_STRUCT);
-        let patch_pos = self.buf.main.len();
-        self.buf.main.extend_from_slice(&[0_u8, 0_u8]);
-        let keys_start = self.buf.key_stack.len();
+        let (patch_pos, keys_start) = self.buf.begin_struct();
         Ok(WireStructSerializer {
             buf: self.buf,
             patch_pos,
@@ -528,17 +684,8 @@ impl<'a> ser::Serializer for WireSerializer<'a> {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant, WireError> {
-        let outer_keys_start = self.buf.key_stack.len();
-        self.buf.key_stack.push(variant);
-        let outer_shape_id = self.buf.intern_shape(outer_keys_start)?;
-        self.buf.main.push(OUT_STRUCT);
-        self.buf
-            .main
-            .extend_from_slice(&outer_shape_id.to_le_bytes());
-        self.buf.main.push(OUT_STRUCT);
-        let patch_pos = self.buf.main.len();
-        self.buf.main.extend_from_slice(&[0_u8, 0_u8]);
-        let keys_start = self.buf.key_stack.len();
+        self.buf.begin_variant_wrapper(variant)?;
+        let (patch_pos, keys_start) = self.buf.begin_struct();
         Ok(WireStructVariantSerializer {
             buf: self.buf,
             patch_pos,
@@ -558,14 +705,14 @@ impl ser::SerializeSeq for WireSeqSerializer<'_> {
 
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), WireError> {
         if !self.known {
-            self.buf.main.push(1);
+            self.buf.write_tag(1);
         }
         value.serialize(WireSerializer { buf: self.buf })
     }
 
     fn end(self) -> Result<(), WireError> {
         if !self.known {
-            self.buf.main.push(0);
+            self.buf.write_tag(0);
         }
         Ok(())
     }
@@ -629,7 +776,7 @@ impl ser::SerializeMap for WireMapSerializer<'_> {
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), WireError> {
         if !self.known {
-            self.buf.main.push(1);
+            self.buf.write_tag(1);
         }
         key.serialize(WireSerializer { buf: self.buf })
     }
@@ -640,7 +787,7 @@ impl ser::SerializeMap for WireMapSerializer<'_> {
 
     fn end(self) -> Result<(), WireError> {
         if !self.known {
-            self.buf.main.push(0);
+            self.buf.write_tag(0);
         }
         Ok(())
     }
@@ -661,14 +808,12 @@ impl ser::SerializeStruct for WireStructSerializer<'_> {
         key: &'static str,
         value: &T,
     ) -> Result<(), WireError> {
-        self.buf.key_stack.push(key);
+        self.buf.push_key(key);
         value.serialize(WireSerializer { buf: self.buf })
     }
 
     fn end(self) -> Result<(), WireError> {
-        let shape_id = self.buf.intern_shape(self.keys_start)?;
-        self.buf.main[self.patch_pos..self.patch_pos + 2].copy_from_slice(&shape_id.to_le_bytes());
-        Ok(())
+        self.buf.end_struct(self.patch_pos, self.keys_start)
     }
 }
 
@@ -687,14 +832,12 @@ impl ser::SerializeStructVariant for WireStructVariantSerializer<'_> {
         key: &'static str,
         value: &T,
     ) -> Result<(), WireError> {
-        self.buf.key_stack.push(key);
+        self.buf.push_key(key);
         value.serialize(WireSerializer { buf: self.buf })
     }
 
     fn end(self) -> Result<(), WireError> {
-        let shape_id = self.buf.intern_shape(self.keys_start)?;
-        self.buf.main[self.patch_pos..self.patch_pos + 2].copy_from_slice(&shape_id.to_le_bytes());
-        Ok(())
+        self.buf.end_struct(self.patch_pos, self.keys_start)
     }
 }
 
@@ -881,13 +1024,18 @@ pub(crate) fn from_str_value<T: DeserializeOwned>(text: &str) -> Result<T, WireE
     from_bytes(&out)
 }
 
+/// Deserialize a Rust value from an existing [`WireReader`].
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn from_reader<T: DeserializeOwned>(
+    reader: &mut WireReader<'_>,
+) -> Result<T, WireError> {
+    T::deserialize(WireDeserializer { reader, depth: 0 })
+}
+
 /// Deserialize a Rust value from bytes produced by `js_wire.js`'s `encode`.
+#[cfg(any(test, feature = "node"))]
 pub(crate) fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
-    let mut reader = WireReader {
-        bytes,
-        pos: 0,
-        shapes: Vec::new(),
-    };
+    let mut reader = WireReader::new(bytes);
     T::deserialize(WireDeserializer {
         reader: &mut reader,
         depth: 0,
@@ -895,66 +1043,71 @@ pub(crate) fn from_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireErr
 }
 
 /// Cursor and interned object shapes for inbound wire deserialization.
-struct WireReader<'de> {
+pub(crate) struct WireReader<'de> {
     bytes: &'de [u8],
     pos: usize,
     shapes: Vec<Vec<&'de str>>,
 }
 
 impl<'de> WireReader<'de> {
-    #[inline]
+    pub(crate) fn new(bytes: &'de [u8]) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            shapes: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_u8(&mut self) -> Result<u8, WireError> {
-        let byte = *self
-            .bytes
-            .get(self.pos)
-            .ok_or_else(|| WireError::message("unexpected end of wire payload"))?;
+        let byte = *self.bytes.get(self.pos).ok_or_else(unexpected_eof)?;
         self.pos += 1;
         Ok(byte)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
         let end = self
             .pos
             .checked_add(N)
             .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| WireError::message("unexpected end of wire payload"))?;
+            .ok_or_else(unexpected_eof)?;
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(slice.try_into().expect("slice length equals N"))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_u16(&mut self) -> Result<u16, WireError> {
         Ok(u16::from_le_bytes(self.read_exact::<2>()?))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_i32(&mut self) -> Result<i32, WireError> {
         Ok(i32::from_le_bytes(self.read_exact::<4>()?))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_i64(&mut self) -> Result<i64, WireError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>()?))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_u64(&mut self) -> Result<u64, WireError> {
         Ok(u64::from_le_bytes(self.read_exact::<8>()?))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_f64(&mut self) -> Result<f64, WireError> {
         Ok(f64::from_le_bytes(self.read_exact::<8>()?))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_varint(&mut self) -> Result<usize, WireError> {
         let first = self.read_u8()?;
         if first < 0x80 {
@@ -980,19 +1133,19 @@ impl<'de> WireReader<'de> {
         u32::try_from(id).map_err(|_| WireError::message("thrown exception id overflow"))
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_slice(&mut self, len: usize) -> Result<&'de [u8], WireError> {
         let end = self
             .pos
             .checked_add(len)
             .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| WireError::message("unexpected end of wire payload"))?;
+            .ok_or_else(unexpected_eof)?;
         let slice = &self.bytes[self.pos..end];
         self.pos = end;
         Ok(slice)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn read_str(&mut self) -> Result<&'de str, WireError> {
         let len = self.read_varint()?;
         let slice = self.read_slice(len)?;
@@ -1054,6 +1207,10 @@ impl<'de> WireReader<'de> {
         match tag {
             IN_NULL | IN_UNDEFINED | IN_FALSE | IN_TRUE | IN_LONE_SURROGATE | IN_CYCLE_ARRAY
             | IN_CYCLE_OBJ | IN_TOO_DEEP => Ok(()),
+            IN_RAW_U8 => {
+                let _ = self.read_u8()?;
+                Ok(())
+            }
             IN_I32 => {
                 let _ = self.read_exact::<4>()?;
                 Ok(())
@@ -1160,6 +1317,7 @@ impl<'de> WireReader<'de> {
             IN_NULL | IN_UNDEFINED => Unexpected::Unit,
             IN_FALSE => Unexpected::Bool(false),
             IN_TRUE => Unexpected::Bool(true),
+            IN_RAW_U8 => Unexpected::Unsigned(u64::from(self.read_u8()?)),
             IN_I32 => Unexpected::Float(f64::from(self.read_i32()?)),
             IN_F64 => Unexpected::Float(self.read_f64()?),
             IN_STR => {
@@ -1167,7 +1325,7 @@ impl<'de> WireReader<'de> {
                 Unexpected::Str(s)
             }
             IN_LONE_SURROGATE => Unexpected::Str("\u{FFFD}"),
-            IN_THROWN => return Err(WireError::Thrown(self.read_thrown_id()?)),
+            IN_THROWN => return Err(WireError::thrown(self.read_thrown_id()?)),
             IN_BYTES => {
                 let len = self.read_varint()?;
                 let _ = self.read_slice(len)?;
@@ -1206,7 +1364,7 @@ impl<'de> WireReader<'de> {
             }
             IN_STR => Ok(format!("\"{}\"", self.read_str()?)),
             IN_LONE_SURROGATE => Ok("\"\u{FFFD}\"".to_owned()),
-            IN_THROWN => Err(WireError::Thrown(self.read_thrown_id()?)),
+            IN_THROWN => Err(WireError::thrown(self.read_thrown_id()?)),
             IN_BYTES => {
                 let len = self.read_varint()?;
                 let _ = self.read_slice(len)?;
@@ -1352,12 +1510,7 @@ impl<'de> WireReader<'de> {
         if !*first {
             out.push(',');
         }
-        let Ok(quoted_key) = serde_json::to_string(key) else {
-            out.truncate(saved_len);
-            self.skip_tag(val_tag, depth)?;
-            return Ok(false);
-        };
-        out.push_str(&quoted_key);
+        push_json_escaped(out, key);
         out.push(':');
         if self.write_json_value(val_tag, depth, false, out)? {
             *first = false;
@@ -1417,10 +1570,7 @@ impl<'de> WireReader<'de> {
             }
             IN_STR => {
                 let text = self.read_str()?;
-                let Ok(quoted) = serde_json::to_string(text) else {
-                    return Ok(false);
-                };
-                out.push_str(&quoted);
+                push_json_escaped(out, text);
                 Ok(true)
             }
             IN_LONE_SURROGATE => {
@@ -1466,6 +1616,652 @@ impl<'de> WireReader<'de> {
             }
         }
     }
+
+    fn invalid_type(&mut self, tag: u8, depth: usize, expected: &dyn de::Expected) -> WireError {
+        match self.unexpected_from_tag(tag, depth, expected) {
+            Ok(error) | Err(error) => error,
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_bool_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<bool, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_FALSE => Ok(false),
+            IN_TRUE => Ok(true),
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_signed_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<i64, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_RAW_U8 => Ok(i64::from(self.read_u8()?)),
+            IN_I32 => Ok(i64::from(self.read_i32()?)),
+            IN_F64 => {
+                let value = self.read_f64()?;
+                if is_safe_integer(value) {
+                    Ok(value as i64)
+                } else {
+                    Err(de::Error::invalid_type(Unexpected::Float(value), expected))
+                }
+            }
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_unsigned_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<u64, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_RAW_U8 => Ok(u64::from(self.read_u8()?)),
+            IN_I32 => {
+                let value = self.read_i32()?;
+                if value >= 0 {
+                    Ok(value as u64)
+                } else {
+                    Err(de::Error::invalid_type(
+                        Unexpected::Float(f64::from(value)),
+                        expected,
+                    ))
+                }
+            }
+            IN_F64 => {
+                let value = self.read_f64()?;
+                if is_safe_integer(value) && value >= 0.0 {
+                    Ok(value as u64)
+                } else {
+                    Err(de::Error::invalid_type(Unexpected::Float(value), expected))
+                }
+            }
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_i64_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<i64, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_BIGINT_I64 => self.read_i64(),
+            IN_BIGINT_U64 => {
+                let _ = self.read_u64()?;
+                Err(WireError::message(
+                    "Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds",
+                ))
+            }
+            IN_BIGINT_WIDE => {
+                let _ = self.read_bigint_wide_u128()?;
+                Err(WireError::message(
+                    "Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds",
+                ))
+            }
+            IN_RAW_U8 => Ok(i64::from(self.read_u8()?)),
+            IN_I32 => Ok(i64::from(self.read_i32()?)),
+            IN_F64 => {
+                let value = self.read_f64()?;
+                if is_safe_integer(value) {
+                    Ok(value as i64)
+                } else {
+                    Err(de::Error::invalid_type(Unexpected::Float(value), expected))
+                }
+            }
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_u64_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<u64, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_BIGINT_U64 => self.read_u64(),
+            IN_BIGINT_I64 => {
+                let value = self.read_i64()?;
+                if value >= 0 {
+                    Ok(value as u64)
+                } else {
+                    Err(WireError::message(
+                        "Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds",
+                    ))
+                }
+            }
+            IN_BIGINT_WIDE => {
+                let _ = self.read_bigint_wide_u128()?;
+                Err(WireError::message(
+                    "Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds",
+                ))
+            }
+            IN_RAW_U8 => Ok(u64::from(self.read_u8()?)),
+            IN_I32 => {
+                let value = self.read_i32()?;
+                if value >= 0 {
+                    Ok(value as u64)
+                } else {
+                    Err(de::Error::invalid_type(
+                        Unexpected::Float(f64::from(value)),
+                        expected,
+                    ))
+                }
+            }
+            IN_F64 => {
+                let value = self.read_f64()?;
+                if is_safe_integer(value) && value >= 0.0 {
+                    Ok(value as u64)
+                } else {
+                    Err(de::Error::invalid_type(Unexpected::Float(value), expected))
+                }
+            }
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_i128_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<i128, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_RAW_U8 => Ok(i128::from(self.read_u8()?)),
+            IN_BIGINT_I64 => Ok(i128::from(self.read_i64()?)),
+            IN_BIGINT_U64 => Ok(i128::from(self.read_u64()?)),
+            IN_BIGINT_WIDE => {
+                let Some((negative, magnitude)) = self.read_bigint_wide_u128()? else {
+                    return Err(WireError::message(
+                        "Couldn't deserialize i128 from a BigInt outside i128::MIN..i128::MAX bounds",
+                    ));
+                };
+                let value = if negative {
+                    0_i128.checked_sub_unsigned(magnitude)
+                } else {
+                    i128::try_from(magnitude).ok()
+                };
+                value.ok_or_else(|| {
+                    WireError::message(
+                        "Couldn't deserialize i128 from a BigInt outside i128::MIN..i128::MAX bounds",
+                    )
+                })
+            }
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_u128_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<u128, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_RAW_U8 => Ok(u128::from(self.read_u8()?)),
+            IN_BIGINT_U64 => Ok(u128::from(self.read_u64()?)),
+            IN_BIGINT_I64 => {
+                let value = self.read_i64()?;
+                if value >= 0 {
+                    Ok(value as u128)
+                } else {
+                    Err(WireError::message(
+                        "Couldn't deserialize u128 from a BigInt outside u128::MIN..u128::MAX bounds",
+                    ))
+                }
+            }
+            IN_BIGINT_WIDE => match self.read_bigint_wide_u128()? {
+                Some((false, magnitude)) => Ok(magnitude),
+                _ => Err(WireError::message(
+                    "Couldn't deserialize u128 from a BigInt outside u128::MIN..u128::MAX bounds",
+                )),
+            },
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_f64_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<f64, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_RAW_U8 => Ok(f64::from(self.read_u8()?)),
+            IN_I32 => Ok(f64::from(self.read_i32()?)),
+            IN_F64 => self.read_f64(),
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_char_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<char, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_STR => {
+                let s = self.read_str()?;
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Ok(c),
+                    _ => Err(de::Error::invalid_type(Unexpected::Str(s), expected)),
+                }
+            }
+            IN_LONE_SURROGATE => Err(de::Error::invalid_type(
+                Unexpected::Str("\u{FFFD}"),
+                expected,
+            )),
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_str_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<&'de str, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_STR => self.read_str(),
+            IN_LONE_SURROGATE => Ok("\u{FFFD}"),
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_unit_value(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<(), WireError> {
+        let tag = self.read_u8()?;
+        if tag == IN_NULL || tag == IN_UNDEFINED {
+            Ok(())
+        } else {
+            Err(self.invalid_type(tag, depth, expected))
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn peek_is_null_or_undef(&mut self) -> Result<bool, WireError> {
+        let next = *self.bytes.get(self.pos).ok_or_else(unexpected_eof)?;
+        if next == IN_NULL || next == IN_UNDEFINED {
+            self.pos += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_bytes_or_seq(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<BytesOrSeq<'_, 'de>, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_BYTES | IN_ARRAY_BUFFER => {
+                let len = self.read_varint()?;
+                Ok(BytesOrSeq::Bytes(self.read_slice(len)?))
+            }
+            IN_ARRAY | IN_ITERABLE => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                Ok(BytesOrSeq::Seq(WireSeqAccess {
+                    reader: self,
+                    depth: next,
+                    kind: SeqKind::Stream { remaining },
+                }))
+            }
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_seq(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<WireSeqAccess<'_, 'de>, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_ARRAY | IN_ITERABLE => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                Ok(WireSeqAccess {
+                    reader: self,
+                    depth: next,
+                    kind: SeqKind::Stream { remaining },
+                })
+            }
+            IN_BYTES => {
+                let len = self.read_varint()?;
+                let bytes = self.read_slice(len)?;
+                Ok(WireSeqAccess {
+                    reader: self,
+                    depth,
+                    kind: SeqKind::Bytes { bytes, index: 0 },
+                })
+            }
+            IN_CYCLE_ARRAY | IN_TOO_DEEP => Err(depth_error()),
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+
+    fn begin_map_from_tag(
+        &mut self,
+        tag: u8,
+        depth: usize,
+        allow_iterable: bool,
+        expected: &dyn de::Expected,
+    ) -> Result<WireMapAccess<'_, 'de>, WireError> {
+        let (next, source) = match tag {
+            IN_OBJ_DEF => {
+                let next = next_depth(depth)?;
+                let (shape_id, count) = self.read_obj_def()?;
+                (
+                    next,
+                    MapSource::Shape {
+                        shape_id,
+                        index: 0,
+                        count,
+                    },
+                )
+            }
+            IN_OBJ_REF => {
+                let next = next_depth(depth)?;
+                let (shape_id, count) = self.read_obj_ref()?;
+                (
+                    next,
+                    MapSource::Shape {
+                        shape_id,
+                        index: 0,
+                        count,
+                    },
+                )
+            }
+            IN_OBJ_RAW => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                (next, MapSource::RawObject { remaining })
+            }
+            IN_OBJ_MIXED => {
+                let next = next_depth(depth)?;
+                let enum_remaining = self.read_varint()?;
+                let hidden_remaining = self.read_varint()?;
+                (
+                    next,
+                    MapSource::MixedObject {
+                        enum_remaining,
+                        hidden_remaining,
+                    },
+                )
+            }
+            IN_MAP_ENTRIES => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                (next, MapSource::MapEntries { remaining })
+            }
+            IN_ITERABLE if allow_iterable => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                (next, MapSource::IterablePairs { remaining })
+            }
+            IN_CYCLE_OBJ | IN_TOO_DEEP => return Err(depth_error()),
+            other => return Err(self.invalid_type(other, depth, expected)),
+        };
+        Ok(WireMapAccess {
+            reader: self,
+            depth: next,
+            source,
+        })
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_map(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<WireMapAccess<'_, 'de>, WireError> {
+        let tag = self.read_u8()?;
+        self.begin_map_from_tag(tag, depth, /* allow_iterable */ true, expected)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_struct(
+        &mut self,
+        depth: usize,
+        fields: &'static [&'static str],
+        expected: &dyn de::Expected,
+    ) -> Result<WireStructAccess<'_, 'de>, WireError> {
+        let tag = self.read_u8()?;
+        let (next, source) = match tag {
+            IN_OBJ_DEF => {
+                let next = next_depth(depth)?;
+                let (shape_id, count) = self.read_obj_def()?;
+                (
+                    next,
+                    StructSource::Shape {
+                        shape_id,
+                        index: 0,
+                        count,
+                    },
+                )
+            }
+            IN_OBJ_REF => {
+                let next = next_depth(depth)?;
+                let (shape_id, count) = self.read_obj_ref()?;
+                (
+                    next,
+                    StructSource::Shape {
+                        shape_id,
+                        index: 0,
+                        count,
+                    },
+                )
+            }
+            IN_OBJ_RAW => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                (next, StructSource::Raw { remaining })
+            }
+            IN_OBJ_MIXED => {
+                let next = next_depth(depth)?;
+                let enum_count = self.read_varint()?;
+                let hidden_count = self.read_varint()?;
+                let remaining = enum_count
+                    .checked_add(hidden_count)
+                    .ok_or_else(|| WireError::message("object property count overflow"))?;
+                (next, StructSource::Raw { remaining })
+            }
+            IN_MAP_ENTRIES => {
+                let next = next_depth(depth)?;
+                let count = self.read_varint()?;
+                for _ in 0..count {
+                    self.skip_value(next)?;
+                    self.skip_value(next)?;
+                }
+                (next, StructSource::Raw { remaining: 0 })
+            }
+            IN_ITERABLE => {
+                let next = next_depth(depth)?;
+                let count = self.read_varint()?;
+                for _ in 0..count {
+                    self.skip_value(next)?;
+                }
+                (next, StructSource::Raw { remaining: 0 })
+            }
+            IN_CYCLE_OBJ | IN_TOO_DEEP => return Err(depth_error()),
+            other => return Err(self.invalid_type(other, depth, expected)),
+        };
+        Ok(WireStructAccess {
+            reader: self,
+            depth: next,
+            fields,
+            source,
+        })
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn begin_enum(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<WireEnumAccess<'_, 'de>, WireError> {
+        let tag = self.read_u8()?;
+        let (name, payload, trailing_skip, next) = match tag {
+            IN_STR => (self.read_str()?, VariantPayload::Unit, 0, depth),
+            IN_LONE_SURROGATE => ("\u{FFFD}", VariantPayload::Unit, 0, depth),
+            IN_OBJ_DEF => {
+                let next = next_depth(depth)?;
+                let (shape_id, count) = self.read_obj_def()?;
+                if count != 1 {
+                    return Err(de::Error::invalid_length(count, &"1"));
+                }
+                (self.shapes[shape_id][0], VariantPayload::Stream, 0, next)
+            }
+            IN_OBJ_REF => {
+                let next = next_depth(depth)?;
+                let (shape_id, count) = self.read_obj_ref()?;
+                if count != 1 {
+                    return Err(de::Error::invalid_length(count, &"1"));
+                }
+                (self.shapes[shape_id][0], VariantPayload::Stream, 0, next)
+            }
+            IN_OBJ_RAW => {
+                let next = next_depth(depth)?;
+                let count = self.read_varint()?;
+                if count != 1 {
+                    return Err(de::Error::invalid_length(count, &"1"));
+                }
+                (self.read_str()?, VariantPayload::Stream, 0, next)
+            }
+            IN_OBJ_MIXED => {
+                let next = next_depth(depth)?;
+                let enum_count = self.read_varint()?;
+                let hidden_count = self.read_varint()?;
+                if enum_count != 1 {
+                    return Err(de::Error::invalid_length(enum_count, &"1"));
+                }
+                (self.read_str()?, VariantPayload::Stream, hidden_count, next)
+            }
+            IN_CYCLE_OBJ | IN_TOO_DEEP => return Err(depth_error()),
+            other => return Err(self.invalid_type(other, depth, expected)),
+        };
+        Ok(WireEnumAccess {
+            tag: name,
+            payload,
+            trailing_skip,
+            reader: self,
+            depth: next,
+        })
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_any_token(
+        &mut self,
+        depth: usize,
+        expected: &dyn de::Expected,
+    ) -> Result<AnyToken<'_, 'de>, WireError> {
+        let tag = self.read_u8()?;
+        match tag {
+            IN_NULL | IN_UNDEFINED => Ok(AnyToken::Unit),
+            IN_FALSE => Ok(AnyToken::Bool(false)),
+            IN_TRUE => Ok(AnyToken::Bool(true)),
+            IN_RAW_U8 => Ok(AnyToken::U8(self.read_u8()?)),
+            IN_I32 => Ok(AnyToken::I64(i64::from(self.read_i32()?))),
+            IN_F64 => {
+                let value = self.read_f64()?;
+                if is_safe_integer(value) {
+                    Ok(AnyToken::I64(value as i64))
+                } else {
+                    Ok(AnyToken::F64(value))
+                }
+            }
+            IN_BIGINT_I64 => Ok(AnyToken::I64(self.read_i64()?)),
+            IN_BIGINT_U64 => Ok(AnyToken::U64(self.read_u64()?)),
+            IN_BIGINT_WIDE => {
+                let _ = self.read_bigint_wide_u128()?;
+                Err(WireError::message(
+                    "Couldn't deserialize i64 or u64 from a BigInt outside i64::MIN..u64::MAX bounds",
+                ))
+            }
+            IN_STR => Ok(AnyToken::Str(self.read_str()?)),
+            IN_LONE_SURROGATE => Ok(AnyToken::Str("\u{FFFD}")),
+            IN_BYTES | IN_ARRAY_BUFFER => {
+                let len = self.read_varint()?;
+                Ok(AnyToken::Bytes(self.read_slice(len)?))
+            }
+            IN_ARRAY | IN_ITERABLE => {
+                let next = next_depth(depth)?;
+                let remaining = self.read_varint()?;
+                Ok(AnyToken::Seq(WireSeqAccess {
+                    reader: self,
+                    depth: next,
+                    kind: SeqKind::Stream { remaining },
+                }))
+            }
+            IN_OBJ_DEF | IN_OBJ_REF | IN_OBJ_RAW | IN_OBJ_MIXED | IN_MAP_ENTRIES => {
+                Ok(AnyToken::Map(self.begin_map_from_tag(
+                    tag, depth, /* allow_iterable */ false, expected,
+                )?))
+            }
+            IN_CYCLE_ARRAY | IN_CYCLE_OBJ | IN_TOO_DEEP => Err(depth_error()),
+            other => Err(self.invalid_type(other, depth, expected)),
+        }
+    }
+}
+
+/// Append `text` as a JSON string literal to `out` without depending on `serde_json`.
+#[cold]
+#[inline(never)]
+fn push_json_escaped(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cold]
+#[inline(never)]
+fn unexpected_eof() -> WireError {
+    WireError::message("unexpected end of wire payload")
 }
 
 #[cold]
@@ -1496,7 +2292,7 @@ fn depth_error() -> WireError {
     WireError::message(format!("must nest at most {MAX_DEPTH} levels deep"))
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 fn next_depth(depth: usize) -> Result<usize, WireError> {
     if depth < MAX_DEPTH {
         Ok(depth + 1)
@@ -1505,356 +2301,120 @@ fn next_depth(depth: usize) -> Result<usize, WireError> {
     }
 }
 
+enum BytesOrSeq<'a, 'de> {
+    Bytes(&'de [u8]),
+    Seq(WireSeqAccess<'a, 'de>),
+}
+
+enum AnyToken<'a, 'de> {
+    Unit,
+    Bool(bool),
+    U8(u8),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Str(&'de str),
+    Bytes(&'de [u8]),
+    Seq(WireSeqAccess<'a, 'de>),
+    Map(WireMapAccess<'a, 'de>),
+}
+
 struct WireDeserializer<'a, 'de> {
     reader: &'a mut WireReader<'de>,
     depth: usize,
-}
-
-impl<'a, 'de> WireDeserializer<'a, 'de> {
-    fn invalid_type(self, tag: u8, expected: &dyn de::Expected) -> WireError {
-        match self.reader.unexpected_from_tag(tag, self.depth, expected) {
-            Ok(error) | Err(error) => error,
-        }
-    }
-
-    fn deserialize_signed<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_I32 => visitor.visit_i64(i64::from(self.reader.read_i32()?)),
-            IN_F64 => {
-                let value = self.reader.read_f64()?;
-                if is_safe_integer(value) {
-                    visitor.visit_i64(value as i64)
-                } else {
-                    Err(de::Error::invalid_type(Unexpected::Float(value), &visitor))
-                }
-            }
-            other => Err(self.invalid_type(other, &visitor)),
-        }
-    }
-
-    fn deserialize_unsigned<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_I32 => {
-                let value = self.reader.read_i32()?;
-                if value >= 0 {
-                    visitor.visit_u64(value as u64)
-                } else {
-                    Err(de::Error::invalid_type(
-                        Unexpected::Float(f64::from(value)),
-                        &visitor,
-                    ))
-                }
-            }
-            IN_F64 => {
-                let value = self.reader.read_f64()?;
-                if is_safe_integer(value) && value >= 0.0 {
-                    visitor.visit_u64(value as u64)
-                } else {
-                    Err(de::Error::invalid_type(Unexpected::Float(value), &visitor))
-                }
-            }
-            other => Err(self.invalid_type(other, &visitor)),
-        }
-    }
 }
 
 impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     type Error = WireError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_NULL | IN_UNDEFINED => visitor.visit_unit(),
-            IN_FALSE => visitor.visit_bool(false),
-            IN_TRUE => visitor.visit_bool(true),
-            IN_I32 => visitor.visit_i64(i64::from(self.reader.read_i32()?)),
-            IN_F64 => {
-                let value = self.reader.read_f64()?;
-                if is_safe_integer(value) {
-                    visitor.visit_i64(value as i64)
-                } else {
-                    visitor.visit_f64(value)
-                }
-            }
-            IN_BIGINT_I64 => visitor.visit_i64(self.reader.read_i64()?),
-            IN_BIGINT_U64 => visitor.visit_u64(self.reader.read_u64()?),
-            IN_BIGINT_WIDE => {
-                let _ = self.reader.read_bigint_wide_u128()?;
-                Err(WireError::message(
-                    "Couldn't deserialize i64 or u64 from a BigInt outside i64::MIN..u64::MAX bounds",
-                ))
-            }
-            IN_STR => visitor.visit_borrowed_str(self.reader.read_str()?),
-            IN_LONE_SURROGATE => visitor.visit_borrowed_str("\u{FFFD}"),
-            IN_BYTES | IN_ARRAY_BUFFER => {
-                let len = self.reader.read_varint()?;
-                visitor.visit_borrowed_bytes(self.reader.read_slice(len)?)
-            }
-            IN_ARRAY | IN_ITERABLE => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_seq(WireSeqAccess {
-                    reader: self.reader,
-                    remaining,
-                    depth,
-                })
-            }
-            IN_OBJ_DEF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_def()?;
-                visitor.visit_map(WireMapAccess::Shape {
-                    reader: self.reader,
-                    shape_id,
-                    index: 0,
-                    count,
-                    fields: None,
-                    depth,
-                })
-            }
-            IN_OBJ_REF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_ref()?;
-                visitor.visit_map(WireMapAccess::Shape {
-                    reader: self.reader,
-                    shape_id,
-                    index: 0,
-                    count,
-                    fields: None,
-                    depth,
-                })
-            }
-            IN_OBJ_RAW => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::RawObject {
-                    reader: self.reader,
-                    remaining,
-                    fields: None,
-                    depth,
-                })
-            }
-            IN_OBJ_MIXED => {
-                let depth = next_depth(self.depth)?;
-                let enum_remaining = self.reader.read_varint()?;
-                let hidden_remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::MixedObject {
-                    reader: self.reader,
-                    enum_remaining,
-                    hidden_remaining,
-                    depth,
-                })
-            }
-            IN_MAP_ENTRIES => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::MapEntries {
-                    reader: self.reader,
-                    remaining,
-                    depth,
-                })
-            }
-            IN_CYCLE_ARRAY | IN_CYCLE_OBJ | IN_TOO_DEEP => Err(depth_error()),
-            other => Err(self.invalid_type(other, &visitor)),
+        match self.reader.read_any_token(self.depth, &visitor)? {
+            AnyToken::Unit => visitor.visit_unit(),
+            AnyToken::Bool(value) => visitor.visit_bool(value),
+            AnyToken::U8(value) => visitor.visit_u8(value),
+            AnyToken::I64(value) => visitor.visit_i64(value),
+            AnyToken::U64(value) => visitor.visit_u64(value),
+            AnyToken::F64(value) => visitor.visit_f64(value),
+            AnyToken::Str(value) => visitor.visit_borrowed_str(value),
+            AnyToken::Bytes(value) => visitor.visit_borrowed_bytes(value),
+            AnyToken::Seq(access) => visitor.visit_seq(access),
+            AnyToken::Map(access) => visitor.visit_map(access),
         }
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_FALSE => visitor.visit_bool(false),
-            IN_TRUE => visitor.visit_bool(true),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_bool_value(self.depth, &visitor)?;
+        visitor.visit_bool(value)
     }
 
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_signed(visitor)
+        let value = self.reader.read_signed_value(self.depth, &visitor)?;
+        visitor.visit_i64(value)
     }
 
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_signed(visitor)
+        let value = self.reader.read_signed_value(self.depth, &visitor)?;
+        visitor.visit_i64(value)
     }
 
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_signed(visitor)
+        let value = self.reader.read_signed_value(self.depth, &visitor)?;
+        visitor.visit_i64(value)
     }
 
     fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_BIGINT_I64 => visitor.visit_i64(self.reader.read_i64()?),
-            IN_BIGINT_U64 => {
-                let _ = self.reader.read_u64()?;
-                Err(WireError::message(
-                    "Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds",
-                ))
-            }
-            IN_BIGINT_WIDE => {
-                let _ = self.reader.read_bigint_wide_u128()?;
-                Err(WireError::message(
-                    "Couldn't deserialize i64 from a BigInt outside i64::MIN..i64::MAX bounds",
-                ))
-            }
-            IN_I32 => visitor.visit_i64(i64::from(self.reader.read_i32()?)),
-            IN_F64 => {
-                let value = self.reader.read_f64()?;
-                if is_safe_integer(value) {
-                    visitor.visit_i64(value as i64)
-                } else {
-                    Err(de::Error::invalid_type(Unexpected::Float(value), &visitor))
-                }
-            }
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_i64_value(self.depth, &visitor)?;
+        visitor.visit_i64(value)
     }
 
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_BIGINT_I64 => visitor.visit_i128(i128::from(self.reader.read_i64()?)),
-            IN_BIGINT_U64 => visitor.visit_i128(i128::from(self.reader.read_u64()?)),
-            IN_BIGINT_WIDE => {
-                let Some((negative, magnitude)) = self.reader.read_bigint_wide_u128()? else {
-                    return Err(WireError::message(
-                        "Couldn't deserialize i128 from a BigInt outside i128::MIN..i128::MAX bounds",
-                    ));
-                };
-                let value = if negative {
-                    0_i128.checked_sub_unsigned(magnitude)
-                } else {
-                    i128::try_from(magnitude).ok()
-                };
-                match value {
-                    Some(value) => visitor.visit_i128(value),
-                    None => Err(WireError::message(
-                        "Couldn't deserialize i128 from a BigInt outside i128::MIN..i128::MAX bounds",
-                    )),
-                }
-            }
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_i128_value(self.depth, &visitor)?;
+        visitor.visit_i128(value)
     }
 
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_unsigned(visitor)
+        let value = self.reader.read_unsigned_value(self.depth, &visitor)?;
+        visitor.visit_u64(value)
     }
 
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_unsigned(visitor)
+        let value = self.reader.read_unsigned_value(self.depth, &visitor)?;
+        visitor.visit_u64(value)
     }
 
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_unsigned(visitor)
+        let value = self.reader.read_unsigned_value(self.depth, &visitor)?;
+        visitor.visit_u64(value)
     }
 
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_BIGINT_U64 => visitor.visit_u64(self.reader.read_u64()?),
-            IN_BIGINT_I64 => {
-                let value = self.reader.read_i64()?;
-                if value >= 0 {
-                    visitor.visit_u64(value as u64)
-                } else {
-                    Err(WireError::message(
-                        "Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds",
-                    ))
-                }
-            }
-            IN_BIGINT_WIDE => {
-                let _ = self.reader.read_bigint_wide_u128()?;
-                Err(WireError::message(
-                    "Couldn't deserialize u64 from a BigInt outside u64::MIN..u64::MAX bounds",
-                ))
-            }
-            IN_I32 => {
-                let value = self.reader.read_i32()?;
-                if value >= 0 {
-                    visitor.visit_u64(value as u64)
-                } else {
-                    Err(de::Error::invalid_type(
-                        Unexpected::Float(f64::from(value)),
-                        &visitor,
-                    ))
-                }
-            }
-            IN_F64 => {
-                let value = self.reader.read_f64()?;
-                if is_safe_integer(value) && value >= 0.0 {
-                    visitor.visit_u64(value as u64)
-                } else {
-                    Err(de::Error::invalid_type(Unexpected::Float(value), &visitor))
-                }
-            }
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_u64_value(self.depth, &visitor)?;
+        visitor.visit_u64(value)
     }
 
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_BIGINT_U64 => visitor.visit_u128(u128::from(self.reader.read_u64()?)),
-            IN_BIGINT_I64 => {
-                let value = self.reader.read_i64()?;
-                if value >= 0 {
-                    visitor.visit_u128(value as u128)
-                } else {
-                    Err(WireError::message(
-                        "Couldn't deserialize u128 from a BigInt outside u128::MIN..u128::MAX bounds",
-                    ))
-                }
-            }
-            IN_BIGINT_WIDE => match self.reader.read_bigint_wide_u128()? {
-                Some((false, magnitude)) => visitor.visit_u128(magnitude),
-                _ => Err(WireError::message(
-                    "Couldn't deserialize u128 from a BigInt outside u128::MIN..u128::MAX bounds",
-                )),
-            },
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_u128_value(self.depth, &visitor)?;
+        visitor.visit_u128(value)
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        self.deserialize_f64(visitor)
+        let value = self.reader.read_f64_value(self.depth, &visitor)?;
+        visitor.visit_f64(value)
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_I32 => visitor.visit_f64(f64::from(self.reader.read_i32()?)),
-            IN_F64 => visitor.visit_f64(self.reader.read_f64()?),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_f64_value(self.depth, &visitor)?;
+        visitor.visit_f64(value)
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_STR => {
-                let s = self.reader.read_str()?;
-                let mut chars = s.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) => visitor.visit_char(c),
-                    _ => Err(de::Error::invalid_type(Unexpected::Str(s), &visitor)),
-                }
-            }
-            IN_LONE_SURROGATE => Err(de::Error::invalid_type(
-                Unexpected::Str("\u{FFFD}"),
-                &visitor,
-            )),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_char_value(self.depth, &visitor)?;
+        visitor.visit_char(value)
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_STR => visitor.visit_borrowed_str(self.reader.read_str()?),
-            IN_LONE_SURROGATE => visitor.visit_borrowed_str("\u{FFFD}"),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let value = self.reader.read_str_value(self.depth, &visitor)?;
+        visitor.visit_borrowed_str(value)
     }
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
@@ -1862,22 +2422,9 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_BYTES | IN_ARRAY_BUFFER => {
-                let len = self.reader.read_varint()?;
-                visitor.visit_borrowed_bytes(self.reader.read_slice(len)?)
-            }
-            IN_ARRAY | IN_ITERABLE => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_seq(WireSeqAccess {
-                    reader: self.reader,
-                    remaining,
-                    depth,
-                })
-            }
-            other => Err(self.invalid_type(other, &visitor)),
+        match self.reader.begin_bytes_or_seq(self.depth, &visitor)? {
+            BytesOrSeq::Bytes(bytes) => visitor.visit_borrowed_bytes(bytes),
+            BytesOrSeq::Seq(access) => visitor.visit_seq(access),
         }
     }
 
@@ -1886,14 +2433,7 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let next = self
-            .reader
-            .bytes
-            .get(self.reader.pos)
-            .copied()
-            .ok_or_else(|| WireError::message("unexpected end of wire payload"))?;
-        if next == IN_NULL || next == IN_UNDEFINED {
-            self.reader.pos += 1;
+        if self.reader.peek_is_null_or_undef()? {
             visitor.visit_none()
         } else {
             visitor.visit_some(self)
@@ -1901,12 +2441,8 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     }
 
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        if tag == IN_NULL || tag == IN_UNDEFINED {
-            visitor.visit_unit()
-        } else {
-            Err(self.invalid_type(tag, &visitor))
-        }
+        self.reader.read_unit_value(self.depth, &visitor)?;
+        visitor.visit_unit()
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(
@@ -1926,25 +2462,8 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_ARRAY | IN_ITERABLE => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_seq(WireSeqAccess {
-                    reader: self.reader,
-                    remaining,
-                    depth,
-                })
-            }
-            IN_BYTES => {
-                let len = self.reader.read_varint()?;
-                let bytes = self.reader.read_slice(len)?;
-                visitor.visit_seq(BytesSeqAccess { bytes, index: 0 })
-            }
-            IN_CYCLE_ARRAY | IN_TOO_DEEP => Err(depth_error()),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let access = self.reader.begin_seq(self.depth, &visitor)?;
+        visitor.visit_seq(access)
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(
@@ -1965,74 +2484,8 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_OBJ_DEF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_def()?;
-                visitor.visit_map(WireMapAccess::Shape {
-                    reader: self.reader,
-                    shape_id,
-                    index: 0,
-                    count,
-                    fields: None,
-                    depth,
-                })
-            }
-            IN_OBJ_REF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_ref()?;
-                visitor.visit_map(WireMapAccess::Shape {
-                    reader: self.reader,
-                    shape_id,
-                    index: 0,
-                    count,
-                    fields: None,
-                    depth,
-                })
-            }
-            IN_OBJ_RAW => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::RawObject {
-                    reader: self.reader,
-                    remaining,
-                    fields: None,
-                    depth,
-                })
-            }
-            IN_OBJ_MIXED => {
-                let depth = next_depth(self.depth)?;
-                let enum_remaining = self.reader.read_varint()?;
-                let hidden_remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::MixedObject {
-                    reader: self.reader,
-                    enum_remaining,
-                    hidden_remaining,
-                    depth,
-                })
-            }
-            IN_MAP_ENTRIES => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::MapEntries {
-                    reader: self.reader,
-                    remaining,
-                    depth,
-                })
-            }
-            IN_ITERABLE => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::IterablePairs {
-                    reader: self.reader,
-                    remaining,
-                    depth,
-                })
-            }
-            IN_CYCLE_OBJ | IN_TOO_DEEP => Err(depth_error()),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let access = self.reader.begin_map(self.depth, &visitor)?;
+        visitor.visit_map(access)
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -2041,86 +2494,8 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_OBJ_DEF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_def()?;
-                visitor.visit_map(WireMapAccess::Shape {
-                    reader: self.reader,
-                    shape_id,
-                    index: 0,
-                    count,
-                    fields: Some(fields),
-                    depth,
-                })
-            }
-            IN_OBJ_REF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_ref()?;
-                visitor.visit_map(WireMapAccess::Shape {
-                    reader: self.reader,
-                    shape_id,
-                    index: 0,
-                    count,
-                    fields: Some(fields),
-                    depth,
-                })
-            }
-            IN_OBJ_RAW => {
-                let depth = next_depth(self.depth)?;
-                let remaining = self.reader.read_varint()?;
-                visitor.visit_map(WireMapAccess::RawObject {
-                    reader: self.reader,
-                    remaining,
-                    fields: Some(fields),
-                    depth,
-                })
-            }
-            IN_OBJ_MIXED => {
-                let depth = next_depth(self.depth)?;
-                let enum_count = self.reader.read_varint()?;
-                let hidden_count = self.reader.read_varint()?;
-                let remaining = enum_count
-                    .checked_add(hidden_count)
-                    .ok_or_else(|| WireError::message("object property count overflow"))?;
-                visitor.visit_map(WireMapAccess::RawObject {
-                    reader: self.reader,
-                    remaining,
-                    fields: Some(fields),
-                    depth,
-                })
-            }
-            IN_MAP_ENTRIES => {
-                let depth = next_depth(self.depth)?;
-                let count = self.reader.read_varint()?;
-                for _ in 0..count {
-                    self.reader.skip_value(depth)?;
-                    self.reader.skip_value(depth)?;
-                }
-                visitor.visit_map(WireMapAccess::RawObject {
-                    reader: self.reader,
-                    remaining: 0,
-                    fields: Some(fields),
-                    depth,
-                })
-            }
-            IN_ITERABLE => {
-                let depth = next_depth(self.depth)?;
-                let count = self.reader.read_varint()?;
-                for _ in 0..count {
-                    self.reader.skip_value(depth)?;
-                }
-                visitor.visit_map(WireMapAccess::RawObject {
-                    reader: self.reader,
-                    remaining: 0,
-                    fields: Some(fields),
-                    depth,
-                })
-            }
-            IN_CYCLE_OBJ | IN_TOO_DEEP => Err(depth_error()),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let access = self.reader.begin_struct(self.depth, fields, &visitor)?;
+        visitor.visit_map(access)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -2129,89 +2504,8 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, WireError> {
-        let tag = self.reader.read_u8()?;
-        match tag {
-            IN_STR => {
-                let name = self.reader.read_str()?;
-                visitor.visit_enum(WireEnumAccess {
-                    tag: name,
-                    payload: VariantPayload::Unit,
-                    trailing_skip: 0,
-                    reader: self.reader,
-                    depth: self.depth,
-                })
-            }
-            IN_LONE_SURROGATE => visitor.visit_enum(WireEnumAccess {
-                tag: "\u{FFFD}",
-                payload: VariantPayload::Unit,
-                trailing_skip: 0,
-                reader: self.reader,
-                depth: self.depth,
-            }),
-            IN_OBJ_DEF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_def()?;
-                if count != 1 {
-                    return Err(de::Error::invalid_length(count, &"1"));
-                }
-                let name = self.reader.shapes[shape_id][0];
-                visitor.visit_enum(WireEnumAccess {
-                    tag: name,
-                    payload: VariantPayload::Stream,
-                    trailing_skip: 0,
-                    reader: self.reader,
-                    depth,
-                })
-            }
-            IN_OBJ_REF => {
-                let depth = next_depth(self.depth)?;
-                let (shape_id, count) = self.reader.read_obj_ref()?;
-                if count != 1 {
-                    return Err(de::Error::invalid_length(count, &"1"));
-                }
-                let name = self.reader.shapes[shape_id][0];
-                visitor.visit_enum(WireEnumAccess {
-                    tag: name,
-                    payload: VariantPayload::Stream,
-                    trailing_skip: 0,
-                    reader: self.reader,
-                    depth,
-                })
-            }
-            IN_OBJ_RAW => {
-                let depth = next_depth(self.depth)?;
-                let count = self.reader.read_varint()?;
-                if count != 1 {
-                    return Err(de::Error::invalid_length(count, &"1"));
-                }
-                let name = self.reader.read_str()?;
-                visitor.visit_enum(WireEnumAccess {
-                    tag: name,
-                    payload: VariantPayload::Stream,
-                    trailing_skip: 0,
-                    reader: self.reader,
-                    depth,
-                })
-            }
-            IN_OBJ_MIXED => {
-                let depth = next_depth(self.depth)?;
-                let enum_count = self.reader.read_varint()?;
-                let hidden_count = self.reader.read_varint()?;
-                if enum_count != 1 {
-                    return Err(de::Error::invalid_length(enum_count, &"1"));
-                }
-                let name = self.reader.read_str()?;
-                visitor.visit_enum(WireEnumAccess {
-                    tag: name,
-                    payload: VariantPayload::Stream,
-                    trailing_skip: hidden_count,
-                    reader: self.reader,
-                    depth,
-                })
-            }
-            IN_CYCLE_OBJ | IN_TOO_DEEP => Err(depth_error()),
-            other => Err(self.invalid_type(other, &visitor)),
-        }
+        let access = self.reader.begin_enum(self.depth, &visitor)?;
+        visitor.visit_enum(access)
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, WireError> {
@@ -2224,10 +2518,27 @@ impl<'de> de::Deserializer<'de> for WireDeserializer<'_, 'de> {
     }
 }
 
+/// Pre-encoded `IN_RAW_U8` wire tokens for each `u8` so `IN_BYTES` sequences
+/// reuse `WireDeserializer` instead of monomorphizing a second `SeqAccess`.
+const BYTE_U8_TOKENS: [[u8; 2]; 256] = {
+    let mut table = [[0_u8; 2]; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = [IN_RAW_U8, index as u8];
+        index += 1;
+    }
+    table
+};
+
+enum SeqKind<'de> {
+    Stream { remaining: usize },
+    Bytes { bytes: &'de [u8], index: usize },
+}
+
 struct WireSeqAccess<'a, 'de> {
     reader: &'a mut WireReader<'de>,
-    remaining: usize,
     depth: usize,
+    kind: SeqKind<'de>,
 }
 
 impl<'de> de::SeqAccess<'de> for WireSeqAccess<'_, 'de> {
@@ -2237,43 +2548,36 @@ impl<'de> de::SeqAccess<'de> for WireSeqAccess<'_, 'de> {
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, WireError> {
-        if self.remaining == 0 {
-            return Ok(None);
-        }
-        self.remaining -= 1;
+        let mut byte_reader;
+        let reader = match &mut self.kind {
+            SeqKind::Stream { remaining } => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                &mut *self.reader
+            }
+            SeqKind::Bytes { bytes, index } => {
+                let Some(&byte) = bytes.get(*index) else {
+                    return Ok(None);
+                };
+                *index += 1;
+                byte_reader = WireReader::new(&BYTE_U8_TOKENS[usize::from(byte)]);
+                &mut byte_reader
+            }
+        };
         seed.deserialize(WireDeserializer {
-            reader: self.reader,
+            reader,
             depth: self.depth,
         })
         .map(Some)
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some(self.remaining.min(self.reader.remaining()))
-    }
-}
-
-struct BytesSeqAccess<'de> {
-    bytes: &'de [u8],
-    index: usize,
-}
-
-impl<'de> de::SeqAccess<'de> for BytesSeqAccess<'de> {
-    type Error = WireError;
-
-    fn next_element_seed<T: DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, WireError> {
-        let Some(&byte) = self.bytes.get(self.index) else {
-            return Ok(None);
-        };
-        self.index += 1;
-        seed.deserialize(byte.into_deserializer()).map(Some)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.bytes.len() - self.index)
+        Some(match &self.kind {
+            SeqKind::Stream { remaining } => (*remaining).min(self.reader.remaining()),
+            SeqKind::Bytes { bytes, index } => bytes.len() - *index,
+        })
     }
 }
 
@@ -2282,37 +2586,189 @@ fn field_matches(fields: &'static [&'static str], index_hint: usize, key: &str) 
     fields.get(index_hint).is_some_and(|&field| field == key) || fields.contains(&key)
 }
 
-enum WireMapAccess<'a, 'de> {
+enum StructSource {
     Shape {
-        reader: &'a mut WireReader<'de>,
         shape_id: usize,
         index: usize,
         count: usize,
-        fields: Option<&'static [&'static str]>,
-        depth: usize,
+    },
+    Raw {
+        remaining: usize,
+    },
+}
+
+/// Lean `MapAccess` for `deserialize_struct` that yields only `&'de str` keys
+/// so struct visitors never instantiate `WireDeserializer` for field enums.
+struct WireStructAccess<'a, 'de> {
+    reader: &'a mut WireReader<'de>,
+    depth: usize,
+    fields: &'static [&'static str],
+    source: StructSource,
+}
+
+impl<'de> WireStructAccess<'_, 'de> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn next_field_key(&mut self) -> Result<Option<&'de str>, WireError> {
+        match &mut self.source {
+            StructSource::Shape {
+                shape_id,
+                index,
+                count,
+            } => {
+                while *index < *count {
+                    let current = *index;
+                    let key = self.reader.shapes[*shape_id][current];
+                    *index = current + 1;
+                    if !field_matches(self.fields, current, key) {
+                        self.reader.skip_value(self.depth)?;
+                        continue;
+                    }
+                    return Ok(Some(key));
+                }
+                Ok(None)
+            }
+            StructSource::Raw { remaining } => {
+                while *remaining > 0 {
+                    *remaining -= 1;
+                    let key = self.reader.read_str()?;
+                    if !self.fields.contains(&key) {
+                        self.reader.skip_value(self.depth)?;
+                        continue;
+                    }
+                    return Ok(Some(key));
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl<'de> de::MapAccess<'de> for WireStructAccess<'_, 'de> {
+    type Error = WireError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, WireError> {
+        match self.next_field_key()? {
+            Some(key) => seed
+                .deserialize(de::value::BorrowedStrDeserializer::new(key))
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, WireError> {
+        seed.deserialize(WireDeserializer {
+            reader: self.reader,
+            depth: self.depth,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        None
+    }
+}
+
+enum MapSource {
+    Shape {
+        shape_id: usize,
+        index: usize,
+        count: usize,
     },
     RawObject {
-        reader: &'a mut WireReader<'de>,
         remaining: usize,
-        fields: Option<&'static [&'static str]>,
-        depth: usize,
     },
     MixedObject {
-        reader: &'a mut WireReader<'de>,
         enum_remaining: usize,
         hidden_remaining: usize,
-        depth: usize,
     },
     MapEntries {
-        reader: &'a mut WireReader<'de>,
         remaining: usize,
-        depth: usize,
     },
     IterablePairs {
-        reader: &'a mut WireReader<'de>,
         remaining: usize,
-        depth: usize,
     },
+}
+
+enum MapKey<'de> {
+    Borrowed(&'de str),
+    Stream,
+}
+
+struct WireMapAccess<'a, 'de> {
+    reader: &'a mut WireReader<'de>,
+    depth: usize,
+    source: MapSource,
+}
+
+impl<'de> WireMapAccess<'_, 'de> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn next_map_key(&mut self) -> Result<Option<MapKey<'de>>, WireError> {
+        match &mut self.source {
+            MapSource::Shape {
+                shape_id,
+                index,
+                count,
+            } => {
+                if *index >= *count {
+                    return Ok(None);
+                }
+                let current = *index;
+                *index = current + 1;
+                Ok(Some(MapKey::Borrowed(
+                    self.reader.shapes[*shape_id][current],
+                )))
+            }
+            MapSource::RawObject { remaining } => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                Ok(Some(MapKey::Borrowed(self.reader.read_str()?)))
+            }
+            MapSource::MixedObject {
+                enum_remaining,
+                hidden_remaining,
+            } => {
+                if *enum_remaining == 0 {
+                    if *hidden_remaining > 0 {
+                        let skip = *hidden_remaining;
+                        *hidden_remaining = 0;
+                        self.reader.skip_raw_entries(skip, self.depth)?;
+                    }
+                    return Ok(None);
+                }
+                *enum_remaining -= 1;
+                Ok(Some(MapKey::Borrowed(self.reader.read_str()?)))
+            }
+            MapSource::MapEntries { remaining } => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                Ok(Some(MapKey::Stream))
+            }
+            MapSource::IterablePairs { remaining } => {
+                if *remaining == 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                let tag = self.reader.read_u8()?;
+                if tag != IN_ARRAY && tag != IN_ITERABLE {
+                    return Err(de::Error::invalid_type(
+                        Unexpected::Other("non-pair"),
+                        &"a [key, value] pair",
+                    ));
+                }
+                let len = self.reader.read_varint()?;
+                if len != 2 {
+                    return Err(de::Error::invalid_length(len, &"2"));
+                }
+                Ok(Some(MapKey::Stream))
+            }
+        }
+    }
 }
 
 impl<'de> de::MapAccess<'de> for WireMapAccess<'_, 'de> {
@@ -2322,159 +2778,36 @@ impl<'de> de::MapAccess<'de> for WireMapAccess<'_, 'de> {
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, WireError> {
-        match self {
-            Self::Shape {
-                reader,
-                shape_id,
-                index,
-                count,
-                fields,
-                depth,
-            } => {
-                while *index < *count {
-                    let current = *index;
-                    let key = reader.shapes[*shape_id][current];
-                    *index = current + 1;
-                    if let Some(allowed) = *fields
-                        && !field_matches(allowed, current, key)
-                    {
-                        reader.skip_value(*depth)?;
-                        continue;
-                    }
-                    return seed
-                        .deserialize(de::value::BorrowedStrDeserializer::new(key))
-                        .map(Some);
-                }
-                Ok(None)
-            }
-            Self::RawObject {
-                reader,
-                remaining,
-                fields,
-                depth,
-            } => {
-                while *remaining > 0 {
-                    *remaining -= 1;
-                    let key = reader.read_str()?;
-                    if let Some(allowed) = *fields
-                        && !allowed.contains(&key)
-                    {
-                        reader.skip_value(*depth)?;
-                        continue;
-                    }
-                    return seed
-                        .deserialize(de::value::BorrowedStrDeserializer::new(key))
-                        .map(Some);
-                }
-                Ok(None)
-            }
-            Self::MixedObject {
-                reader,
-                enum_remaining,
-                hidden_remaining,
-                depth,
-            } => {
-                if *enum_remaining == 0 {
-                    if *hidden_remaining > 0 {
-                        let skip = *hidden_remaining;
-                        *hidden_remaining = 0;
-                        reader.skip_raw_entries(skip, *depth)?;
-                    }
-                    return Ok(None);
-                }
-                *enum_remaining -= 1;
-                let key = reader.read_str()?;
-                seed.deserialize(de::value::BorrowedStrDeserializer::new(key))
-                    .map(Some)
-            }
-            Self::MapEntries {
-                reader,
-                remaining,
-                depth,
-            } => {
-                if *remaining == 0 {
-                    return Ok(None);
-                }
-                *remaining -= 1;
-                seed.deserialize(WireDeserializer {
-                    reader,
-                    depth: *depth,
+        match self.next_map_key()? {
+            Some(MapKey::Borrowed(key)) => seed
+                .deserialize(de::value::BorrowedStrDeserializer::new(key))
+                .map(Some),
+            Some(MapKey::Stream) => seed
+                .deserialize(WireDeserializer {
+                    reader: self.reader,
+                    depth: self.depth,
                 })
-                .map(Some)
-            }
-            Self::IterablePairs {
-                reader,
-                remaining,
-                depth,
-            } => {
-                if *remaining == 0 {
-                    return Ok(None);
-                }
-                *remaining -= 1;
-                let tag = reader.read_u8()?;
-                if tag != IN_ARRAY && tag != IN_ITERABLE {
-                    return Err(de::Error::invalid_type(
-                        Unexpected::Other("non-pair"),
-                        &"a [key, value] pair",
-                    ));
-                }
-                let len = reader.read_varint()?;
-                if len != 2 {
-                    return Err(de::Error::invalid_length(len, &"2"));
-                }
-                seed.deserialize(WireDeserializer {
-                    reader,
-                    depth: *depth,
-                })
-                .map(Some)
-            }
+                .map(Some),
+            None => Ok(None),
         }
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, WireError> {
-        let (reader, depth) = match self {
-            Self::Shape { reader, depth, .. }
-            | Self::RawObject { reader, depth, .. }
-            | Self::MixedObject { reader, depth, .. }
-            | Self::MapEntries { reader, depth, .. }
-            | Self::IterablePairs { reader, depth, .. } => (&mut **reader, *depth),
-        };
-        seed.deserialize(WireDeserializer { reader, depth })
+        seed.deserialize(WireDeserializer {
+            reader: self.reader,
+            depth: self.depth,
+        })
     }
 
     fn size_hint(&self) -> Option<usize> {
-        match self {
-            Self::Shape {
-                reader,
-                index,
-                count,
-                fields: None,
-                ..
-            } => Some((*count - *index).min(reader.remaining())),
-            Self::RawObject {
-                reader,
-                remaining,
-                fields: None,
-                ..
-            }
-            | Self::MapEntries {
-                reader, remaining, ..
-            }
-            | Self::IterablePairs {
-                reader, remaining, ..
-            } => Some((*remaining).min(reader.remaining())),
-            Self::MixedObject {
-                reader,
-                enum_remaining,
-                ..
-            } => Some((*enum_remaining).min(reader.remaining())),
-            Self::Shape {
-                fields: Some(_), ..
-            }
-            | Self::RawObject {
-                fields: Some(_), ..
-            } => None,
-        }
+        let count = match self.source {
+            MapSource::Shape { index, count, .. } => count - index,
+            MapSource::RawObject { remaining }
+            | MapSource::MapEntries { remaining }
+            | MapSource::IterablePairs { remaining } => remaining,
+            MapSource::MixedObject { enum_remaining, .. } => enum_remaining,
+        };
+        Some(count.min(self.reader.remaining()))
     }
 }
 
@@ -2524,11 +2857,27 @@ struct WireVariantAccess<'a, 'de> {
 }
 
 impl WireVariantAccess<'_, '_> {
-    fn finish(self) -> Result<(), WireError> {
-        if self.trailing_skip > 0 {
-            self.reader.skip_raw_entries(self.trailing_skip, self.depth)
-        } else {
-            Ok(())
+    #[cold]
+    #[inline(never)]
+    fn skip_trailing(
+        reader: &mut WireReader<'_>,
+        count: usize,
+        depth: usize,
+    ) -> Result<(), WireError> {
+        reader.skip_raw_entries(count, depth)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_unit_variant(self) -> Result<(), WireError> {
+        match self.payload {
+            VariantPayload::Unit => Ok(()),
+            VariantPayload::Stream => {
+                self.reader.read_unit_value(self.depth, &"unit")?;
+                if self.trailing_skip > 0 {
+                    Self::skip_trailing(self.reader, self.trailing_skip, self.depth)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2537,72 +2886,49 @@ impl<'de> de::VariantAccess<'de> for WireVariantAccess<'_, 'de> {
     type Error = WireError;
 
     fn unit_variant(self) -> Result<(), WireError> {
-        match self.payload {
-            VariantPayload::Unit => Ok(()),
-            VariantPayload::Stream => {
-                let () = de::Deserialize::deserialize(WireDeserializer {
-                    reader: self.reader,
-                    depth: self.depth,
-                })?;
-                self.finish()
-            }
-        }
+        self.read_unit_variant()
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, WireError> {
-        match self.payload {
+        let mut synthetic;
+        let (reader, trailing) = match self.payload {
             VariantPayload::Unit => {
-                let mut reader = WireReader {
-                    bytes: &UNDEFINED_PAYLOAD,
-                    pos: 0,
-                    shapes: Vec::new(),
-                };
-                seed.deserialize(WireDeserializer {
-                    reader: &mut reader,
-                    depth: self.depth,
-                })
+                synthetic = WireReader::new(&UNDEFINED_PAYLOAD);
+                (&mut synthetic, 0)
             }
-            VariantPayload::Stream => {
-                let value = seed.deserialize(WireDeserializer {
-                    reader: self.reader,
-                    depth: self.depth,
-                })?;
-                self.finish()?;
-                Ok(value)
-            }
+            VariantPayload::Stream => (self.reader, self.trailing_skip),
+        };
+        let value = seed.deserialize(WireDeserializer {
+            reader,
+            depth: self.depth,
+        })?;
+        if trailing > 0 {
+            Self::skip_trailing(reader, trailing, self.depth)?;
         }
+        Ok(value)
     }
 
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, WireError> {
-        match self.payload {
+        let mut synthetic;
+        let (reader, trailing) = match self.payload {
             VariantPayload::Unit => {
-                let mut reader = WireReader {
-                    bytes: &UNDEFINED_PAYLOAD,
-                    pos: 0,
-                    shapes: Vec::new(),
-                };
-                de::Deserializer::deserialize_tuple(
-                    WireDeserializer {
-                        reader: &mut reader,
-                        depth: self.depth,
-                    },
-                    len,
-                    visitor,
-                )
+                synthetic = WireReader::new(&UNDEFINED_PAYLOAD);
+                (&mut synthetic, 0)
             }
-            VariantPayload::Stream => {
-                let value = de::Deserializer::deserialize_tuple(
-                    WireDeserializer {
-                        reader: self.reader,
-                        depth: self.depth,
-                    },
-                    len,
-                    visitor,
-                )?;
-                self.finish()?;
-                Ok(value)
-            }
+            VariantPayload::Stream => (self.reader, self.trailing_skip),
+        };
+        let value = de::Deserializer::deserialize_tuple(
+            WireDeserializer {
+                reader,
+                depth: self.depth,
+            },
+            len,
+            visitor,
+        )?;
+        if trailing > 0 {
+            Self::skip_trailing(reader, trailing, self.depth)?;
         }
+        Ok(value)
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -2610,37 +2936,27 @@ impl<'de> de::VariantAccess<'de> for WireVariantAccess<'_, 'de> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, WireError> {
-        match self.payload {
+        let mut synthetic;
+        let (reader, trailing) = match self.payload {
             VariantPayload::Unit => {
-                let mut reader = WireReader {
-                    bytes: &UNDEFINED_PAYLOAD,
-                    pos: 0,
-                    shapes: Vec::new(),
-                };
-                de::Deserializer::deserialize_struct(
-                    WireDeserializer {
-                        reader: &mut reader,
-                        depth: self.depth,
-                    },
-                    "",
-                    fields,
-                    visitor,
-                )
+                synthetic = WireReader::new(&UNDEFINED_PAYLOAD);
+                (&mut synthetic, 0)
             }
-            VariantPayload::Stream => {
-                let value = de::Deserializer::deserialize_struct(
-                    WireDeserializer {
-                        reader: self.reader,
-                        depth: self.depth,
-                    },
-                    "",
-                    fields,
-                    visitor,
-                )?;
-                self.finish()?;
-                Ok(value)
-            }
+            VariantPayload::Stream => (self.reader, self.trailing_skip),
+        };
+        let value = de::Deserializer::deserialize_struct(
+            WireDeserializer {
+                reader,
+                depth: self.depth,
+            },
+            "",
+            fields,
+            visitor,
+        )?;
+        if trailing > 0 {
+            Self::skip_trailing(reader, trailing, self.depth)?;
         }
+        Ok(value)
     }
 }
 
@@ -2899,7 +3215,7 @@ mod tests {
         encode_varint(&mut read_throw, 7);
         assert_eq!(
             from_bytes::<Strict>(&read_throw).expect_err("read throwing field fails"),
-            WireError::Thrown(7)
+            WireError::thrown(7)
         );
 
         // Maps read every enumerable key, so a throwing getter propagates.
@@ -2911,7 +3227,7 @@ mod tests {
         encode_varint(&mut map_throw, 3);
         assert_eq!(
             from_bytes::<BTreeMap<String, i32>>(&map_throw).expect_err("map throwing value fails"),
-            WireError::Thrown(3)
+            WireError::thrown(3)
         );
     }
 
@@ -3049,6 +3365,53 @@ mod tests {
                 .expect_err("Object for f64")
                 .to_string(),
             "invalid type: JsValue(Object({\"a\":1})), expected f64"
+        );
+    }
+
+    #[test]
+    fn inbound_decodes_uint8array_into_wide_integer_and_numeric_sequences() {
+        let mut bytes = vec![IN_BYTES];
+        encode_varint(&mut bytes, 3);
+        bytes.extend_from_slice(&[0, 7, 255]);
+
+        assert_eq!(
+            from_bytes::<Vec<u128>>(&bytes).expect("Uint8Array as Vec<u128>"),
+            vec![0_u128, 7, 255]
+        );
+        assert_eq!(
+            from_bytes::<Vec<i128>>(&bytes).expect("Uint8Array as Vec<i128>"),
+            vec![0_i128, 7, 255]
+        );
+        assert_eq!(
+            from_bytes::<Vec<u8>>(&bytes).expect("Uint8Array as Vec<u8>"),
+            vec![0_u8, 7, 255]
+        );
+        assert_eq!(
+            from_bytes::<Vec<f64>>(&bytes).expect("Uint8Array as Vec<f64>"),
+            vec![0.0, 7.0, 255.0]
+        );
+        assert_eq!(
+            from_bytes::<Vec<serde_json::Value>>(&bytes).expect("Uint8Array as JSON array"),
+            vec![
+                serde_json::json!(0),
+                serde_json::json!(7),
+                serde_json::json!(255)
+            ]
+        );
+        assert!(from_bytes::<Vec<i8>>(&bytes).is_err());
+
+        let mut single = vec![IN_BYTES];
+        encode_varint(&mut single, 1);
+        single.push(7);
+        assert_eq!(
+            from_bytes::<Vec<i8>>(&single).expect("in-range Uint8Array as Vec<i8>"),
+            vec![7_i8]
+        );
+        assert_eq!(
+            from_bytes::<Vec<String>>(&single)
+                .expect_err("Uint8Array as Vec<String>")
+                .to_string(),
+            "invalid type: integer `7`, expected a string"
         );
     }
 }

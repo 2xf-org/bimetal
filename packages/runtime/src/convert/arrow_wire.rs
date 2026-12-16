@@ -22,7 +22,9 @@ use arrow_schema::{
 use futures_core::Stream;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::arrow::{self, ArrowValue, Parts, RecordBatchStream};
+#[cfg(any(test, feature = "node"))]
+use crate::arrow::ArrowValue;
+use crate::arrow::{self, Parts, RecordBatchStream};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::executor;
 
@@ -98,7 +100,13 @@ pub(super) enum Encoded {
 /// # Errors
 ///
 /// Returns an [`ArrowError`] when the wire metadata or any array fails validation.
+#[cfg(any(test, feature = "node"))]
 pub(super) fn decode<T: ArrowValue>(parts: WireParts) -> Result<T, ArrowError> {
+    T::from_parts(decode_parts(parts)?)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn decode_parts(parts: WireParts) -> Result<Parts, ArrowError> {
     let mut reader = Reader::new(&parts.meta, parts.buffers);
     let schema = Arc::new(reader.read_schema(0)?);
     let batch_count = reader.read_u32()? as usize;
@@ -107,7 +115,7 @@ pub(super) fn decode<T: ArrowValue>(parts: WireParts) -> Result<T, ArrowError> {
         batches.push(reader.read_batch(&schema)?);
     }
     reader.finish()?;
-    T::from_parts(Parts::Batches { schema, batches })
+    Ok(Parts::Batches { schema, batches })
 }
 
 /// Decode a standalone schema payload for a stream parameter.
@@ -142,8 +150,14 @@ pub(super) fn decode_batch(
 /// # Errors
 ///
 /// Returns an [`ArrowError`] when a data type cannot be represented on the wire.
+#[cfg(any(test, feature = "node"))]
 pub(super) fn encode<T: ArrowValue>(value: T) -> Result<Encoded, ArrowError> {
-    Ok(match value.into_parts() {
+    encode_parts(value.into_parts())
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn encode_parts(parts: Parts) -> Result<Encoded, ArrowError> {
+    Ok(match parts {
         Parts::Batches { schema, batches } => Encoded::Batches(encode_batches(&schema, &batches)?),
         Parts::Stream(stream) => Encoded::Stream {
             schema: encode_schema(stream.schema())?,

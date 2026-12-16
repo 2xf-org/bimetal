@@ -471,9 +471,11 @@ pub fn to_host<'env, T: Serialize + ContractType>(
 
 impl From<WireError> for Error {
     fn from(error: WireError) -> Self {
-        match error {
-            WireError::Message(message) => Self::Message(message),
-            WireError::Thrown(_) => Self::Message("a JavaScript getter threw".to_owned()),
+        match error.into_kind() {
+            js_wire::WireErrorKind::Message(message) => Self::Message(message),
+            js_wire::WireErrorKind::Thrown(_) => {
+                Self::Message("a JavaScript getter threw".to_owned())
+            }
         }
     }
 }
