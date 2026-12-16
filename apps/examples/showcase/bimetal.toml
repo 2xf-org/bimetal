@@ -12,10 +12,10 @@ additional_packages = ["showcase-geometry"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "65e233f0c5617afb53fdff3bfbace4e3"
+source_fingerprint = "82f077b82a58f3494b940f8aeabed629"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "f01223a7fb1d1df4e58da517a54b3c39"
+output_fingerprint = "79fb794f2b500dbddc3a6c75b2171de1"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.

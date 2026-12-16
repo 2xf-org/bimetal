@@ -635,18 +635,20 @@ impl<'env> Env<'env> {
                 }
                 Ok(value)
             }
-            Err(WireError::Thrown(id)) => {
-                let rethrow_id = i32::try_from(id).unwrap_or(-1);
-                let thrown = self.finish_thrown_wire(state, rethrow_id)?;
-                let _ = napi!(self, napi_throw(thrown.raw));
-                Err(Error::Pending)
-            }
-            Err(WireError::Message(message)) => {
-                if has_thrown {
-                    let _ = self.finish_thrown_wire(state, -1);
+            Err(error) => match error.into_kind() {
+                crate::convert::js_wire::WireErrorKind::Thrown(id) => {
+                    let rethrow_id = i32::try_from(id).unwrap_or(-1);
+                    let thrown = self.finish_thrown_wire(state, rethrow_id)?;
+                    let _ = napi!(self, napi_throw(thrown.raw));
+                    Err(Error::Pending)
                 }
-                Err(Error::Message(message))
-            }
+                crate::convert::js_wire::WireErrorKind::Message(message) => {
+                    if has_thrown {
+                        let _ = self.finish_thrown_wire(state, -1);
+                    }
+                    Err(Error::Message(message))
+                }
+            },
         }
     }
 

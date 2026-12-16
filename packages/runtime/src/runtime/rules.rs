@@ -38,9 +38,15 @@ pub fn checked_return<T: ContractType + ?Sized>(value: &T, callable: &str) -> Re
     if !T::HAS_RULES {
         return Ok(());
     }
-    value.check_rules().map_err(|violation| {
-        format!("{callable}() returned a value that breaks a field rule: {violation}")
-    })
+    value
+        .check_rules()
+        .map_err(|violation| format_return_violation(callable, &violation))
+}
+
+#[cold]
+#[inline(never)]
+fn format_return_violation(callable: &str, violation: &ValueError) -> String {
+    format!("{callable}() returned a value that breaks a field rule: {violation}")
 }
 
 /// A field value as the rules see it.

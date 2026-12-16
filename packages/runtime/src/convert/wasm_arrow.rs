@@ -18,6 +18,19 @@ use crate::arrow::{ArrowValue, Parts, RecordBatchStream};
 use crate::ir::ArrowKind;
 use crate::runtime::Resource;
 
+#[inline(never)]
+fn arrow_parts_from_host(
+    kind: ArrowKind,
+    value: JsValue,
+    parameter: &Parameter,
+) -> Result<Parts, JsValue> {
+    if kind == ArrowKind::Stream {
+        return Ok(Parts::Stream(stream_from_host(&value, parameter)?));
+    }
+    let parts = wire_parts_from_host(value, parameter)?;
+    arrow_wire::decode_parts(parts).map_err(|error| runtime_error(&error))
+}
+
 /// Decode an Arrow argument: a `[meta, ...buffers]` array of `Uint8Array`s, or,
 /// for a stream, the source that the generated JavaScript made.
 ///
@@ -26,12 +39,16 @@ use crate::runtime::Resource;
 /// Returns a JavaScript `TypeError` that names the parameter when the
 /// argument has the wrong shape, and an `Error` when its data is invalid.
 pub fn arrow_from_host<T: ArrowValue>(value: JsValue, parameter: &Parameter) -> Result<T, JsValue> {
-    if T::KIND == ArrowKind::Stream {
-        let parts = Parts::Stream(stream_from_host(&value, parameter)?);
-        return T::from_parts(parts).map_err(|error| runtime_error(&error));
+    let parts = arrow_parts_from_host(T::KIND, value, parameter)?;
+    T::from_parts(parts).map_err(|error| runtime_error(&error))
+}
+
+#[inline(never)]
+fn arrow_parts_to_host(parts: Parts) -> Result<JsValue, JsValue> {
+    match arrow_wire::encode_parts(parts).map_err(|error| runtime_error(&error))? {
+        Encoded::Batches(parts) => Ok(wire_parts_to_host(&parts)),
+        Encoded::Stream { outgoing, schema } => Ok(stream_to_host(outgoing, &schema)),
     }
-    let parts = wire_parts_from_host(value, parameter)?;
-    arrow_wire::decode(parts).map_err(|error| runtime_error(&error))
 }
 
 /// Encode an Arrow value as a `[meta, ...buffers]` array of `Uint8Array`s, or
@@ -41,10 +58,7 @@ pub fn arrow_from_host<T: ArrowValue>(value: JsValue, parameter: &Parameter) -> 
 ///
 /// Returns a JavaScript `Error` when the value cannot be encoded.
 pub fn arrow_to_host<T: ArrowValue>(value: T) -> Result<JsValue, JsValue> {
-    match arrow_wire::encode(value).map_err(|error| runtime_error(&error))? {
-        Encoded::Batches(parts) => Ok(wire_parts_to_host(&parts)),
-        Encoded::Stream { outgoing, schema } => Ok(stream_to_host(outgoing, &schema)),
-    }
+    arrow_parts_to_host(value.into_parts())
 }
 
 /// Read `[meta, ...buffers]` from JavaScript, copying each column buffer once
