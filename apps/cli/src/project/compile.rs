@@ -1,19 +1,18 @@
-//! Compiling the targets of the link crate, several at once.
+//! Compiling the targets of one or more link crates, sharing one jobserver.
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, IsTerminal};
-use std::num::NonZero;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use std::{env, panic};
 
 use anyhow::{Context, Result, bail};
-use bimetal_ir::discovery;
 
-use crate::cargo::{self, Resolution, messages, rustc_wrapper};
+use crate::cargo::rustc_wrapper::LinkTargetOverride;
+use crate::cargo::{self, Jobserver, PathRemaps, Resolution, messages, rustc_wrapper};
 use crate::output::{self, Platform};
 
 use super::Project;
@@ -34,20 +33,20 @@ const MACOS_EXTENSION_ARGUMENTS: [&str; 4] =
     ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"];
 
 /// The profile of the discovery build, which runs once to describe the
-/// contract, and so skips optimization and keeps incremental state between
-/// edits. It inherits the release profile of the extension, so that both see
-/// the same `cfg(debug_assertions)`, and its own directories hold no Cargo
-/// lock that the extension waits for.
+/// contract, and so skips optimization and debug info. It inherits the release
+/// profile of the extension, so that both see the same `cfg(debug_assertions)`,
+/// and its own directories hold no Cargo lock that the extension waits for.
 const DISCOVERY_PROFILE: &str = "bimetal-discovery";
 
-/// The settings of [`DISCOVERY_PROFILE`].
-const DISCOVERY_SETTINGS: [&str; 7] = [
+/// Base settings of [`DISCOVERY_PROFILE`]. Incremental compilation is added
+/// separately so CI environments default to `incremental=false` and
+/// `CARGO_INCREMENTAL` is honored when set.
+const DISCOVERY_BASE_SETTINGS: [&str; 6] = [
     "inherits='release'",
     "opt-level=0",
     "debug=0",
     "lto=false",
     "codegen-units=256",
-    "incremental=true",
     // A panic during discovery must not abort the `bimetal` command, which
     // loads the library.
     "panic='unwind'",
@@ -61,15 +60,29 @@ const NATIVE_PROFILE: &str = "bimetal-native";
 /// unwinds, whatever the application's profile says.
 const NATIVE_SETTINGS: [&str; 2] = ["inherits='release'", "panic='unwind'"];
 
-/// The directory of the Wasm builds in Bimetal's part of the target directory.
-/// Cargo fingerprints neither the rustc wrapper nor what it changes, so the
-/// name changes whenever the wrapper compiles differently, and a Wasm build
-/// never links what an older wrapper compiled.
+/// The directory of release Wasm builds in Bimetal's part of the target
+/// directory. Cargo fingerprints neither the rustc wrapper nor what it
+/// changes, so the name changes whenever the wrapper compiles differently, and
+/// a Wasm build never links what an older wrapper compiled.
 const WASM_TARGET_DIRECTORY: &str = "wasm-2";
 
-/// Target-specific build of the link crate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum CompileKind {
+/// Separate target directory for `--fast` Wasm builds so fast local artifacts
+/// never invalidate or mix with size-optimized release Wasm caches.
+const WASM_FAST_TARGET_DIRECTORY: &str = "wasm-fast-2";
+
+/// Optimization profile for WebAssembly builds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WasmOptimization {
+    /// Reproducible size-optimized build (`opt-level = "s"`, fat LTO, 1 CGU).
+    #[default]
+    Release,
+    /// Fast local iteration build (`opt-level = 1`, no LTO, 256 CGUs).
+    Fast,
+}
+
+/// Target-specific build of a link crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum CompileKind {
     Discovery,
     Python,
     Wasm,
@@ -80,12 +93,23 @@ pub(super) enum CompileKind {
 impl CompileKind {
     /// Return the name of the build in messages.
     #[must_use]
-    pub(super) const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Discovery => "contract discovery",
             Self::Python => "Python extension",
             Self::Wasm => "WebAssembly module",
             Self::Native => "Node.js addon",
+        }
+    }
+
+    /// Return the short CLI/JSON name of this build kind.
+    #[must_use]
+    pub(crate) const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::Python => "python",
+            Self::Wasm => "wasm",
+            Self::Native => "node",
         }
     }
 
@@ -101,24 +125,45 @@ impl CompileKind {
     }
 }
 
-/// Return the jobs of one of `builds` builds that run at once: an even share
-/// of half again as many jobs as the machine has cores, so that the builds
-/// waiting on one crate leave no core idle, and at most one per core.
-#[must_use]
-fn jobs(builds: usize) -> usize {
-    let cores = thread::available_parallelism().map_or(1, NonZero::get);
-    (cores * 3).div_ceil(2 * builds.max(1)).min(cores)
+/// One link crate built inside a single Cargo invocation.
+pub(super) struct CompileTarget {
+    pub(super) package_name: String,
+    pub(super) package_id: String,
+    pub(super) shared_library_name: Option<String>,
+    /// Reachable local Cargo package IDs for this application, used to scope
+    /// build-script / env dep-info records when several apps build together.
+    pub(super) local_package_ids: Option<BTreeSet<String>>,
 }
 
-/// One running Cargo build of a link crate target.
+/// Inputs for starting one Cargo build (single-app, multi-app workspace, or
+/// third-party warmup).
+pub(super) struct CompileRequest<'req> {
+    pub(super) manifest: &'req Path,
+    pub(super) working_dir: &'req Path,
+    pub(super) target_directory: &'req Path,
+    pub(super) link_crates: &'req Path,
+    pub(super) host: &'req str,
+    pub(super) resolution: Resolution,
+    pub(super) remaps: PathRemaps,
+    pub(super) remap_flags: &'req [String],
+    pub(super) rustc_wrapper: Option<&'req Path>,
+    pub(super) kind: CompileKind,
+    pub(super) wasm_opt: WasmOptimization,
+    pub(super) targets: Vec<CompileTarget>,
+}
+
+/// One running Cargo build of one or more link crate targets.
 ///
 /// Cargo writes its JSON messages to an anonymous file, and a thread reads its
 /// own output as it comes, so concurrent builds never stall on unread output.
-/// Dropping an unfinished build kills Cargo and waits for it to exit, so a
-/// failure elsewhere stops the build promptly.
-pub(super) struct Compilation<'link> {
-    link: &'link LinkCrate,
+/// Dropping an unfinished build kills Cargo, waits for it to exit, and returns
+/// its slot to the shared [`Jobserver`].
+pub(super) struct Compilation<'job> {
+    jobserver: &'job Jobserver,
+    released: bool,
     kind: CompileKind,
+    remaps: PathRemaps,
+    targets: Vec<CompileTarget>,
     started: Instant,
     child: Child,
     messages: File,
@@ -126,20 +171,52 @@ pub(super) struct Compilation<'link> {
     diagnostics: Option<JoinHandle<io::Result<Vec<u8>>>>,
 }
 
-impl<'link> Compilation<'link> {
-    /// Start compiling one link crate target, as one of `builds` builds that
-    /// the command runs at once.
+impl<'job> Compilation<'job> {
+    /// Start compiling one link crate target for a single application.
     pub(super) fn start(
         project: &Project,
-        link: &'link LinkCrate,
+        link: &LinkCrate,
         kind: CompileKind,
-        builds: usize,
+        wasm_opt: WasmOptimization,
+        jobserver: &'job Jobserver,
+    ) -> Result<Self> {
+        let target = link.target(kind);
+        let compile_target = CompileTarget {
+            package_name: link.package_name.clone(),
+            package_id: target.package_id.clone(),
+            shared_library_name: project.shared_library_name(kind),
+            local_package_ids: None,
+        };
+        Self::start_request(
+            CompileRequest {
+                manifest: &target.manifest,
+                working_dir: &project.root,
+                target_directory: &link.target_directory,
+                link_crates: &link.link_crates,
+                host: &link.host,
+                resolution: project.resolution,
+                remaps: link.remaps.clone(),
+                remap_flags: &link.remap_flags,
+                rustc_wrapper: link.rustc_wrapper.as_deref(),
+                kind,
+                wasm_opt,
+                targets: vec![compile_target],
+            },
+            jobserver,
+        )
+    }
+
+    /// Start compiling one Cargo request (single-app, multi-app batch, or
+    /// third-party warmup when `targets` is empty).
+    pub(super) fn start_request(
+        request: CompileRequest<'_>,
+        jobserver: &'job Jobserver,
     ) -> Result<Self> {
         let mut command = Command::new(cargo::executable());
-        // The link crate's lockfile is complete, so every build is locked.
+        // The synthetic crate's lockfile is complete, so every build is locked.
         let resolution = Resolution {
             locked: true,
-            ..project.resolution
+            ..request.resolution
         };
         // Bimetal reads Cargo's own messages, so they stay plain, and shows
         // rustc's diagnostics, in colour on a terminal.
@@ -148,56 +225,66 @@ impl<'link> Compilation<'link> {
         } else {
             "--message-format=json"
         };
-        let target = link.target(kind);
         command
-            .args(["rustc", "--lib", "--color", "never", message_format])
+            .args(["build", "--lib", "--color", "never", message_format])
             .args(resolution.flags())
             .arg("--manifest-path")
-            .arg(&target.manifest);
-        // Each build's own jobserver would start a job per core, and the
-        // builds together several times as many rustc processes as cores.
-        if env::var_os("CARGO_BUILD_JOBS").is_none()
-            && !project.configuration.sets(&["build", "jobs"])
-        {
-            command.args(["--jobs", &jobs(builds).to_string()]);
+            .arg(request.manifest);
+        for target in &request.targets {
+            command.args(["-p", &target.package_name]);
         }
-        let target_directory = select_target(&mut command, link, kind);
-        let library = project.shared_library_name(kind);
-        let link_arguments = link_arguments(Platform::CURRENT, kind, library.as_deref());
-        if !link_arguments.is_empty() {
-            // They reach the link crate alone, so every dependency keeps the
-            // flags of the user's own builds.
-            command.arg("--").args(link_arguments);
-        }
+        jobserver.configure(&mut command);
+        let target_directory = select_target(
+            &mut command,
+            request.target_directory,
+            request.link_crates,
+            request.host,
+            request.kind,
+            request.wasm_opt,
+        );
+        let overrides: Vec<LinkTargetOverride> = request
+            .targets
+            .iter()
+            .filter_map(|target| {
+                let link_args = link_arguments(
+                    Platform::CURRENT,
+                    request.kind,
+                    target.shared_library_name.as_deref(),
+                );
+                (!link_args.is_empty()).then(|| LinkTargetOverride {
+                    package_name: target.package_name.clone(),
+                    link_args,
+                })
+            })
+            .collect();
         rustc_wrapper::wrap(
             &mut command,
-            &link.remap_flags,
-            link.rustc_wrapper.as_deref(),
+            request.remap_flags,
+            &overrides,
+            request.rustc_wrapper,
         )?;
         let messages = tempfile::tempfile()?;
         let mut child = command
             // Cargo reads the `.cargo/config.toml` files of the directory it
             // runs in, so every build of the application reads the same ones.
-            .current_dir(&project.root)
+            .current_dir(request.working_dir)
             .env("CARGO_TARGET_DIR", target_directory)
-            .env(discovery::APPLICATION_NAME_VARIABLE, &project.package_name)
-            .env(
-                discovery::APPLICATION_VERSION_VARIABLE,
-                &project.package_version,
-            )
             .stdin(Stdio::null())
             .stdout(messages.try_clone()?)
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("failed to start the {} build", kind.label()))?;
+            .with_context(|| format!("failed to start the {} build", request.kind.label()))?;
         let output = child
             .stderr
             .take()
             .context("Cargo's output is not readable")?;
-        let label = kind.label();
+        let label = request.kind.label();
         Ok(Self {
-            link,
-            kind,
+            jobserver,
+            released: false,
+            kind: request.kind,
+            remaps: request.remaps,
+            targets: request.targets,
             started: Instant::now(),
             child,
             messages,
@@ -205,58 +292,90 @@ impl<'link> Compilation<'link> {
         })
     }
 
-    /// Wait for the build, print the warnings that `warnings` has not shown,
-    /// and return the libraries that Cargo reported.
-    pub(super) fn finish(mut self, warnings: &mut Warnings) -> Result<Built> {
+    /// Release this build's concurrent child slot back to the shared jobserver
+    /// at most once.
+    fn release_jobserver(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.jobserver.release_child();
+        }
+    }
+
+    /// Wait for the build and parse its JSON messages, returning an error with
+    /// restored source paths on failure.
+    fn wait_messages(&mut self, warnings: &mut Warnings) -> Result<Vec<messages::CargoMessage>> {
         let label = self.kind.label();
         let status = self
             .child
             .wait()
-            .with_context(|| format!("failed to compile the {label}"))?;
-        let messages = messages::parse(&read_all(&mut self.messages)?);
-        // rustc wrote the portable names; show the files where they are.
-        let remaps = &self.link.remaps;
+            .with_context(|| format!("failed to compile the {label}"));
+        self.release_jobserver();
+        let status = status?;
+        let parsed = messages::parse(&read_all(&mut self.messages)?);
         if !status.success() {
             let output = match self.diagnostics.take().map(JoinHandle::join) {
                 Some(Ok(output)) => output?,
                 Some(Err(panic)) => panic::resume_unwind(panic),
                 None => Vec::new(),
             };
-            let errors = messages::compiler_messages(&messages, |level| level.starts_with("error"));
+            let errors = messages::compiler_messages(&parsed, |level| level.starts_with("error"));
             let summary = if errors.is_empty() {
                 format!("Cargo could not build the {label}")
             } else {
                 self.kind.compile_error().to_owned()
             };
-            let diagnostics = messages::compiler_messages(&messages, |_| true).concat();
-            let cargo = messages::errors(&output);
+            let diagnostics = messages::compiler_messages(&parsed, |_| true).concat();
+            let cargo_errors = messages::errors(&output);
             bail!(
                 "{summary}:\n{}{}",
-                remaps.restore_paths(&diagnostics),
-                remaps.restore_paths(&cargo)
+                self.remaps.restore_paths(&diagnostics),
+                self.remaps.restore_paths(&cargo_errors)
             );
         }
-        let target = self.link.target(self.kind);
-        let files = messages::cdylib_files(&messages, &target.package_id);
-        let Some(library) = files.into_iter().find(|path| output::is_library(path)) else {
-            bail!(
-                "Cargo did not report the {label} cdylib for `{}`",
-                self.link.package_name
-            );
-        };
-        let built = Built {
-            kind: self.kind,
-            library,
-            records: cargo::dep_info::local_records(&messages),
-        };
-        for warning in messages::compiler_messages(&messages, |level| level == "warning") {
-            warnings.show(remaps.restore_paths(&warning));
+        for warning in messages::compiler_messages(&parsed, |level| level == "warning") {
+            warnings.show(self.remaps.restore_paths(&warning));
+        }
+        Ok(parsed)
+    }
+
+    /// Wait for a single- or multi-target build and return one [`Built`] per
+    /// requested target in request order.
+    pub(super) fn finish_batch(mut self, warnings: &mut Warnings) -> Result<Vec<Built>> {
+        let label = self.kind.label();
+        let parsed = self.wait_messages(warnings)?;
+        let mut results = Vec::with_capacity(self.targets.len());
+        for target in &self.targets {
+            let files = messages::cdylib_files(&parsed, &target.package_id);
+            let Some(library) = files.into_iter().find(|path| output::is_library(path)) else {
+                bail!(
+                    "Cargo did not report the {label} cdylib for `{}`",
+                    target.package_name
+                );
+            };
+            results.push(Built {
+                kind: self.kind,
+                package_name: target.package_name.clone(),
+                library,
+                records: cargo::dep_info::local_records(&parsed, target.local_package_ids.as_ref()),
+            });
         }
         eprintln!(
             "  Compiled the {label} in {:.1}s",
             self.started.elapsed().as_secs_f64()
         );
-        Ok(built)
+        Ok(results)
+    }
+
+    /// Wait for a warmup build (which compiles an `rlib` of third-party
+    /// dependencies without linking a `cdylib`).
+    pub(super) fn finish_warmup(mut self, warnings: &mut Warnings) -> Result<()> {
+        let label = self.kind.label();
+        let _ = self.wait_messages(warnings)?;
+        eprintln!(
+            "  Warmed {label} dependencies in {:.1}s",
+            self.started.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 }
 
@@ -265,6 +384,21 @@ impl Drop for Compilation<'_> {
         // A finished build has exited, so only an unfinished one is killed.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.release_jobserver();
+    }
+}
+
+/// Return the `incremental` setting for [`DISCOVERY_PROFILE`], or `None` when
+/// `CARGO_INCREMENTAL` is explicitly set in the environment.
+#[must_use]
+fn discovery_incremental_setting() -> Option<&'static str> {
+    if env::var_os("CARGO_INCREMENTAL").is_some() {
+        return None;
+    }
+    if env::var_os("CI").is_some() {
+        Some("incremental=false")
+    } else {
+        Some("incremental=true")
     }
 }
 
@@ -277,19 +411,32 @@ impl Drop for Compilation<'_> {
 /// workspace its own `CARGO_TARGET_DIR` isolates uplifted `cdylib` and `.d`
 /// outputs so concurrent worktree builds never overwrite each other's
 /// artifacts.
-fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> PathBuf {
+fn select_target(
+    command: &mut Command,
+    target_directory: &Path,
+    link_crates: &Path,
+    host: &str,
+    kind: CompileKind,
+    wasm_opt: WasmOptimization,
+) -> PathBuf {
     let (build_dir, artifact_dir) = match kind {
         CompileKind::Discovery => {
-            command.args(["--target", &link.host, "--profile", DISCOVERY_PROFILE]);
-            for setting in DISCOVERY_SETTINGS {
+            command.args(["--target", host, "--profile", DISCOVERY_PROFILE]);
+            for setting in DISCOVERY_BASE_SETTINGS {
                 command.args([
                     "--config",
                     &format!("profile.{DISCOVERY_PROFILE}.{setting}"),
                 ]);
             }
+            if let Some(incremental) = discovery_incremental_setting() {
+                command.args([
+                    "--config",
+                    &format!("profile.{DISCOVERY_PROFILE}.{incremental}"),
+                ]);
+            }
             (
-                link.target_directory.clone(),
-                link.link_crates.join("artifacts"),
+                target_directory.to_path_buf(),
+                link_crates.join("artifacts"),
             )
         }
         CompileKind::Python => {
@@ -298,7 +445,7 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
             command
                 .args([
                     "--target",
-                    &link.host,
+                    host,
                     "--release",
                     "--features",
                     "bimetal/python",
@@ -307,8 +454,8 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
                 ])
                 .env(cargo::PYTHON_EXTENSION_VARIABLE, "1");
             (
-                link.target_directory.clone(),
-                link.link_crates.join("artifacts"),
+                target_directory.to_path_buf(),
+                link_crates.join("artifacts"),
             )
         }
         CompileKind::Wasm => {
@@ -321,25 +468,30 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
                     "target.{WASM_TARGET}.rustflags=['--cfg','getrandom_backend=\"wasm_js\"']"
                 ),
             ]);
-            // The module is downloaded, so optimize it for size across
-            // crates. These settings change only Wasm fingerprints.
-            for setting in ["opt-level='s'", "lto=true", "codegen-units=1"] {
+            let (settings, directory) = match wasm_opt {
+                WasmOptimization::Release => (
+                    ["opt-level='s'", "lto=true", "codegen-units=1"],
+                    WASM_TARGET_DIRECTORY,
+                ),
+                WasmOptimization::Fast => (
+                    ["opt-level=1", "lto=false", "codegen-units=256"],
+                    WASM_FAST_TARGET_DIRECTORY,
+                ),
+            };
+            for setting in settings {
                 command.args(["--config", &format!("profile.release.{setting}")]);
             }
             // A separate build directory has its own Cargo lock, so Wasm
             // builds alongside the host-native targets.
             (
-                link.target_directory
-                    .join("bimetal")
-                    .join(WASM_TARGET_DIRECTORY),
-                link.link_crates
-                    .join(format!("{WASM_TARGET_DIRECTORY}-artifacts")),
+                target_directory.join("bimetal").join(directory),
+                link_crates.join(format!("{directory}-artifacts")),
             )
         }
         CompileKind::Native => {
             command.args([
                 "--target",
-                &link.host,
+                host,
                 "--profile",
                 NATIVE_PROFILE,
                 "--features",
@@ -349,8 +501,8 @@ fn select_target(command: &mut Command, link: &LinkCrate, kind: CompileKind) -> 
                 command.args(["--config", &format!("profile.{NATIVE_PROFILE}.{setting}")]);
             }
             (
-                link.target_directory.clone(),
-                link.link_crates.join("artifacts"),
+                target_directory.to_path_buf(),
+                link_crates.join("artifacts"),
             )
         }
     };
@@ -400,6 +552,7 @@ fn read_all(file: &mut File) -> Result<Vec<u8>> {
 /// A finished build of one link crate target.
 pub(super) struct Built {
     pub(super) kind: CompileKind,
+    pub(super) package_name: String,
     /// The shared library, or the Wasm module, that the build produced, beside
     /// which Cargo writes the dep-info file of the build.
     pub(super) library: PathBuf,
@@ -429,13 +582,6 @@ impl Warnings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn concurrent_builds_share_the_cores() {
-        let cores = thread::available_parallelism().map_or(1, NonZero::get);
-        assert_eq!(jobs(1), cores);
-        assert_eq!(jobs(cores * 2), 1);
-    }
 
     #[test]
     fn every_macos_library_skips_apples_strip() {

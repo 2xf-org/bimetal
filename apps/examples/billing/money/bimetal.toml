@@ -7,10 +7,10 @@
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "c36a46f16a5d62bc7185154b0b95db97"
+source_fingerprint = "9f2ffa4ab6623fa87204d9253c96ff0f"
 
 # Fingerprint of the published files; lets build and check no-op when current.
-output_fingerprint = "343dd4c05f7eb911b8ea2e049868e634"
+output_fingerprint = "ce1cb27f786e1898c1baf35ac123fcec"
 
 # Files that the WebAssembly build, or contract discovery without one, reads,
 # such as Rust sources and include_str! files, relative to the Cargo workspace.

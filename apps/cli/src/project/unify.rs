@@ -1,27 +1,25 @@
 //! Workspace-wide Cargo feature unification across Bimetal applications.
 //!
 //! When `[workspace.metadata.bimetal]` sets `features = "workspace"`, Bimetal
-//! resolves one unified feature set for the workspace's applications using
-//! Cargo's own resolver (`cargo tree`) and projects only the shared crates
-//! reachable from each application onto its link crate. Native builds unify
-//! across every Bimetal application in the workspace; WebAssembly builds unify
-//! only across applications that build a WebAssembly module.
+//! resolves one unified feature set for the packages declared in `applications`
+//! (native builds) and `wasm` (WebAssembly builds) using Cargo's own resolver
+//! (`cargo tree`), and projects only the shared crates reachable from each
+//! application onto its link crate.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::cargo::{self, ConfigFiles, Package as CargoPackage, Resolution};
-use crate::config::{Backend, Config};
+use crate::config::WorkspaceSettings;
 use crate::literal;
 use crate::output::{self, Fingerprint};
-use crate::paths;
 
 use super::compile::CompileKind;
 use super::link;
@@ -31,7 +29,7 @@ use super::packages::{self, BimetalDependency, GitReference, MetadataIndex};
 const WASM_TARGET: &str = "wasm32-unknown-unknown";
 
 /// Schema version for on-disk unification cache entries.
-const CACHE_VERSION: &str = "v2";
+const CACHE_VERSION: &str = "v3";
 
 /// Unified Cargo features to project onto one application's link crate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -223,7 +221,8 @@ pub(super) struct WorkspaceUnifier {
     portable_graphs: BTreeMap<UnifyScope, PortableGraph>,
 }
 
-/// Discovered workspace application roots for native and WebAssembly scopes.
+/// Resolved workspace application roots for native and WebAssembly scopes.
+#[derive(Debug)]
 struct WorkspaceApps {
     native_roots: Vec<RootPackage>,
     wasm_roots: Vec<RootPackage>,
@@ -339,11 +338,12 @@ impl UnifyScope {
 }
 
 impl WorkspaceUnifier {
-    /// Discover all Bimetal applications in the workspace and prepare a lazy,
-    /// disk-cached unifier for `host`.
+    /// Resolve the packages declared in `[workspace.metadata.bimetal]` and
+    /// prepare a lazy, disk-cached unifier for `host`.
     pub(super) fn new(
         index: &MetadataIndex<'_>,
         workspace_manifest: &toml::Table,
+        workspace_settings: &WorkspaceSettings,
         bimetal_dependency: &BimetalDependency,
         host: &str,
     ) -> Result<Self> {
@@ -351,7 +351,7 @@ impl WorkspaceUnifier {
         let unify_dir =
             link::link_crates_directory(&index.metadata.target_directory, &workspace_root)
                 .join("unify");
-        let apps = discover_workspace_apps(index)?;
+        let apps = resolve_workspace_apps(index, workspace_settings)?;
         Ok(Self {
             workspace_root,
             unify_dir,
@@ -377,6 +377,13 @@ impl WorkspaceUnifier {
         kinds: &[CompileKind],
         resolution: Resolution,
     ) -> Result<UnifiedFeatures> {
+        validate_application_membership(
+            &self.workspace_root,
+            &self.native_roots,
+            &self.wasm_roots,
+            selected,
+            kinds,
+        )?;
         let this_ids: HashSet<&str> = selected.iter().map(|package| package.id.as_str()).collect();
         let needed: Vec<CompileKind> = kinds
             .iter()
@@ -707,57 +714,61 @@ fn scope_for_kind(kind: CompileKind) -> UnifyScope {
     }
 }
 
-/// Discover every Bimetal application in the Cargo workspace by scanning
-/// workspace members for sibling `bimetal.toml` files.
-fn discover_workspace_apps(index: &MetadataIndex<'_>) -> Result<WorkspaceApps> {
-    let mut native_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
-    let mut wasm_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
-    let mut signature = String::new();
+/// Resolve the packages declared in `[workspace.metadata.bimetal]` against
+/// workspace metadata without reading sibling `bimetal.toml` files.
+fn resolve_workspace_apps(
+    index: &MetadataIndex<'_>,
+    settings: &WorkspaceSettings,
+) -> Result<WorkspaceApps> {
+    let manifest_path = index.metadata.workspace_root.join("Cargo.toml");
+    let members_by_name: HashMap<&str, &CargoPackage> = index
+        .workspace_members()
+        .iter()
+        .map(|member| (member.name.as_str(), *member))
+        .collect();
 
-    for member in index.workspace_members() {
-        let Some(directory) = member.manifest_path.parent() else {
-            continue;
+    let mut native_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
+    for name in &settings.applications {
+        let Some(member) = members_by_name.get(name.as_str()).copied() else {
+            bail!(
+                "[workspace.metadata.bimetal].applications in {} lists `{name}`, which is not a package of this Cargo workspace",
+                manifest_path.display()
+            );
         };
-        let config_path = directory.join("bimetal.toml");
-        if !config_path.is_file() {
-            continue;
+        if !has_dependable_library(member) {
+            bail!(
+                "[workspace.metadata.bimetal].applications in {} lists `{name}`, which has no library target",
+                manifest_path.display()
+            );
         }
-        let config = Config::read(&config_path)?;
-        let canonical_manifest = paths::canonical(&member.manifest_path)
-            .with_context(|| format!("cannot resolve {}", member.manifest_path.display()))?;
-        let selected = packages::select_application_packages(
-            index,
-            &canonical_manifest,
-            &config.settings.application.additional_packages,
-        )?;
-        let builds_wasm = config
-            .settings
-            .typescript
-            .as_ref()
-            .is_some_and(|typescript| typescript.backend == Backend::Wasm);
-        let _ = writeln!(
-            signature,
-            "app:{}:wasm={builds_wasm}",
-            member.manifest_path.display()
+        let manifest_dir = member
+            .manifest_path
+            .parent()
+            .context("application Cargo manifest has no parent")?
+            .to_path_buf();
+        native_by_id.insert(
+            member.id.clone(),
+            RootPackage {
+                id: member.id.clone(),
+                name: member.name.clone(),
+                manifest_dir,
+            },
         );
-        for package in selected {
-            let _ = writeln!(signature, "  pkg:{}", package.id);
-            let root = RootPackage {
-                id: package.id.clone(),
-                name: package.name.clone(),
-                manifest_dir: package
-                    .manifest_path
-                    .parent()
-                    .context("application Cargo manifest has no parent")?
-                    .to_path_buf(),
-            };
-            native_by_id
-                .entry(root.id.clone())
-                .or_insert_with(|| root.clone());
-            if builds_wasm {
-                wasm_by_id.entry(root.id.clone()).or_insert(root);
-            }
-        }
+    }
+
+    let mut wasm_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
+    for name in &settings.wasm {
+        let member = members_by_name[name.as_str()];
+        let root = native_by_id[member.id.as_str()].clone();
+        wasm_by_id.insert(root.id.clone(), root);
+    }
+
+    let mut signature = String::new();
+    for id in native_by_id.keys() {
+        let _ = writeln!(signature, "native:{id}");
+    }
+    for id in wasm_by_id.keys() {
+        let _ = writeln!(signature, "wasm:{id}");
     }
 
     Ok(WorkspaceApps {
@@ -765,6 +776,44 @@ fn discover_workspace_apps(index: &MetadataIndex<'_>) -> Result<WorkspaceApps> {
         wasm_roots: wasm_by_id.into_values().collect(),
         signature,
     })
+}
+
+/// Verify that the active application's linked packages are declared in
+/// `[workspace.metadata.bimetal]` (and in `wasm` when this application builds
+/// WebAssembly).
+fn validate_application_membership(
+    workspace_root: &Path,
+    native_roots: &[RootPackage],
+    wasm_roots: &[RootPackage],
+    selected: &[&CargoPackage],
+    kinds: &[CompileKind],
+) -> Result<()> {
+    let primary = selected
+        .first()
+        .copied()
+        .context("a Bimetal application must select a primary Cargo package")?;
+    let manifest_path = workspace_root.join("Cargo.toml");
+    let builds_wasm = kinds.contains(&CompileKind::Wasm);
+
+    for package in selected {
+        if !native_roots.iter().any(|root| root.id == package.id) {
+            bail!(
+                "application `{}` links package `{}`, which is not listed in `[workspace.metadata.bimetal].applications` in {}",
+                primary.name,
+                package.name,
+                manifest_path.display()
+            );
+        }
+        if builds_wasm && !wasm_roots.iter().any(|root| root.id == package.id) {
+            bail!(
+                "application `{}` builds WebAssembly, so package `{}` must also be listed in `[workspace.metadata.bimetal].wasm` in {}",
+                primary.name,
+                package.name,
+                manifest_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Render the synthetic Cargo manifest used to invoke Cargo's feature resolver
@@ -966,6 +1015,221 @@ fn reachable_ids<'a>(
         }
     }
     visited
+}
+
+/// Resolve every external (non-workspace-member) normal and build dependency
+/// reachable from `filter_roots` (plus `bimetal`) for `kind`, using the exact
+/// Cargo features resolved by `cargo tree` across `unify_roots`.
+///
+/// Separating `unify_roots` from `filter_roots` lets `bimetal warmup --config`
+/// and `bimetal warmup --package` narrow the compiled third-party crates to
+/// selected packages while keeping the full workspace's unified features.
+///
+/// Any crate that is itself a workspace member or transitively depends on a
+/// workspace member (for example through `[patch]`) is excluded so warmup
+/// builds never compile workspace crates.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_external_dependencies(
+    index: &MetadataIndex<'_>,
+    workspace_manifest: &toml::Table,
+    configuration: &ConfigFiles,
+    bimetal_dependency: &BimetalDependency,
+    bimetal_id: &str,
+    host: &str,
+    unify_roots: &[&CargoPackage],
+    filter_roots: &[&CargoPackage],
+    kind: CompileKind,
+    resolution: Resolution,
+) -> Result<TargetFeatures> {
+    let workspace_root = &index.metadata.workspace_root;
+    let mut roots_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
+    for package in unify_roots {
+        let manifest_dir = package
+            .manifest_path
+            .parent()
+            .with_context(|| {
+                format!(
+                    "{} has no parent directory",
+                    package.manifest_path.display()
+                )
+            })?
+            .to_path_buf();
+        roots_by_id.insert(
+            package.id.clone(),
+            RootPackage {
+                id: package.id.clone(),
+                name: package.name.clone(),
+                manifest_dir,
+            },
+        );
+    }
+    let roots: Vec<RootPackage> = roots_by_id.into_values().collect();
+    let link_crates = link::link_crates_directory(&index.metadata.target_directory, workspace_root);
+    let probe_dir = link_crates
+        .join("warmup-probe")
+        .join(link::kind_subdir(kind));
+    output::persist(&probe_dir.join("src").join("lib.rs"), b"")?;
+
+    let manifest_path = probe_dir.join("Cargo.toml");
+    let rendered = render_unify_manifest(
+        scope_for_kind(kind),
+        &roots,
+        bimetal_dependency,
+        workspace_manifest,
+        workspace_root,
+    )?;
+    output::persist(&manifest_path, rendered.as_bytes())?;
+
+    let workspace_lock = workspace_root.join("Cargo.lock");
+    let lock_path = probe_dir.join("Cargo.lock");
+    let lock_stamp_path = probe_dir.join(".bimetal-lock-stamp");
+    let seed_resolution = Resolution {
+        locked: false,
+        offline: resolution.offline,
+    };
+    if workspace_lock.is_file() {
+        let lock_stamp = scope_lock_stamp(&rendered, &workspace_lock, configuration, resolution)?;
+        let cache_hit = lock_path.is_file()
+            && fs::read_to_string(&lock_stamp_path)
+                .ok()
+                .is_some_and(|stored| stored.trim() == lock_stamp);
+        if !cache_hit {
+            let _ = fs::remove_file(&lock_stamp_path);
+            fs::copy(&workspace_lock, &lock_path)
+                .context("failed to seed the Bimetal warmup probe lockfile")?;
+            let _ = cargo::metadata(&manifest_path, workspace_root, seed_resolution)
+                .context("failed to resolve the Bimetal warmup probe manifest")?;
+            output::persist(&lock_stamp_path, format!("{lock_stamp}\n").as_bytes())?;
+        }
+    } else {
+        let _ = fs::remove_file(&lock_stamp_path);
+        let _ = cargo::metadata(&manifest_path, workspace_root, seed_resolution)
+            .context("failed to resolve the Bimetal warmup probe manifest")?;
+    }
+
+    let (target, host_feature) = match kind {
+        CompileKind::Discovery => (host, None),
+        CompileKind::Python => (host, Some("bimetal/python")),
+        CompileKind::Native => (host, Some("bimetal/node")),
+        CompileKind::Wasm => (WASM_TARGET, None),
+    };
+    let tree_resolution = Resolution {
+        locked: true,
+        offline: resolution.offline,
+    };
+    let tree = cargo::tree(
+        &manifest_path,
+        workspace_root,
+        target,
+        host_feature,
+        tree_resolution,
+    )
+    .with_context(|| {
+        format!(
+            "failed to resolve third-party dependencies for the {}",
+            kind.label()
+        )
+    })?;
+    let graph = parse_cargo_tree(&tree, index)?;
+
+    let workspace_members: HashSet<&str> = index
+        .metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut seeds: Vec<NodeKey> = filter_roots
+        .iter()
+        .map(|root| NodeKey {
+            package_id: root.id.clone(),
+            is_host: false,
+        })
+        .collect();
+    seeds.push(NodeKey {
+        package_id: bimetal_id.to_owned(),
+        is_host: false,
+    });
+    let reachable = reachable_nodes(&graph.edges, &seeds);
+
+    // Exclude any node that reaches a workspace member so warmup never compiles
+    // workspace crates (even via `[patch]`).
+    let mut reverse: BTreeMap<NodeKey, Vec<NodeKey>> = BTreeMap::new();
+    for (from, targets) in &graph.edges {
+        for to in targets {
+            reverse.entry(to.clone()).or_default().push(from.clone());
+        }
+    }
+    let mut tainted: BTreeSet<NodeKey> = BTreeSet::new();
+    let mut taint_queue: VecDeque<NodeKey> = VecDeque::new();
+    for key in &reachable {
+        if workspace_members.contains(key.package_id.as_str()) && tainted.insert(key.clone()) {
+            taint_queue.push_back(key.clone());
+        }
+    }
+    while let Some(node) = taint_queue.pop_front() {
+        if let Some(parents) = reverse.get(&node) {
+            for parent in parents {
+                if tainted.insert(parent.clone()) {
+                    taint_queue.push_back(parent.clone());
+                }
+            }
+        }
+    }
+
+    let mut normal = Vec::new();
+    let mut build = Vec::new();
+    for key in reachable {
+        if tainted.contains(&key) {
+            continue;
+        }
+        let Some(package) = index.package_by_id(&key.package_id) else {
+            continue;
+        };
+        if !has_warmup_library(package) {
+            continue;
+        }
+        let Some(source) = dependency_source(package, configuration)? else {
+            continue;
+        };
+        let features = graph.features.get(&key);
+        let default_features =
+            features.is_some_and(|list| list.iter().any(|feature| feature == "default"));
+        let explicit_features: Vec<String> = features
+            .map(|list| {
+                list.iter()
+                    .filter(|feature| feature.as_str() != "default")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dependency = UnifiedDependency {
+            package: package.name.clone(),
+            version: package.version.clone(),
+            default_features,
+            features: explicit_features,
+            source,
+            package_id: package.id.clone(),
+        };
+        if key.is_host {
+            build.push(dependency);
+        } else {
+            normal.push(dependency);
+        }
+    }
+    normal.sort();
+    build.sort();
+    Ok(TargetFeatures { normal, build })
+}
+
+/// Return whether `package` exposes a library or proc-macro target that a warmup
+/// manifest can link in `[dependencies]` or `[build-dependencies]`.
+fn has_warmup_library(package: &CargoPackage) -> bool {
+    package.targets.iter().any(|target| {
+        target
+            .kind
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"))
+    })
 }
 
 /// Return whether `package` exposes a library or proc-macro target that a Cargo
@@ -1797,5 +2061,137 @@ bimetal-unify-native v0.0.0 (/work/target/unify)|
             .collect();
         assert_eq!(names, ["bimetal", "shared"]);
         assert_eq!(projected[1].features, ["linux_only"]);
+    }
+
+    #[test]
+    fn resolve_workspace_apps_uses_declared_packages_and_validates_membership() {
+        let packages = vec![
+            test_package("app_a", "app_a", "0.1.0", None, "lib", &[]),
+            test_package("app_a_extra", "app_a_extra", "0.1.0", None, "lib", &[]),
+            test_package("app_native", "app_native", "0.1.0", None, "lib", &[]),
+            test_package("cli_bin", "cli_bin", "0.1.0", None, "bin", &[]),
+        ];
+        let metadata = Metadata {
+            workspace_members: packages.iter().map(|package| package.id.clone()).collect(),
+            workspace_root: PathBuf::from("/work"),
+            target_directory: PathBuf::from("/work/target"),
+            resolve: Resolve {
+                nodes: packages
+                    .iter()
+                    .map(|package| Node {
+                        id: package.id.clone(),
+                        dependencies: Vec::<Dependency>::new(),
+                        features: Vec::new(),
+                    })
+                    .collect(),
+            },
+            packages,
+        };
+        let index = MetadataIndex::new(&metadata);
+
+        let settings = WorkspaceSettings {
+            features: crate::config::WorkspaceFeatures::Workspace,
+            applications: vec![
+                "app_a".to_owned(),
+                "app_a_extra".to_owned(),
+                "app_native".to_owned(),
+            ],
+            wasm: vec!["app_a".to_owned(), "app_a_extra".to_owned()],
+        };
+        let resolved = resolve_workspace_apps(&index, &settings).expect("resolve declared apps");
+        let native_names: Vec<&str> = resolved
+            .native_roots
+            .iter()
+            .map(|root| root.name.as_str())
+            .collect();
+        let wasm_names: Vec<&str> = resolved
+            .wasm_roots
+            .iter()
+            .map(|root| root.name.as_str())
+            .collect();
+        assert_eq!(native_names, ["app_a", "app_a_extra", "app_native"]);
+        assert_eq!(wasm_names, ["app_a", "app_a_extra"]);
+
+        let app_a = index.package_by_id("app_a").unwrap();
+        let app_a_extra = index.package_by_id("app_a_extra").unwrap();
+        let app_native = index.package_by_id("app_native").unwrap();
+        validate_application_membership(
+            &metadata.workspace_root,
+            &resolved.native_roots,
+            &resolved.wasm_roots,
+            &[app_a, app_a_extra],
+            &[CompileKind::Discovery, CompileKind::Wasm],
+        )
+        .expect("declared wasm app with additional package passes");
+        validate_application_membership(
+            &metadata.workspace_root,
+            &resolved.native_roots,
+            &resolved.wasm_roots,
+            &[app_native],
+            &[CompileKind::Discovery, CompileKind::Native],
+        )
+        .expect("declared native app passes");
+
+        // Wasm app missing from `wasm` is rejected.
+        let missing_wasm = validate_application_membership(
+            &metadata.workspace_root,
+            &resolved.native_roots,
+            &resolved.wasm_roots,
+            &[app_native],
+            &[CompileKind::Discovery, CompileKind::Wasm],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_wasm.contains("must also be listed in `[workspace.metadata.bimetal].wasm`"),
+            "{missing_wasm}"
+        );
+
+        // A package in `wasm` may also be linked by a native-only app (via
+        // `additional_packages`) or built with a temporary Python-only config.
+        validate_application_membership(
+            &metadata.workspace_root,
+            &resolved.native_roots,
+            &resolved.wasm_roots,
+            &[app_native, app_a_extra],
+            &[CompileKind::Discovery, CompileKind::Python],
+        )
+        .expect("python-only app sharing an additional_packages crate in wasm passes");
+        validate_application_membership(
+            &metadata.workspace_root,
+            &resolved.native_roots,
+            &resolved.wasm_roots,
+            &[app_a],
+            &[CompileKind::Discovery, CompileKind::Python],
+        )
+        .expect("wasm package built with a temporary python-only config passes");
+
+        // Unknown workspace package and binary-only crate are rejected.
+        let unknown = resolve_workspace_apps(
+            &index,
+            &WorkspaceSettings {
+                features: crate::config::WorkspaceFeatures::Workspace,
+                applications: vec!["missing".to_owned()],
+                wasm: Vec::new(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unknown.contains("is not a package of this Cargo workspace"),
+            "{unknown}"
+        );
+
+        let bin_only = resolve_workspace_apps(
+            &index,
+            &WorkspaceSettings {
+                features: crate::config::WorkspaceFeatures::Workspace,
+                applications: vec!["cli_bin".to_owned()],
+                wasm: Vec::new(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bin_only.contains("has no library target"), "{bin_only}");
     }
 }

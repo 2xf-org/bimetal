@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal"
-version = "202612.16.0"
+version = "202612.16.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-ir"
-version = "202612.16.0"
+version = "202612.16.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "bimetal-macros"
-version = "202612.16.0"
+version = "202612.16.1"
 dependencies = [
  "bimetal-ir",
  "heck",

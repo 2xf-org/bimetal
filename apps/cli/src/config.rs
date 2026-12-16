@@ -5,7 +5,7 @@
 //! `[generated]` subtree is reconstructed, which keeps configuration edits and
 //! comments stable across builds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::ops::Range;
@@ -21,7 +21,7 @@ use crate::paths;
 pub(super) const CONFIG_FILE: &str = "bimetal.toml";
 
 /// A host language that an application can generate a package for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Host {
     Python,
@@ -150,6 +150,12 @@ pub(crate) enum Backend {
 pub(crate) struct WorkspaceSettings {
     /// How Cargo features are resolved across the workspace's applications.
     pub(crate) features: WorkspaceFeatures,
+    /// Workspace Cargo packages participating in workspace feature unification:
+    /// every Bimetal application's primary package and any `additional_packages`
+    /// it links.
+    pub(crate) applications: Vec<String>,
+    /// Subset of `applications` linked by at least one WebAssembly application.
+    pub(crate) wasm: Vec<String>,
 }
 
 /// How Cargo features are resolved across a workspace's applications.
@@ -159,9 +165,9 @@ pub(crate) enum WorkspaceFeatures {
     /// Each application resolves its own Cargo features independently.
     #[default]
     Application,
-    /// Unify Cargo features across the workspace's Bimetal applications:
-    /// all of them for native builds, and the ones with a WebAssembly module
-    /// for WebAssembly builds.
+    /// Unify Cargo features across the packages declared in
+    /// `[workspace.metadata.bimetal]`: `applications` for native builds and
+    /// `wasm` for WebAssembly builds.
     Workspace,
 }
 
@@ -171,8 +177,9 @@ impl WorkspaceSettings {
     ///
     /// # Errors
     ///
-    /// Returns an error when `[workspace.metadata.bimetal]` is not a table or
-    /// contains unknown keys or invalid values.
+    /// Returns an error when `[workspace.metadata.bimetal]` is not a table,
+    /// contains unknown keys or invalid values, lists duplicate or inconsistent
+    /// packages, or sets `features = "workspace"` without listing `applications`.
     pub(crate) fn from_manifest(workspace_root: &Path, manifest: &toml::Table) -> Result<Self> {
         let Some(metadata) = manifest
             .get("workspace")
@@ -184,12 +191,48 @@ impl WorkspaceSettings {
             return Ok(Self::default());
         };
         let path = workspace_root.join("Cargo.toml");
-        metadata.clone().try_into().with_context(|| {
+        let settings: Self = metadata.clone().try_into().with_context(|| {
             format!(
                 "invalid [workspace.metadata.bimetal] table in {}",
                 path.display()
             )
-        })
+        })?;
+        settings.validate(&path)?;
+        Ok(settings)
+    }
+
+    fn validate(&self, manifest_path: &Path) -> Result<()> {
+        let mut applications = HashSet::with_capacity(self.applications.len());
+        for package in &self.applications {
+            if !applications.insert(package.as_str()) {
+                bail!(
+                    "[workspace.metadata.bimetal].applications in {} lists `{package}` more than once",
+                    manifest_path.display()
+                );
+            }
+        }
+        let mut wasm = HashSet::with_capacity(self.wasm.len());
+        for package in &self.wasm {
+            if !wasm.insert(package.as_str()) {
+                bail!(
+                    "[workspace.metadata.bimetal].wasm in {} lists `{package}` more than once",
+                    manifest_path.display()
+                );
+            }
+            if !applications.contains(package.as_str()) {
+                bail!(
+                    "[workspace.metadata.bimetal].wasm in {} lists `{package}`, which must also be listed in `applications`",
+                    manifest_path.display()
+                );
+            }
+        }
+        if self.features == WorkspaceFeatures::Workspace && self.applications.is_empty() {
+            bail!(
+                "[workspace.metadata.bimetal] in {} sets `features = \"workspace\"` without `applications`; list every participating workspace Cargo package in `applications` (and WebAssembly ones in `wasm`)",
+                manifest_path.display()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1016,11 +1059,60 @@ mod tests {
                 .features,
             WorkspaceFeatures::Application
         );
-        assert_eq!(
-            parse("[workspace.metadata.bimetal]\nfeatures = \"workspace\"\n")
-                .unwrap()
-                .features,
-            WorkspaceFeatures::Workspace
+        // Keeping declared package lists while toggling back to `application` is valid.
+        let toggled = parse(
+            "[workspace.metadata.bimetal]\nfeatures = \"application\"\napplications = [\"app-a\"]\nwasm = [\"app-a\"]\n",
+        )
+        .unwrap();
+        assert_eq!(toggled.features, WorkspaceFeatures::Application);
+        assert_eq!(toggled.applications, ["app-a"]);
+        assert_eq!(toggled.wasm, ["app-a"]);
+
+        let unified = parse(
+            "[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\"]\nwasm = [\"app-a\"]\n",
+        )
+        .unwrap();
+        assert_eq!(unified.features, WorkspaceFeatures::Workspace);
+        assert_eq!(unified.applications, ["app-a", "app-b"]);
+        assert_eq!(unified.wasm, ["app-a"]);
+
+        let missing_apps = format!(
+            "{:#}",
+            parse("[workspace.metadata.bimetal]\nfeatures = \"workspace\"\n").unwrap_err()
+        );
+        assert!(
+            missing_apps.contains("without `applications`"),
+            "{missing_apps}"
+        );
+
+        let dup_app = format!(
+            "{:#}",
+            parse(
+                "[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-a\"]\n"
+            )
+            .unwrap_err()
+        );
+        assert!(dup_app.contains("more than once"), "{dup_app}");
+
+        let dup_wasm = format!(
+            "{:#}",
+            parse(
+                "[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\"]\nwasm = [\"app-a\", \"app-a\"]\n"
+            )
+            .unwrap_err()
+        );
+        assert!(dup_wasm.contains("more than once"), "{dup_wasm}");
+
+        let orphan_wasm = format!(
+            "{:#}",
+            parse(
+                "[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\"]\nwasm = [\"app-b\"]\n"
+            )
+            .unwrap_err()
+        );
+        assert!(
+            orphan_wasm.contains("must also be listed in `applications`"),
+            "{orphan_wasm}"
         );
 
         let error = format!(

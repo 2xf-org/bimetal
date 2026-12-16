@@ -142,16 +142,40 @@ The rules:
 
 By default, each application builds through its own link crate, so Cargo resolves features for that application alone. When a workspace holds several applications and one depends on a crate that enables extra features on a shared dependency, Cargo compiles that dependency and `bimetal` again for that application.
 
-To resolve shared features once across the workspace, opt in from the workspace's root `Cargo.toml`:
+To resolve shared features once across the workspace, opt in from the workspace's root `Cargo.toml` and list the Cargo packages that participate:
 
 ```toml
 [workspace.metadata.bimetal]
 features = "workspace"
+applications = ["money", "tax", "invoices"]
+wasm = ["money", "invoices"]
 ```
 
-Native builds (contract discovery, Python extensions, and Node.js addons) unify features across every Bimetal application in the workspace. WebAssembly builds unify only across applications that build a WebAssembly module, so a Python-only or Node.js-only application never pulls native features into WebAssembly.
+`applications` lists every Bimetal application's primary package and any `additional_packages` it links, which native builds (contract discovery, Python extensions, and Node.js addons) unify across. `wasm` lists the subset linked by at least one WebAssembly application, so a Python-only or Node.js-only application never pulls native features into WebAssembly; a package can be in `wasm` and still be used by native-only applications. Listing both scopes in the root manifest means Bimetal never scans for sibling `bimetal.toml` files, so a partial checkout or Docker stage that has the workspace's `Cargo.toml` files and only some applications still resolves the same features and `source_fingerprint`. Each application checks its own membership when it builds or checks.
 
 Each application's link crate receives unified features only for dependencies it already reaches, so crates that only another application uses stay out of its build. Editing another application's Rust code leaves this application's `source_fingerprint` unchanged, while changing a shared feature in another application's manifest invalidates the affected builds.
+
+## Building, checking, and warming up a workspace
+
+Run one command across the whole workspace, or across selected applications, so Cargo metadata resolves once and dependencies build before dependents:
+
+```bash
+bimetal build --workspace
+bimetal check --workspace
+bimetal build --config crates/core/bimetal.toml --config crates/app/bimetal.toml
+```
+
+When `features = "workspace"` is set, applications in the same dependency wave compile through one shared synthetic Cargo workspace per target (`cargo build --lib -p ...`), scheduling all link crates in parallel under one shared jobserver while keeping single-application WebAssembly output reproducible.
+
+During local iteration, pass `--only python` (or `wasm` / `node`) to compile only the host you are testing, or `--fast` to build WebAssembly without LTO into a separate cache. Both leave `[generated]` in `bimetal.toml` unchanged until you run a full `bimetal build`.
+
+In Docker images, pre-compile third-party crates in a dependency layer before copying application sources or `bimetal.toml` files:
+
+```bash
+bimetal warmup --locked --only python --package invoices
+```
+
+When `[workspace.metadata.bimetal]` sets `features = "workspace"`, `bimetal warmup` resolves unified features from `applications` and `wasm` in the root `Cargo.toml`, compiles only external dependencies with Bimetal's exact wrapper flags, and leaves every workspace crate unbuilt so later `bimetal build --locked` layers hit the cache. Passing `--package` (repeatable) or `--config` narrows the compiled crates to those reachable from the selected packages while keeping the full workspace's unified features; omit both to warm every package in `applications` and `wasm`.
 
 ## Moving things later
 

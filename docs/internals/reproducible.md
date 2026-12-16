@@ -27,7 +27,7 @@ So Bimetal's rustc wrapper (`cargo/rustc_wrapper.rs`) replaces it, in the same c
 
 Bimetal's own flags, the path remaps, reach rustc through `bimetal` itself, which every build sets as `RUSTC_WRAPPER`. It adds them to each compilation that names the build's `--target`, so no build script or proc macro gets them, and then runs the user's own wrapper, if any.
 
-Cargo fingerprints neither, which is safe only because every remap names a directory by a location-free name. A new flag must not change what rustc writes for a crate Cargo already compiled. Flags only the link crate needs go after `--` in `cargo rustc`, which applies them to that crate alone. Profile settings for one target, like the Wasm size settings, go in `--config profile.release.*`, which changes only that build's cache.
+Cargo fingerprints neither, which is safe only because every remap names a directory by a location-free name. A new flag must not change what rustc writes for a crate Cargo already compiled. Flags only a link crate needs (such as macOS linker flags) pass through `BIMETAL_LINK_TARGETS` and are injected by the wrapper only when `CARGO_PKG_NAME` matches that link crate, so multi-application `cargo build --lib -p ...` invocations leave dependency crates untouched. Profile settings for one target, like the Wasm size settings, go in `--config profile.release.*`, which changes only that build's cache; `--fast` builds into a separate `wasm-fast-2` cache and never updates `[generated]` in `bimetal.toml`.
 
 ## Which inputs go where
 
@@ -44,7 +44,7 @@ Cargo's dep-info file beside each build's shared library or Wasm module lists th
 | Files git ignores, files outside the checkout, and Cargo's home | `.bimetal/native.json` |
 | Environment variables | `.bimetal/native.json` |
 
-`project::checkout` makes the split. Only what every checkout of a commit has on every host enters the source fingerprint, so a build on another host never changes `bimetal.toml`. Only what the application builds enters it too, so a change to another member of the workspace, or to a dependency that only another member uses, leaves the fingerprint alone, unless `[workspace.metadata.bimetal]` sets `features = "workspace"` and that member changes a shared feature. The Wasm build reads the same files on every host, so `inputs` comes out the same on each. An application without a Wasm module records what discovery read instead, which holds this rule only while no code for one operating system alone reads a file.
+`project::checkout` makes the split. Only what every checkout of a commit has on every host enters the source fingerprint, so a build on another host never changes `bimetal.toml`. Only what the application builds enters it too, so a change to another member of the workspace, or to a dependency that only another member uses, leaves the fingerprint alone, unless `[workspace.metadata.bimetal]` sets `features = "workspace"` and a declared package changes a shared feature. Because `[workspace.metadata.bimetal]` lists `applications` and `wasm` in the root `Cargo.toml`, the fingerprint doesn't depend on which sibling `bimetal.toml` files exist on disk. The Wasm build reads the same files on every host, so `inputs` comes out the same on each. An application without a Wasm module records what discovery read instead, which holds this rule only while no code for one operating system alone reads a file.
 
 ## Windows
 

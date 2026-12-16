@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use bimetal_ir::{CargoPackageId, Namespace};
 
 use crate::cargo::{self, ConfigFiles, Package as CargoPackage, Resolution, Toolchain};
-use crate::config::{Config, WorkspaceFeatures, WorkspaceSettings};
+use crate::config::{Config, WorkspaceSettings};
 use crate::output;
 
 use super::compile::CompileKind;
@@ -155,13 +155,13 @@ impl Resolving {
         }
     }
 
-    /// Return the workspace's `[workspace.metadata.bimetal].features` setting.
-    pub(super) fn workspace_features(
+    /// Return the workspace's `[workspace.metadata.bimetal]` settings.
+    pub(super) fn workspace_settings(
         &mut self,
         workspace_root: &Path,
-    ) -> Result<WorkspaceFeatures> {
+    ) -> Result<WorkspaceSettings> {
         let manifest = self.workspace_cache.workspace_manifest(workspace_root)?;
-        Ok(WorkspaceSettings::from_manifest(workspace_root, manifest)?.features)
+        WorkspaceSettings::from_manifest(workspace_root, manifest)
     }
 
     /// Compute unified Cargo features for one application, reusing the
@@ -171,6 +171,7 @@ impl Resolving {
     pub(super) fn unified_features(
         &mut self,
         index: &MetadataIndex<'_>,
+        workspace_settings: &WorkspaceSettings,
         configuration: &ConfigFiles,
         bimetal_dependency: &BimetalDependency,
         host: &str,
@@ -186,6 +187,7 @@ impl Resolving {
             self.unifier = Some(WorkspaceUnifier::new(
                 index,
                 manifest,
+                workspace_settings,
                 bimetal_dependency,
                 host,
             )?);
@@ -226,10 +228,21 @@ impl Resolving {
 
     /// Return whether Cargo, run in `root` with `configuration`, sees what it
     /// sees for the application that the build is for.
-    fn shares_context(&self, root: &Path, configuration: &ConfigFiles) -> bool {
+    pub(super) fn shares_context(&self, root: &Path, configuration: &ConfigFiles) -> bool {
         self.build
             .as_ref()
             .is_some_and(|(build, _)| *build == CargoContext::new(root, configuration))
+    }
+
+    /// Borrow the shared workspace file/manifest cache for multi-app commands.
+    pub(super) fn workspace_cache_mut(&mut self) -> &mut checkout::WorkspaceCache {
+        &mut self.workspace_cache
+    }
+
+    /// Clear cached resolved dependency applications between topological build
+    /// waves so later waves read freshly updated `bimetal.toml` records.
+    pub(super) fn clear_resolved(&mut self) {
+        self.resolved.clear();
     }
 }
 

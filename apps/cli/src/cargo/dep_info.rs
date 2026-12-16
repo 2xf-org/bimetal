@@ -87,9 +87,17 @@ pub(crate) fn base_directory(directory: &Path, config: &ConfigFiles) -> Option<P
 ///
 /// Only a library sits in `deps/` with the hash in its name, so the link
 /// crate, whose environment Bimetal sets, and build scripts, which read the
-/// environment when they run, add no dep-info file.
+/// environment when they run, add no dep-info file. When `allowed_packages`
+/// is `Some`, only packages in that set are included (for multi-app builds).
 #[must_use]
-pub(crate) fn local_records(messages: &[CargoMessage]) -> Vec<PathBuf> {
+pub(crate) fn local_records(
+    messages: &[CargoMessage],
+    allowed_packages: Option<&BTreeSet<String>>,
+) -> Vec<PathBuf> {
+    let matches = |package_id: &str| {
+        package_id.contains("path+file://")
+            && allowed_packages.is_none_or(|allowed| allowed.contains(package_id))
+    };
     let mut records = Vec::new();
     for message in messages {
         match message {
@@ -97,13 +105,13 @@ pub(crate) fn local_records(messages: &[CargoMessage]) -> Vec<PathBuf> {
                 package_id,
                 target,
                 filenames,
-            } if package_id.contains("path+file://") => {
+            } if matches(package_id) => {
                 records.extend(library_dep_info(&target.name, filenames));
             }
             CargoMessage::BuildScriptExecuted {
                 package_id,
                 out_dir,
-            } if package_id.contains("path+file://") && !out_dir.is_empty() => {
+            } if matches(package_id) && !out_dir.is_empty() => {
                 records.push(Path::new(out_dir).with_file_name("output"));
             }
             _ => {}
@@ -336,7 +344,7 @@ mod tests {
         .collect();
 
         assert_eq!(
-            local_records(&messages),
+            local_records(&messages, None),
             [
                 PathBuf::from("/t/debug/deps/my_app-1a2b.d"),
                 PathBuf::from("/t/debug/deps/macros-3c4d.d"),
