@@ -228,10 +228,21 @@ impl Resolving {
 
     /// Return whether Cargo, run in `root` with `configuration`, sees what it
     /// sees for the application that the build is for.
-    fn shares_context(&self, root: &Path, configuration: &ConfigFiles) -> bool {
+    pub(super) fn shares_context(&self, root: &Path, configuration: &ConfigFiles) -> bool {
         self.build
             .as_ref()
             .is_some_and(|(build, _)| *build == CargoContext::new(root, configuration))
+    }
+
+    /// Borrow the shared workspace file/manifest cache for multi-app commands.
+    pub(super) fn workspace_cache_mut(&mut self) -> &mut checkout::WorkspaceCache {
+        &mut self.workspace_cache
+    }
+
+    /// Clear cached resolved dependency applications between topological build
+    /// waves so later waves read freshly updated `bimetal.toml` records.
+    pub(super) fn clear_resolved(&mut self) {
+        self.resolved.clear();
     }
 }
 

@@ -1017,6 +1017,216 @@ fn reachable_ids<'a>(
     visited
 }
 
+/// Resolve every external (non-workspace-member) normal and build dependency
+/// reachable from `root_packages` (plus `bimetal`) for `kind`, with the exact
+/// Cargo features resolved by `cargo tree`.
+///
+/// Any crate that is itself a workspace member or transitively depends on a
+/// workspace member (for example through `[patch]`) is excluded so warmup
+/// builds never compile workspace crates.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_external_dependencies(
+    index: &MetadataIndex<'_>,
+    workspace_manifest: &toml::Table,
+    configuration: &ConfigFiles,
+    bimetal_dependency: &BimetalDependency,
+    bimetal_id: &str,
+    host: &str,
+    root_packages: &[&CargoPackage],
+    kind: CompileKind,
+    resolution: Resolution,
+) -> Result<TargetFeatures> {
+    let workspace_root = &index.metadata.workspace_root;
+    let mut roots_by_id: BTreeMap<String, RootPackage> = BTreeMap::new();
+    for package in root_packages {
+        let manifest_dir = package
+            .manifest_path
+            .parent()
+            .with_context(|| {
+                format!(
+                    "{} has no parent directory",
+                    package.manifest_path.display()
+                )
+            })?
+            .to_path_buf();
+        roots_by_id.insert(
+            package.id.clone(),
+            RootPackage {
+                id: package.id.clone(),
+                name: package.name.clone(),
+                manifest_dir,
+            },
+        );
+    }
+    let roots: Vec<RootPackage> = roots_by_id.into_values().collect();
+    let link_crates = link::link_crates_directory(&index.metadata.target_directory, workspace_root);
+    let probe_dir = link_crates
+        .join("warmup-probe")
+        .join(link::kind_subdir(kind));
+    output::persist(&probe_dir.join("src").join("lib.rs"), b"")?;
+
+    let manifest_path = probe_dir.join("Cargo.toml");
+    let rendered = render_unify_manifest(
+        scope_for_kind(kind),
+        &roots,
+        bimetal_dependency,
+        workspace_manifest,
+        workspace_root,
+    )?;
+    output::persist(&manifest_path, rendered.as_bytes())?;
+
+    let workspace_lock = workspace_root.join("Cargo.lock");
+    let lock_path = probe_dir.join("Cargo.lock");
+    let lock_stamp_path = probe_dir.join(".bimetal-lock-stamp");
+    let seed_resolution = Resolution {
+        locked: false,
+        offline: resolution.offline,
+    };
+    if workspace_lock.is_file() {
+        let lock_stamp = scope_lock_stamp(&rendered, &workspace_lock, configuration, resolution)?;
+        let cache_hit = lock_path.is_file()
+            && fs::read_to_string(&lock_stamp_path)
+                .ok()
+                .is_some_and(|stored| stored.trim() == lock_stamp);
+        if !cache_hit {
+            let _ = fs::remove_file(&lock_stamp_path);
+            fs::copy(&workspace_lock, &lock_path)
+                .context("failed to seed the Bimetal warmup probe lockfile")?;
+            let _ = cargo::metadata(&manifest_path, workspace_root, seed_resolution)
+                .context("failed to resolve the Bimetal warmup probe manifest")?;
+            output::persist(&lock_stamp_path, format!("{lock_stamp}\n").as_bytes())?;
+        }
+    } else {
+        let _ = fs::remove_file(&lock_stamp_path);
+        let _ = cargo::metadata(&manifest_path, workspace_root, seed_resolution)
+            .context("failed to resolve the Bimetal warmup probe manifest")?;
+    }
+
+    let (target, host_feature) = match kind {
+        CompileKind::Discovery => (host, None),
+        CompileKind::Python => (host, Some("bimetal/python")),
+        CompileKind::Native => (host, Some("bimetal/node")),
+        CompileKind::Wasm => (WASM_TARGET, None),
+    };
+    let tree_resolution = Resolution {
+        locked: true,
+        offline: resolution.offline,
+    };
+    let tree = cargo::tree(
+        &manifest_path,
+        workspace_root,
+        target,
+        host_feature,
+        tree_resolution,
+    )
+    .with_context(|| {
+        format!(
+            "failed to resolve third-party dependencies for the {}",
+            kind.label()
+        )
+    })?;
+    let graph = parse_cargo_tree(&tree, index)?;
+
+    let workspace_members: HashSet<&str> = index
+        .metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut seeds: Vec<NodeKey> = roots
+        .iter()
+        .map(|root| NodeKey {
+            package_id: root.id.clone(),
+            is_host: false,
+        })
+        .collect();
+    seeds.push(NodeKey {
+        package_id: bimetal_id.to_owned(),
+        is_host: false,
+    });
+    let reachable = reachable_nodes(&graph.edges, &seeds);
+
+    // Exclude any node that reaches a workspace member so warmup never compiles
+    // workspace crates (even via `[patch]`).
+    let mut reverse: BTreeMap<NodeKey, Vec<NodeKey>> = BTreeMap::new();
+    for (from, targets) in &graph.edges {
+        for to in targets {
+            reverse.entry(to.clone()).or_default().push(from.clone());
+        }
+    }
+    let mut tainted: BTreeSet<NodeKey> = BTreeSet::new();
+    let mut taint_queue: VecDeque<NodeKey> = VecDeque::new();
+    for key in &reachable {
+        if workspace_members.contains(key.package_id.as_str()) && tainted.insert(key.clone()) {
+            taint_queue.push_back(key.clone());
+        }
+    }
+    while let Some(node) = taint_queue.pop_front() {
+        if let Some(parents) = reverse.get(&node) {
+            for parent in parents {
+                if tainted.insert(parent.clone()) {
+                    taint_queue.push_back(parent.clone());
+                }
+            }
+        }
+    }
+
+    let mut normal = Vec::new();
+    let mut build = Vec::new();
+    for key in reachable {
+        if tainted.contains(&key) {
+            continue;
+        }
+        let Some(package) = index.package_by_id(&key.package_id) else {
+            continue;
+        };
+        if !has_warmup_library(package) {
+            continue;
+        }
+        let Some(source) = dependency_source(package, configuration)? else {
+            continue;
+        };
+        let features = graph.features.get(&key);
+        let default_features =
+            features.is_some_and(|list| list.iter().any(|feature| feature == "default"));
+        let explicit_features: Vec<String> = features
+            .map(|list| {
+                list.iter()
+                    .filter(|feature| feature.as_str() != "default")
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dependency = UnifiedDependency {
+            package: package.name.clone(),
+            version: package.version.clone(),
+            default_features,
+            features: explicit_features,
+            source,
+            package_id: package.id.clone(),
+        };
+        if key.is_host {
+            build.push(dependency);
+        } else {
+            normal.push(dependency);
+        }
+    }
+    normal.sort();
+    build.sort();
+    Ok(TargetFeatures { normal, build })
+}
+
+/// Return whether `package` exposes a library or proc-macro target that a warmup
+/// manifest can link in `[dependencies]` or `[build-dependencies]`.
+fn has_warmup_library(package: &CargoPackage) -> bool {
+    package.targets.iter().any(|target| {
+        target
+            .kind
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"))
+    })
+}
+
 /// Return whether `package` exposes a library or proc-macro target that a Cargo
 /// manifest can declare in `[dependencies]` or `[build-dependencies]`.
 fn has_dependable_library(package: &CargoPackage) -> bool {

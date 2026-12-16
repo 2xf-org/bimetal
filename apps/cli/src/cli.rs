@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+
+use crate::project::CompileKind;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,15 +31,70 @@ pub(crate) enum Command {
     Build(BuildArgs),
     /// Check that the generated files match the Rust sources.
     Check(CheckArgs),
+    /// Pre-compile third-party crates for Bimetal's link crates without
+    /// building workspace packages or modifying `bimetal.toml`.
+    Warmup(WarmupArgs),
 }
 
-/// Arguments for commands that operate on an existing application.
+/// Host target selectable with `bimetal build --only`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum BuildTarget {
+    /// Python CPython extension and generated package.
+    Python,
+    /// WebAssembly module and generated npm package.
+    Wasm,
+    /// Native Node.js addon and generated npm package.
+    Node,
+}
+
+impl BuildTarget {
+    /// Convert into the internal [`CompileKind`].
+    #[must_use]
+    pub(crate) const fn compile_kind(self) -> CompileKind {
+        match self {
+            Self::Python => CompileKind::Python,
+            Self::Wasm => CompileKind::Wasm,
+            Self::Node => CompileKind::Native,
+        }
+    }
+}
+
+/// Build target selectable with `bimetal warmup --only`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum WarmupTarget {
+    /// Third-party dependencies for Python extensions.
+    Python,
+    /// Third-party dependencies for WebAssembly modules.
+    Wasm,
+    /// Third-party dependencies for Node.js addons.
+    Node,
+    /// Third-party dependencies for contract discovery (`bimetal check`).
+    Discovery,
+}
+
+impl WarmupTarget {
+    /// Convert into the internal [`CompileKind`].
+    #[must_use]
+    pub(crate) const fn compile_kind(self) -> CompileKind {
+        match self {
+            Self::Python => CompileKind::Python,
+            Self::Wasm => CompileKind::Wasm,
+            Self::Node => CompileKind::Native,
+            Self::Discovery => CompileKind::Discovery,
+        }
+    }
+}
+
+/// Arguments for commands that operate on one or more applications.
 #[derive(Debug, Args)]
 pub(crate) struct ProjectArgs {
-    /// The application's `bimetal.toml`, or its directory [default: the
+    /// One or more `bimetal.toml` files, or their directories [default: the
     /// `bimetal.toml` of the current directory or its nearest parent].
     #[arg(long, value_name = "PATH")]
-    pub(crate) config: Option<PathBuf>,
+    pub(crate) config: Vec<PathBuf>,
+    /// Operate on every Bimetal application in the current Cargo workspace.
+    #[arg(long, conflicts_with = "config")]
+    pub(crate) workspace: bool,
     /// Fail rather than update Cargo.lock.
     #[arg(long)]
     pub(crate) locked: bool,
@@ -57,6 +114,15 @@ pub(crate) struct BuildArgs {
     /// Compile everything even when the fingerprints match.
     #[arg(long)]
     pub(crate) force: bool,
+    /// Use fast local optimization (`opt-level = 1`, no LTO) for WebAssembly
+    /// without updating `[generated]` in `bimetal.toml`.
+    #[arg(long)]
+    pub(crate) fast: bool,
+    /// Build only the named target(s) (`python`, `wasm`, `node`), leaving
+    /// `[generated]` in `bimetal.toml` untouched when an enabled host is
+    /// skipped.
+    #[arg(long, value_enum, value_name = "TARGET")]
+    pub(crate) only: Vec<BuildTarget>,
 }
 
 /// Arguments for `bimetal check`.
@@ -68,6 +134,19 @@ pub(crate) struct CheckArgs {
     /// every committed generated file.
     #[arg(long)]
     pub(crate) rebuild: bool,
+}
+
+/// Arguments for `bimetal warmup`.
+#[derive(Debug, Args)]
+pub(crate) struct WarmupArgs {
+    #[command(flatten)]
+    pub(crate) project: ProjectArgs,
+    /// Warm only the named target(s) (`python`, `wasm`, `node`, `discovery`).
+    #[arg(long, value_enum, value_name = "TARGET")]
+    pub(crate) only: Vec<WarmupTarget>,
+    /// Warm the `--fast` WebAssembly cache instead of release WebAssembly.
+    #[arg(long)]
+    pub(crate) fast: bool,
 }
 
 /// Arguments for `bimetal new`.
@@ -141,5 +220,67 @@ mod tests {
             panic!("expected new command");
         };
         assert_eq!(args.tag.as_deref(), Some("v1.0.0"));
+    }
+
+    #[test]
+    fn build_and_check_accept_multiple_configs_or_workspace() {
+        let parsed = Cli::try_parse_from([
+            "bimetal",
+            "check",
+            "--config",
+            "a/bimetal.toml",
+            "--config",
+            "b/bimetal.toml",
+        ])
+        .expect("parse repeated --config");
+        let Command::Check(args) = parsed.command else {
+            panic!("expected check command");
+        };
+        assert_eq!(
+            args.project.config,
+            [
+                PathBuf::from("a/bimetal.toml"),
+                PathBuf::from("b/bimetal.toml")
+            ]
+        );
+        assert!(
+            Cli::try_parse_from([
+                "bimetal",
+                "build",
+                "--workspace",
+                "--config",
+                "a/bimetal.toml"
+            ])
+            .is_err()
+        );
+        let parsed = Cli::try_parse_from([
+            "bimetal",
+            "build",
+            "--workspace",
+            "--only",
+            "python",
+            "--fast",
+        ])
+        .expect("parse workspace build with --only and --fast");
+        let Command::Build(args) = parsed.command else {
+            panic!("expected build command");
+        };
+        assert!(args.project.workspace);
+        assert!(args.fast);
+        assert_eq!(args.only, [BuildTarget::Python]);
+    }
+
+    #[test]
+    fn warmup_parses_targets_and_flags() {
+        let parsed = Cli::try_parse_from([
+            "bimetal", "warmup", "--locked", "--only", "python", "--only", "wasm", "--fast",
+        ])
+        .expect("parse warmup");
+        let Command::Warmup(args) = parsed.command else {
+            panic!("expected warmup command");
+        };
+        assert!(args.project.locked);
+        assert!(args.fast);
+        assert_eq!(args.only, [WarmupTarget::Python, WarmupTarget::Wasm]);
     }
 }

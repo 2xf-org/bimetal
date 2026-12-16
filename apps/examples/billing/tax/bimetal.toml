@@ -12,7 +12,7 @@ backend = "node"
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "592700e144797188ff2fb5d6f6111421"
+source_fingerprint = "d5434814be246b244341271c5dc9af76"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "6b2fbed694ccb43229cbe61be3f621c5"

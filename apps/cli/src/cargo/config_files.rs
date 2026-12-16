@@ -84,12 +84,20 @@ impl ConfigFiles {
             .find_map(|file| Some(file.root.join(value_at(&file.table, key)?.as_str()?)))
     }
 
-    /// Return whether a file sets the dotted key, such as `build.jobs`.
+    /// Return the configured `build.jobs` limit from `.cargo/config.toml`,
+    /// resolving negative offsets and `"default"` against `cores`.
     #[must_use]
-    pub(crate) fn sets(&self, key: &[&str]) -> bool {
+    pub(crate) fn jobs(&self, cores: usize) -> Option<usize> {
         self.files
             .iter()
-            .any(|file| value_at(&file.table, key).is_some())
+            .rev()
+            .find_map(|file| match value_at(&file.table, &["build", "jobs"])? {
+                Value::Integer(value) => isize::try_from(*value)
+                    .ok()
+                    .and_then(|signed| super::jobserver::jobs_from_signed(signed, cores)),
+                Value::String(value) => super::jobserver::parse_jobs_spec(value, cores),
+                _ => None,
+            })
     }
 
     /// Return the program that Cargo, running in `directory`, runs as one of

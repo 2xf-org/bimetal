@@ -78,7 +78,6 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         quote! {
             const HAS_RULES: bool = true;
 
-            #[inline]
             fn check_rules(
                 &self,
             ) -> ::core::result::Result<(), ::bimetal::runtime::ValueError> {
@@ -134,7 +133,6 @@ fn struct_shape(attrs: &[Attribute], ident: &Ident, data: &DataStruct) -> syn::R
                 ));
             }
             let fields = model_fields(fields, serde.rename_all, None)?;
-            let definitions = fields.iter().map(|field| &field.definition);
             let needs_check = fields.iter().any(|field| !field.is_rule_free());
             let check = needs_check.then(|| {
                 let checks = fields.iter().map(|field| {
@@ -143,12 +141,15 @@ fn struct_shape(attrs: &[Attribute], ident: &Ident, data: &DataStruct) -> syn::R
                 });
                 quote!(#(#checks)*)
             });
-            Ok(ModelShape {
-                shape: quote!(::bimetal::ir::TypeShape::Struct {
+            let shape = if let Some(specs) = all_simple_specs(&fields) {
+                quote!(::bimetal::registry::simple_struct(&[#(#specs),*]))
+            } else {
+                let definitions = fields.iter().map(|field| &field.definition);
+                quote!(::bimetal::ir::TypeShape::Struct {
                     fields: vec![#(#definitions),*],
-                }),
-                check,
-            })
+                })
+            };
+            Ok(ModelShape { shape, check })
         }
         Fields::Unnamed(fields) if fields.unnamed.len() == 1 && serde.transparent => {
             let field = fields
@@ -206,15 +207,19 @@ fn enum_shape(attrs: &[Attribute], data: &DataEnum) -> syn::Result<ModelShape> {
         .iter()
         .map(|variant| variant_tokens(variant, &serde))
         .collect::<syn::Result<_>>()?;
-    let definitions = variants.iter().map(|variant| &variant.definition);
     let Some(tag) = serde.tag else {
+        let specs = variants.iter().map(|variant| {
+            variant
+                .unit_spec
+                .as_ref()
+                .expect("string enum variants are all unit")
+        });
         return Ok(ModelShape {
-            shape: quote!(::bimetal::ir::TypeShape::StringEnum {
-                variants: vec![#(#definitions),*],
-            }),
+            shape: quote!(::bimetal::registry::string_enum(&[#(#specs),*])),
             check: None,
         });
     };
+    let definitions = variants.iter().map(|variant| &variant.definition);
     // An enum without variants or with only rule-free variants skips checking.
     let check = variants.iter().any(|variant| variant.needs_check).then(|| {
         let arms = variants.iter().map(|variant| &variant.check_arm);
@@ -238,6 +243,9 @@ fn enum_shape(attrs: &[Attribute], data: &DataEnum) -> syn::Result<ModelShape> {
 struct ModelVariant {
     /// The construction of the variant's `bimetal::ir::EnumVariantDef`.
     definition: TokenStream2,
+    /// Static `bimetal::registry::UnitVariantSpec` initializer for unit
+    /// variants.
+    unit_spec: Option<TokenStream2>,
     /// The `match` arm that checks the variant's fields.
     check_arm: TokenStream2,
     /// Whether this variant can hold any rule.
@@ -279,23 +287,31 @@ fn variant_tokens(variant: &Variant, serde: &SerdeContainer) -> syn::Result<Mode
             ));
         }
     };
-    let definition = if fields.is_empty() {
-        quote!(::bimetal::registry::unit_variant_def(
+    let (definition, unit_spec) = if fields.is_empty() {
+        let unit_spec = quote!(::bimetal::registry::UnitVariantSpec {
+            rust_name: #rust_name,
+            wire_name: #wire_name,
+            docs: #docs,
+        });
+        let definition = quote!(::bimetal::registry::unit_variant_def(
             #rust_name,
             #wire_name,
             #docs,
-        ))
+        ));
+        (definition, Some(unit_spec))
     } else {
-        let definitions = fields.iter().map(|field| &field.definition);
-        quote!(::bimetal::registry::enum_variant_def(
+        let field_vec = render_field_vec(&fields);
+        let definition = quote!(::bimetal::registry::enum_variant_def(
             #rust_name,
             #wire_name,
             #docs,
-            vec![#(#definitions),*],
-        ))
+            #field_vec,
+        ));
+        (definition, None)
     };
     Ok(ModelVariant {
         definition,
+        unit_spec,
         check_arm,
         needs_check,
     })
@@ -389,7 +405,7 @@ fn external_variant_tokens(variant: &Variant, serde: &SerdeContainer) -> syn::Re
         Fields::Named(fields) => {
             let fields = model_fields(fields, serde.rename_all_fields, Some(&rust_name))?;
             let needs_check = fields.iter().any(|field| !field.is_rule_free());
-            let definitions = fields.iter().map(|field| &field.definition);
+            let field_vec = render_field_vec(&fields);
             let check_arm = if needs_check {
                 let (bindings, pattern) = types::field_bindings(&fields);
                 let checks = fields
@@ -411,7 +427,7 @@ fn external_variant_tokens(variant: &Variant, serde: &SerdeContainer) -> syn::Re
             };
             (
                 quote!(::bimetal::ir::VariantPayload::Fields {
-                    fields: vec![#(#definitions),*],
+                    fields: #field_vec,
                 }),
                 check_arm,
                 needs_check,
@@ -425,9 +441,30 @@ fn external_variant_tokens(variant: &Variant, serde: &SerdeContainer) -> syn::Re
             #docs,
             #payload,
         )),
+        unit_spec: None,
         check_arm,
         needs_check,
     })
+}
+
+/// Return static `SimpleFieldSpec` tokens when every field in `fields` is
+/// unconstrained and default-free.
+fn all_simple_specs(fields: &[ModelField]) -> Option<Vec<&TokenStream2>> {
+    fields
+        .iter()
+        .map(|field| field.simple_spec.as_ref())
+        .collect()
+}
+
+/// Render a `Vec<FieldDef>` expression, using a compact static slice when all
+/// fields are simple.
+fn render_field_vec(fields: &[ModelField]) -> TokenStream2 {
+    if let Some(specs) = all_simple_specs(fields) {
+        quote!(::bimetal::registry::simple_fields(&[#(#specs),*]))
+    } else {
+        let definitions = fields.iter().map(|field| &field.definition);
+        quote!(vec![#(#definitions),*])
+    }
 }
 
 /// Refuse `#[bimetal(...)]` on a variant, where the derive would read no rule.
@@ -458,4 +495,77 @@ fn model_fields(
         model_fields.extend(types::field_tokens(field, rename_all, variant)?);
     }
     Ok(model_fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand_str(source: &str) -> String {
+        let input: DeriveInput = syn::parse_str(source).expect("parse derive input");
+        expand(&input).expect("expand model").to_string()
+    }
+
+    #[test]
+    fn simple_struct_uses_static_table_and_skips_rule_checks() {
+        let expanded = expand_str(
+            r#"
+            struct Point {
+                x: f64,
+                y: f64,
+                label: Option<String>,
+            }
+            "#,
+        );
+        assert!(
+            expanded.contains("simple_struct"),
+            "expected static simple_struct table:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("fn check_rules"),
+            "rule-free struct should inherit default check_rules:\n{expanded}"
+        );
+    }
+
+    #[test]
+    fn constrained_struct_emits_non_inline_check_rules() {
+        let expanded = expand_str(
+            r#"
+            struct Account {
+                #[bimetal(min_length = 1)]
+                name: String,
+                balance: i64,
+            }
+            "#,
+        );
+        assert!(
+            expanded.contains("fn check_rules"),
+            "expected check_rules for constrained struct:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("# [inline]"),
+            "generated check_rules must not carry #[inline]:\n{expanded}"
+        );
+    }
+
+    #[test]
+    fn string_enum_uses_static_unit_variant_table() {
+        let expanded = expand_str(
+            r#"
+            #[serde(rename_all = "snake_case")]
+            enum Status {
+                Pending,
+                Completed,
+            }
+            "#,
+        );
+        assert!(
+            expanded.contains("string_enum") && expanded.contains("UnitVariantSpec"),
+            "expected static string_enum table:\n{expanded}"
+        );
+        assert!(
+            !expanded.contains("fn check_rules"),
+            "string enum should inherit default check_rules:\n{expanded}"
+        );
+    }
 }

@@ -245,12 +245,53 @@ pub(crate) fn reconcile_generated_files(
     // Previous files are where their records say, so a project that moved
     // leaves its old files behind as stale.
     let previous = owned_files(root, &config.generated)?;
+    apply_plan(&plan, &previous)?;
+
+    let mut published = plan.ownership;
+    published.output_fingerprint = Some(fingerprint::output_fingerprint_bytes(
+        plan.files.values().map(|file| {
+            (
+                file.owned.host,
+                file.owned.relative.as_path(),
+                file.contents,
+            )
+        }),
+    )?);
+    write_ownership(config, &published)?;
+    Ok(published)
+}
+
+/// Write staged files for a subset of hosts (used by `--only` and `--fast`
+/// builds) without modifying `[generated]` in `bimetal.toml` or touching
+/// unselected hosts' files.
+pub(crate) fn write_partial_generated_files(
+    stage: &StagedTree,
+    hosts: &[&HostPackage],
+    sources: &Sources,
+    dependencies: &HostDependencies,
+    exports: &Exports,
+    config: &Config,
+) -> Result<GeneratedState> {
+    let root = config.root();
+    let plan = GeneratedPlan::from_staged(stage, root, hosts, sources, dependencies, exports)?;
+    let selected_hosts: HashSet<Host> = hosts.iter().map(|package| package.host).collect();
+    let previous: BTreeMap<PathBuf, OwnedFile> = owned_files(root, &config.generated)?
+        .into_iter()
+        .filter(|(_, owned)| selected_hosts.contains(&owned.host))
+        .collect();
+    apply_plan(&plan, &previous)?;
+    Ok(plan.ownership)
+}
+
+/// Validate destination ownership, write changed files, remove stale Bimetal
+/// files from `previous`, and prune empty directories left behind.
+fn apply_plan(plan: &GeneratedPlan<'_>, previous: &BTreeMap<PathBuf, OwnedFile>) -> Result<()> {
     let installed = implied_native_artifacts(plan.files.values().map(|file| &file.owned));
     // A stale path is deleted only when it is Bimetal's: a generated file by
     // its banner, a native artifact by its name.
     let mut stale = BTreeMap::new();
     let current = |path: &Path| plan.files.contains_key(path) || installed.contains_key(path);
-    for (path, file) in &previous {
+    for (path, file) in previous {
         if !current(path) && is_regular_file(path)? && is_generated(path)? {
             stale.insert(path.clone(), file.clone());
         }
@@ -260,7 +301,7 @@ pub(crate) fn reconcile_generated_files(
             stale.insert(path, file);
         }
     }
-    validate_destinations(&plan, &previous, &stale)?;
+    validate_destinations(plan, previous, &stale)?;
 
     let mut created_dirs = HashSet::new();
     let mut read_buffer = Vec::new();
@@ -275,20 +316,7 @@ pub(crate) fn reconcile_generated_files(
     for path in stale.keys() {
         fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
     }
-    cleanup_empty_directories(stale.values())?;
-
-    let mut published = plan.ownership;
-    published.output_fingerprint = Some(fingerprint::output_fingerprint_bytes(
-        plan.files.values().map(|file| {
-            (
-                file.owned.host,
-                file.owned.relative.as_path(),
-                file.contents,
-            )
-        }),
-    )?);
-    write_ownership(config, &published)?;
-    Ok(published)
+    cleanup_empty_directories(stale.values())
 }
 
 /// Reject all user-owned collisions before any project path is mutated.

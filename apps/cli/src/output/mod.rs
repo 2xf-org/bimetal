@@ -26,9 +26,9 @@ pub(crate) use native::{
 };
 pub(crate) use publish::{
     OutOfSync, StagedHost, StagedTree, check_generated_files, check_records,
-    reconcile_generated_files,
+    reconcile_generated_files, write_partial_generated_files,
 };
-pub(crate) use scratch::{persist, project_lock, write};
+pub(crate) use scratch::{ProjectLock, persist, project_lock, write};
 
 /// The text that the first line of every generated text file contains, and
 /// that marks a file as Bimetal's to replace.

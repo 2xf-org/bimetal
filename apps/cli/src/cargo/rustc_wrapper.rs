@@ -16,6 +16,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use bimetal_ir::hash;
+use serde::{Deserialize, Serialize};
 
 /// The variable that holds Bimetal's flags for the wrapper, separated as in
 /// `CARGO_ENCODED_RUSTFLAGS`. A `bimetal` process that has it is the wrapper.
@@ -24,11 +25,27 @@ const FLAGS: &str = "BIMETAL_RUSTC_FLAGS";
 /// The variable that names the user's own wrapper.
 const USER_WRAPPER: &str = "BIMETAL_RUSTC_WRAPPER";
 
+/// Per-link-crate linker flags injected only when compiling a matching link
+/// crate (for example macOS `-Wl,-install_name` and `-undefined dynamic_lookup`).
+const LINK_TARGETS: &str = "BIMETAL_LINK_TARGETS";
+
 /// The separator of the flags in [`FLAGS`].
 const SEPARATOR: &str = "\u{1f}";
 
+/// Per-link-crate rustc flags injected by [`run`] when Cargo compiles
+/// `package_name`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LinkTargetOverride {
+    /// Cargo package name of the synthetic link crate (`bimetal-link-<key>`).
+    pub(crate) package_name: String,
+    /// Extra rustc arguments (such as macOS linker flags) applied only to this
+    /// link crate.
+    pub(crate) link_args: Vec<String>,
+}
+
 /// Make the Cargo build `command` run rustc through this executable, which
-/// adds `flags`, and then through `user_wrapper`.
+/// adds `flags`, applies any per-link-crate `overrides`, and then runs through
+/// `user_wrapper`.
 ///
 /// # Errors
 ///
@@ -36,12 +53,20 @@ const SEPARATOR: &str = "\u{1f}";
 pub(crate) fn wrap(
     command: &mut Command,
     flags: &[String],
+    overrides: &[LinkTargetOverride],
     user_wrapper: Option<&Path>,
 ) -> Result<()> {
     let executable = env::current_exe().context("cannot find the bimetal executable")?;
     command
         .env("RUSTC_WRAPPER", executable)
         .env(FLAGS, flags.join(SEPARATOR));
+    if overrides.is_empty() {
+        command.env_remove(LINK_TARGETS);
+    } else {
+        let encoded = serde_json::to_string(overrides)
+            .context("failed to serialize per-link-crate rustc overrides")?;
+        command.env(LINK_TARGETS, encoded);
+    }
     match user_wrapper {
         Some(wrapper) => command.env(USER_WRAPPER, wrapper),
         None => command.env_remove(USER_WRAPPER),
@@ -96,10 +121,35 @@ pub(crate) fn run() -> Option<i32> {
         }
         command.args(&arguments);
         command.args(&flags);
+        if let Ok(package_name) = env::var("CARGO_PKG_NAME")
+            && let Some(target_override) = matching_override(&package_name)
+        {
+            command.args(&target_override.link_args);
+        }
     } else {
         command.args(&arguments);
     }
     Some(execute(command, &program))
+}
+
+/// Return the [`LinkTargetOverride`] for `package_name` from [`LINK_TARGETS`],
+/// skipping JSON parsing for dependency crates whose names are not present.
+#[must_use]
+fn matching_override(package_name: &str) -> Option<LinkTargetOverride> {
+    let encoded = env::var(LINK_TARGETS).ok()?;
+    parse_matching_override(&encoded, package_name)
+}
+
+/// Parse `encoded` JSON overrides and return the one for `package_name`, if any.
+#[must_use]
+fn parse_matching_override(encoded: &str, package_name: &str) -> Option<LinkTargetOverride> {
+    if !encoded.contains(package_name) {
+        return None;
+    }
+    let overrides: Vec<LinkTargetOverride> = serde_json::from_str(encoded).ok()?;
+    overrides
+        .into_iter()
+        .find(|entry| entry.package_name == package_name)
 }
 
 /// Read every `@path` response file named in `arguments` once.
@@ -413,5 +463,33 @@ mod tests {
                 "--crate-name\napp\n-C\nmetadata={metadata}\n--target\nwasm32-unknown-unknown\n"
             )
         );
+    }
+
+    #[test]
+    fn link_target_overrides_match_only_named_link_crates() {
+        let overrides = vec![
+            LinkTargetOverride {
+                package_name: "bimetal-link-aaaa".to_owned(),
+                link_args: vec![
+                    "-C".to_owned(),
+                    "link-arg=-Wl,-install_name,@rpath/native.abi3.so".to_owned(),
+                ],
+            },
+            LinkTargetOverride {
+                package_name: "bimetal-link-bbbb".to_owned(),
+                link_args: vec!["-C".to_owned(), "strip=none".to_owned()],
+            },
+        ];
+        let encoded = serde_json::to_string(&overrides).unwrap();
+
+        assert_eq!(
+            parse_matching_override(&encoded, "bimetal-link-aaaa"),
+            Some(overrides[0].clone())
+        );
+        assert_eq!(
+            parse_matching_override(&encoded, "bimetal-link-bbbb"),
+            Some(overrides[1].clone())
+        );
+        assert_eq!(parse_matching_override(&encoded, "serde"), None);
     }
 }

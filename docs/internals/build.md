@@ -12,32 +12,32 @@ If the source and output fingerprints match `[generated]`, Bimetal checks the en
 
 ## 3. Write the link crate
 
-Bimetal writes a `cdylib` crate in `target/bimetal/link-<workspace>/<key>`, where `<workspace>` hashes the workspace's location, so workspaces sharing a target directory keep apart, and `<key>` hashes the location of `bimetal.toml` in its workspace. The crate depends on `bimetal`, with the same source as the application, and on each selected package, and calls `bimetal::application!(...)`.
+Bimetal writes a `cdylib` crate in `target/bimetal/link-<workspace>/<key>`, where `<workspace>` hashes the workspace's location, so workspaces sharing a target directory keep apart, and `<key>` hashes the location of `bimetal.toml` in its workspace. The crate depends on `bimetal`, with the same source as the application, and on each selected package, and calls `bimetal::application!(name = "...", version = "..."; ...)`.
 
 The link crate is its own workspace, with the application workspace's `[patch]`, `[replace]`, `[profile]` and `resolver`. Bimetal copies the application's `Cargo.lock` into it, so it builds with exactly the dependency versions the application tests. That lockfile also pins crates only the extension builds, such as pyo3: the runtime lists them a second time under `[target.'cfg(any())'.dependencies]`, a target that never holds, and Cargo locks the dependencies of every target but builds them for none.
 
-When the workspace's `Cargo.toml` sets `[workspace.metadata.bimetal]` `features = "workspace"`, `project::unify` resolves unified feature sets from the packages declared in `applications` (native builds) and `wasm` (WebAssembly builds) through `cargo tree` and host-independent `cargo metadata` for fingerprinting, without reading sibling `bimetal.toml` files, caching per-host graphs and portable metadata under `target/bimetal/link-<workspace>/unify/`. Each build target that receives unified features writes its own manifest under `target/bimetal/link-<workspace>/<key>/<target>`, requesting unified `[dependencies]` and `[build-dependencies]` only for shared crates that the application reaches.
+When the workspace's `Cargo.toml` sets `[workspace.metadata.bimetal]` `features = "workspace"`, `project::unify` resolves unified feature sets from the packages declared in `applications` (native builds) and `wasm` (WebAssembly builds) through `cargo tree` and host-independent `cargo metadata` for fingerprinting, without reading sibling `bimetal.toml` files, caching per-host graphs and portable metadata under `target/bimetal/link-<workspace>/unify/`. Each build target that receives unified features writes its own manifest under `target/bimetal/link-<workspace>/<key>/<target>`, requesting unified `[dependencies]` and `[build-dependencies]` only for shared crates that the application reaches. When a multi-application command (`--workspace` or multiple `--config` flags) builds several applications in the same wave with `features = "workspace"`, `link::prepare_shared_workspace` puts their link crates into one virtual Cargo workspace under `target/bimetal/link-<workspace>/workspace/<target>` so one `cargo build --lib -p ...` schedules every link in parallel while remapping member paths to match single-application WebAssembly bytes.
 
 ## 4. Compile the targets
 
-Bimetal compiles the targets at once, each with `cargo rustc --locked` and an explicit `--target`, so a configured `build.target` changes none of them. Each build runs only when an enabled host needs it:
+Bimetal compiles the targets at once, each with `cargo build --lib --locked` and an explicit `--target`, so a configured `build.target` changes none of them. Each build runs only when an enabled host needs it:
 
 | Build | Runs for | Profile | Output |
 | --- | --- | --- | --- |
-| Discovery | Every application | `bimetal-discovery`: release, but with no optimization, incremental, and no debug info | A native library the CLI loads to read the contract |
-| Wasm | `[typescript]` with the Wasm backend | Release with `opt-level = "s"`, LTO and one codegen unit, for `wasm32-unknown-unknown`, in its own target directory | The Wasm module |
+| Discovery | `check`, or `build` when no built native artifact can supply the contract | `bimetal-discovery`: release, with `opt-level = 0`, `debug = 0`, `lto = false`, `codegen-units = 256`, and `incremental = false` when `CI` is set (honoring `CARGO_INCREMENTAL`) | A native library the CLI loads to read the contract |
+| Wasm | `[typescript]` with the Wasm backend | Release with `opt-level = "s"`, LTO and one codegen unit (`opt-level = 1`, no LTO and 256 codegen units with `--fast`, in `wasm-fast-2`), for `wasm32-unknown-unknown`, in its own build directory | The Wasm module |
 | Python | `[python]` | Release, `bimetal/python`, with `PYO3_BUILD_EXTENSION_MODULE=1` | The extension module |
 | Native | `[typescript]` with the Node.js backend | `bimetal-native`: release, with `bimetal/node` | The Node.js addon |
 
-`check` runs only discovery and Wasm, and `build` starts the Python and native builds beside them. Discovery inherits the release profile so it sees the extension's `cfg(debug_assertions)`.
+`check` runs only discovery and Wasm, and `build` starts the Python and native builds beside them. During `build`, when a Node.js addon or Python extension is already compiled and keeps `inputs` identical to `bimetal check --rebuild`, Bimetal skips the separate discovery build and reads the contract from that native artifact. Discovery inherits the release profile so it sees the extension's `cfg(debug_assertions)`.
 
-Every native build unwinds on a panic whatever the application's profiles say, so each host can report it, and a panic during discovery can't abort the CLI. Each build caps its Cargo jobs at its share of the machine's cores, unless `CARGO_BUILD_JOBS` or `build.jobs` sets them, so the builds together start no more jobs than the machine can run. These builds use different profiles, and Wasm its own target directory, so none waits for another's Cargo lock. Each workspace isolates its uplifted outputs under its `link-<workspace>/artifacts` target directory while sharing Cargo's intermediate cache through `build.build-dir`, so concurrent git worktrees sharing `CARGO_TARGET_DIR` reuse compiled dependencies without overwriting each other's artifacts.
+Every native build unwinds on a panic whatever the application's profiles say, so each host can report it, and a panic during discovery can't abort the CLI. Concurrent builds share one GNU Make jobserver (`cargo::Jobserver`, via a Unix FIFO or Windows named semaphore in `CARGO_MAKEFLAGS`) bounded by `CARGO_BUILD_JOBS`, `build.jobs`, or the machine's CPU count (inheriting an outer jobserver when already present). As each fast build exits, its held slot returns to the jobserver pool so slower builds expand to the full budget. These builds use different profiles, and Wasm its own target directory, so none waits for another's Cargo lock. Each workspace isolates its uplifted outputs under its `link-<workspace>/artifacts` target directory while sharing Cargo's intermediate cache through `build.build-dir`, so concurrent git worktrees sharing `CARGO_TARGET_DIR` reuse compiled dependencies without overwriting each other's artifacts.
 
 A build that waits for the lock of a build directory another Cargo command holds says so as it starts waiting. Each build shows the warnings no other build showed.
 
 ## 5. Discover the contract
 
-The CLI loads the discovery library with `libloading` and calls `bimetal_discovery_v1_contract__<crate>`. The function returns the contract as JSON, or a validation error. The discovery ABI never unwinds, and the CLI frees each payload with the paired `..._free` function.
+For a discovery library or Node.js addon, the CLI loads the library with `libloading` and calls `bimetal_discovery_v1_contract__<crate>`. For a Python extension, which references host `libpython` symbols, the CLI invokes the host Python interpreter (`PYO3_PYTHON`, then `python3`, then `python`) with `ctypes` to call the same C ABI symbols inside CPython. The function returns the contract as JSON, or a validation error. The discovery ABI never unwinds, and the CLI frees each payload with the paired `..._free` function. Contract discovery, validation, and host source rendering run as soon as the discovery artifact finishes, overlapping with any running WebAssembly link and aborting it early on a contract error.
 
 ## 6. Validate
 
@@ -55,17 +55,21 @@ TypeScript gets a `.js` file and a `.d.ts` file for each module, a private `runt
 
 ## 8. Publish
 
-Bimetal maps each staged file to `<project>/<file>`, checks every destination, writes each file whose bytes changed into place through a temporary file beside it, deletes the stale files that are its own, and records the result in `[generated]` last. Previous files are where their records put them, so a disabled host's files, and those of a project that moved, are stale. A build that stops midway leaves only Bimetal's files, which the next build adopts. [Generated files](../reference/generated.md) has the rules.
+Bimetal maps each staged file to `<project>/<file>`, checks every destination, writes each file whose bytes changed into place through a temporary file beside it, deletes the stale files that are its own, and records the result in `[generated]` last. Previous files are where their records put them, so a disabled host's files, and those of a project that moved, are stale. A build that stops midway leaves only Bimetal's files, which the next build adopts. Partial local builds (`--fast`, or `--only` when skipping an enabled host) write only the selected host files and skip updating `[generated]` in `bimetal.toml`. [Generated files](../reference/generated.md) has the rules.
 
 ## 9. Install the native artifacts
 
-`build` copies the libraries of the Python and native builds into the hosts' projects, and records each one's size, modification time and content fingerprint in `.bimetal/native.json`, beside the source fingerprint, the local inputs, and, when `[workspace.metadata.bimetal]` sets `features = "workspace"`, the fingerprint of the host-resolved unified features. A later build hashes an artifact again only when its size or time changed. An artifact is copied beside its destination and renamed into place only when its bytes changed.
+`build` copies the libraries of the Python and native builds into the hosts' projects, and records each one's size, modification time and content fingerprint in `.bimetal/native.json`, beside the source fingerprint, the local inputs, and, when `[workspace.metadata.bimetal]` sets `features = "workspace"`, the fingerprint of the host-resolved unified features. A later build hashes an artifact again only when its size or time changed. An artifact is copied beside its destination and renamed into place only when its bytes changed. Partial builds install only the selected native artifacts and clear `.bimetal/native.json` so a later full build never treats partial state as complete.
 
 No artifact goes through `[generated]`. `output::native_file` names each platform's artifact from the file that implies it, the Python stub or the TypeScript runtime, so publication deletes every platform's artifacts with a stale one.
 
+## Warmup
+
+`bimetal warmup` (`project/warmup.rs`) resolves all reachable external (non-workspace-member) normal and build dependencies with `cargo tree` (`unify::resolve_external_dependencies`), filtering out any crate that transitively reaches a workspace member, writes a synthetic `rlib` crate under `target/bimetal/link-<workspace>/warmup/<target>` (with a minimal `build.rs` when `[build-dependencies]` are present), and compiles it with the exact path remaps, rustc wrapper, profiles, and Cargo target/build directories of `bimetal build`.
+
 ## Locks
 
-Bimetal holds `.bimetal/build.lock` during a command, so two commands can't build the same application at the same time, and a command that has to wait says so. Before it publishes, Bimetal reads `bimetal.toml` and the source fingerprint again, and stops if either changed during the build. Once it holds the lock, a command cleans up any leftover temporary directories an interrupted older run left in `.bimetal/`.
+Bimetal holds `.bimetal/build.lock` during a command (acquired in canonical path order for multi-application commands so overlapping runs cannot deadlock), so two commands can't build the same application at the same time, and a command that has to wait says so. Before it publishes, Bimetal reads `bimetal.toml` and the source fingerprint again, and stops if either changed during the build. Once it holds the lock, a command cleans up any leftover temporary directories an interrupted older run left in `.bimetal/`.
 
 ## Why the contract comes from a native build
 

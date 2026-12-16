@@ -21,7 +21,7 @@ use crate::paths;
 pub(super) const CONFIG_FILE: &str = "bimetal.toml";
 
 /// A host language that an application can generate a package for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Host {
     Python,

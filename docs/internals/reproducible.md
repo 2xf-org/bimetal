@@ -27,7 +27,7 @@ So Bimetal's rustc wrapper (`cargo/rustc_wrapper.rs`) replaces it, in the same c
 
 Bimetal's own flags, the path remaps, reach rustc through `bimetal` itself, which every build sets as `RUSTC_WRAPPER`. It adds them to each compilation that names the build's `--target`, so no build script or proc macro gets them, and then runs the user's own wrapper, if any.
 
-Cargo fingerprints neither, which is safe only because every remap names a directory by a location-free name. A new flag must not change what rustc writes for a crate Cargo already compiled. Flags only the link crate needs go after `--` in `cargo rustc`, which applies them to that crate alone. Profile settings for one target, like the Wasm size settings, go in `--config profile.release.*`, which changes only that build's cache.
+Cargo fingerprints neither, which is safe only because every remap names a directory by a location-free name. A new flag must not change what rustc writes for a crate Cargo already compiled. Flags only a link crate needs (such as macOS linker flags) pass through `BIMETAL_LINK_TARGETS` and are injected by the wrapper only when `CARGO_PKG_NAME` matches that link crate, so multi-application `cargo build --lib -p ...` invocations leave dependency crates untouched. Profile settings for one target, like the Wasm size settings, go in `--config profile.release.*`, which changes only that build's cache; `--fast` builds into a separate `wasm-fast-2` cache and never updates `[generated]` in `bimetal.toml`.
 
 ## Which inputs go where
 

@@ -9,13 +9,14 @@ use std::thread;
 use anyhow::{Context, Result};
 use bimetal_ir::hash;
 
-use crate::cargo::{self, PathRemaps, Resolution, Toolchain};
+use crate::cargo::{self, ConfigFiles, PathRemaps, Resolution, Toolchain};
 use crate::literal;
 use crate::output;
 use crate::paths;
 
 use super::Project;
 use super::compile::CompileKind;
+use super::packages::LocalPackage;
 use super::unify::{PackageKey, TargetFeatures, UnifiedDependency};
 
 /// The portable name of the directory that holds an application's link
@@ -23,12 +24,14 @@ use super::unify::{PackageKey, TargetFeatures, UnifiedDependency};
 const LINK_CRATES_NAME: &str = "/bimetal-link";
 
 /// Resolved manifest and package ID for one build target of the link crate.
+#[derive(Clone)]
 pub(super) struct LinkTarget {
     pub(super) manifest: PathBuf,
     pub(super) package_id: String,
 }
 
 /// Synthetic Cargo package that links all selected application crates.
+#[derive(Clone)]
 pub(super) struct LinkCrate {
     targets: BTreeMap<CompileKind, LinkTarget>,
     pub(super) target_directory: PathBuf,
@@ -64,23 +67,53 @@ impl LinkCrate {
     }
 }
 
+/// Resolved member of a multi-app synthetic workspace.
+pub(super) struct SharedWorkspaceMember {
+    pub(super) package_name: String,
+    pub(super) package_id: String,
+}
+
+/// One shared synthetic Cargo `[workspace]` containing link crates for several
+/// applications compiling the same [`CompileKind`].
+pub(super) struct SharedWorkspace {
+    pub(super) manifest: PathBuf,
+    pub(super) working_dir: PathBuf,
+    pub(super) target_directory: PathBuf,
+    pub(super) link_crates: PathBuf,
+    pub(super) host: String,
+    pub(super) remaps: PathRemaps,
+    pub(super) remap_flags: Vec<String>,
+    pub(super) rustc_wrapper: Option<PathBuf>,
+    pub(super) members: Vec<SharedWorkspaceMember>,
+}
+
+/// Render the `src/lib.rs` of one application's link crate.
+#[must_use]
+fn render_link_source(project: &Project) -> String {
+    use std::fmt::Write as _;
+
+    let mut source = format!(
+        "bimetal::application!(\n    name = {},\n    version = {};\n",
+        literal::quoted(&project.package_name),
+        literal::quoted(&project.package_version),
+    );
+    for index in 0..project.linked_packages.len() {
+        let _ = writeln!(source, "    bimetal_application_{index},");
+    }
+    source.push_str(");\n");
+    source
+}
+
 /// Materialize the stable synthetic link crate under Cargo's target tree for
 /// every build in `kinds`.
 pub(super) fn prepare_link_crate(project: &Project, kinds: &[CompileKind]) -> Result<LinkCrate> {
-    use std::fmt::Write as _;
-
     let link_crates = link_crates_directory(&project.target_directory, &project.workspace_root);
     let key = link_crate_key(&project.workspace_root, project.config_path())?;
     let base_root = link_crates.join(format!("{key:016x}"));
     // The package name is part of the artifacts, so it depends only on where
     // bimetal.toml is inside its workspace, never on where the checkout is.
     let package_name = format!("bimetal-link-{key:016x}");
-
-    let mut source = String::from("bimetal::application!(\n");
-    for index in 0..project.linked_packages.len() {
-        let _ = writeln!(source, "    bimetal_application_{index},");
-    }
-    source.push_str(");\n");
+    let source = render_link_source(project);
 
     let workspace = read_workspace_manifest(&project.workspace_root)?;
     let empty_features = TargetFeatures::default();
@@ -180,7 +213,178 @@ pub(super) fn prepare_link_crate(project: &Project, kinds: &[CompileKind]) -> Re
     })
 }
 
-const fn kind_subdir(kind: CompileKind) -> &'static str {
+/// Materialize one shared synthetic Cargo `[workspace]` holding the link crates
+/// of `projects` for `kind`, so Cargo compiles shared dependencies once and
+/// links every application's `cdylib` in a single build graph.
+///
+/// Callers must pass only projects from the same Cargo workspace that use
+/// workspace-wide feature unification (`features = "workspace"`), so the shared
+/// workspace matches single-application builds byte for byte.
+pub(super) fn prepare_shared_workspace(
+    projects: &[&Project],
+    kind: CompileKind,
+) -> Result<SharedWorkspace> {
+    use std::fmt::Write as _;
+
+    let first = projects
+        .first()
+        .copied()
+        .context("shared synthetic workspace requires at least one application")?;
+    let link_crates = link_crates_directory(&first.target_directory, &first.workspace_root);
+    let root = link_crates.join("workspace").join(kind_subdir(kind));
+    let workspace = read_workspace_manifest(&first.workspace_root)?;
+
+    let mut keyed: Vec<(&Project, u64, String)> = Vec::with_capacity(projects.len());
+    for project in projects {
+        let key = link_crate_key(&project.workspace_root, project.config_path())?;
+        let package_name = format!("bimetal-link-{key:016x}");
+        keyed.push((project, key, package_name));
+    }
+
+    let mut member_dirs: Vec<String> = keyed
+        .iter()
+        .map(|(_, key, _)| format!("{key:016x}"))
+        .collect();
+    member_dirs.sort();
+    member_dirs.dedup();
+
+    let mut root_manifest = String::from("[workspace]\nmembers = [\n");
+    for member in &member_dirs {
+        let _ = writeln!(root_manifest, "    {},", literal::quoted(member));
+    }
+    let _ = writeln!(
+        root_manifest,
+        "]\nresolver = {}",
+        literal::quoted(&resolver(&workspace))
+    );
+    let settings = workspace_settings(&workspace, &first.workspace_root)?;
+    if !settings.is_empty() {
+        root_manifest.push('\n');
+        root_manifest.push_str(
+            &toml::to_string(&settings).context("failed to render the workspace settings")?,
+        );
+    }
+
+    let manifest_path = root.join("Cargo.toml");
+    output::persist(&manifest_path, root_manifest.as_bytes())?;
+
+    let mut rendered_members: BTreeMap<String, String> = BTreeMap::new();
+    let mut remaps = workspace_remaps(
+        &first.workspace_root,
+        &first.target_directory,
+        &first.local_packages,
+        cargo::home(&first.root),
+        &first.toolchain,
+        link_crates.clone(),
+    )?;
+    for (project, key, package_name) in &keyed {
+        let member_dir = root.join(format!("{key:016x}"));
+        let source = render_link_source(project);
+        output::persist(&member_dir.join("src").join("lib.rs"), source.as_bytes())?;
+        let features = project.unified_features.for_kind(kind);
+        let member_manifest = render_package_manifest(project, package_name, features)?;
+        output::persist(&member_dir.join("Cargo.toml"), member_manifest.as_bytes())?;
+        rendered_members.insert(package_name.clone(), member_manifest);
+        // Match single-app link-crate portable paths and metadata hashes so
+        // multi-app builds reproduce single-app WebAssembly bytes identically.
+        let portable_dir = if features.is_empty() {
+            format!("{LINK_CRATES_NAME}/{key:016x}")
+        } else {
+            format!("{LINK_CRATES_NAME}/{key:016x}/{}", kind_subdir(kind))
+        };
+        remaps.insert_alias(member_dir, portable_dir);
+        remaps.insert_alias(PathBuf::from(format!("{key:016x}/src")), "src".to_owned());
+    }
+
+    let workspace_lock = first.workspace_root.join("Cargo.lock");
+    let link_lock = root.join("Cargo.lock");
+    let stamp_path = root.join(".bimetal-resolved");
+    let stamp = if workspace_lock.is_file() {
+        Some(shared_resolution_stamp(
+            &root_manifest,
+            &rendered_members,
+            &workspace_lock,
+            first,
+        )?)
+    } else {
+        None
+    };
+    let package_ids = match (
+        &stamp,
+        cached_workspace_package_ids(&stamp_path, &link_lock, stamp.as_deref()),
+    ) {
+        (Some(_), Some(cached)) => cached,
+        _ => {
+            let _ = fs::remove_file(&stamp_path);
+            if workspace_lock.is_file() {
+                fs::copy(&workspace_lock, &link_lock)
+                    .context("failed to seed the shared Bimetal workspace lockfile")?;
+            }
+            let resolution = Resolution {
+                locked: false,
+                ..first.resolution
+            };
+            let metadata = cargo::metadata(&manifest_path, &first.root, resolution)
+                .context("failed to resolve the shared Bimetal link workspace")?;
+            let member_set: HashMap<&str, &str> = metadata
+                .packages
+                .iter()
+                .map(|pkg| (pkg.name.as_str(), pkg.id.as_str()))
+                .collect();
+            let mut ids = BTreeMap::new();
+            for (_, _, package_name) in &keyed {
+                let id = member_set
+                    .get(package_name.as_str())
+                    .copied()
+                    .with_context(|| {
+                        format!("shared Bimetal link workspace omitted `{package_name}`")
+                    })?;
+                ids.insert(package_name.clone(), id.to_owned());
+            }
+            if let Some(stamp) = &stamp {
+                let mut record = format!("{stamp}\n");
+                for (name, id) in &ids {
+                    let _ = writeln!(record, "{name}\t{id}");
+                }
+                output::persist(&stamp_path, record.as_bytes())?;
+            }
+            ids
+        }
+    };
+
+    let members = keyed
+        .into_iter()
+        .map(|(_, _, package_name)| {
+            let package_id = package_ids
+                .get(&package_name)
+                .cloned()
+                .with_context(|| format!("missing package ID for `{package_name}`"))?;
+            Ok(SharedWorkspaceMember {
+                package_name,
+                package_id,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let rustc_wrapper = first
+        .configuration
+        .tool(&first.root, "rustc-wrapper")
+        .filter(|wrapper| !wrapper.as_os_str().is_empty());
+
+    Ok(SharedWorkspace {
+        manifest: manifest_path,
+        working_dir: first.root.clone(),
+        target_directory: first.target_directory.clone(),
+        link_crates,
+        host: first.toolchain.host().to_owned(),
+        remap_flags: remaps.flags()?,
+        remaps,
+        rustc_wrapper,
+        members,
+    })
+}
+
+pub(super) const fn kind_subdir(kind: CompileKind) -> &'static str {
     match kind {
         CompileKind::Discovery => "discovery",
         CompileKind::Python => "python",
@@ -218,7 +422,8 @@ fn prepare_target_manifest(
         Some(resolution_stamp(
             &rendered_manifest,
             &workspace_lock,
-            project,
+            &project.configuration,
+            project.resolution,
         )?)
     } else {
         None
@@ -259,18 +464,49 @@ fn prepare_target_manifest(
     })
 }
 
-/// Fingerprint all inputs that determine the link crate's resolved `Cargo.lock`
-/// and package ID.
-fn resolution_stamp(
+/// Fingerprint all inputs that determine a synthetic link crate's resolved
+/// `Cargo.lock` and package ID.
+pub(super) fn resolution_stamp(
     rendered_manifest: &str,
     workspace_lock: &Path,
-    project: &Project,
+    configuration: &ConfigFiles,
+    resolution: Resolution,
 ) -> Result<String> {
     let mut fingerprint = output::Fingerprint::new();
     let mut buffer = [0_u8; 64 * 1024];
     fingerprint.add_bytes(b"manifest:");
     fingerprint.add_bytes(rendered_manifest.as_bytes());
     fingerprint.add_bytes(&[0]);
+    fingerprint.add_bytes(b"lock:");
+    fingerprint.add_file_with_buffer(workspace_lock, &mut buffer)?;
+    fingerprint.add_bytes(&[0]);
+    for path in configuration.paths() {
+        fingerprint.add_input_with_buffer("config:", &path.to_string_lossy(), path, &mut buffer)?;
+    }
+    fingerprint.add_bytes(&[u8::from(resolution.offline), u8::from(resolution.locked)]);
+    Ok(fingerprint.finish())
+}
+
+/// Fingerprint all inputs that determine a shared synthetic workspace's
+/// resolved `Cargo.lock` and member package IDs.
+fn shared_resolution_stamp(
+    root_manifest: &str,
+    members: &BTreeMap<String, String>,
+    workspace_lock: &Path,
+    project: &Project,
+) -> Result<String> {
+    let mut fingerprint = output::Fingerprint::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    fingerprint.add_bytes(b"workspace:");
+    fingerprint.add_bytes(root_manifest.as_bytes());
+    fingerprint.add_bytes(&[0]);
+    for (name, manifest) in members {
+        fingerprint.add_bytes(b"member:");
+        fingerprint.add_bytes(name.as_bytes());
+        fingerprint.add_bytes(&[0]);
+        fingerprint.add_bytes(manifest.as_bytes());
+        fingerprint.add_bytes(&[0]);
+    }
     fingerprint.add_bytes(b"lock:");
     fingerprint.add_file_with_buffer(workspace_lock, &mut buffer)?;
     fingerprint.add_bytes(&[0]);
@@ -305,6 +541,34 @@ fn cached_package_id(
     (!package_id.is_empty()).then(|| package_id.to_owned())
 }
 
+/// Return the cached member package IDs of a shared synthetic workspace when
+/// `link_lock` exists and `stamp_path` matches `expected_stamp`.
+#[must_use]
+fn cached_workspace_package_ids(
+    stamp_path: &Path,
+    link_lock: &Path,
+    expected_stamp: Option<&str>,
+) -> Option<BTreeMap<String, String>> {
+    let expected = expected_stamp?;
+    if !link_lock.is_file() {
+        return None;
+    }
+    let contents = fs::read_to_string(stamp_path).ok()?;
+    let (stamp, rest) = contents.split_once('\n')?;
+    if stamp != expected {
+        return None;
+    }
+    let mut ids = BTreeMap::new();
+    for line in rest.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, id) = line.split_once('\t')?;
+        ids.insert(name.to_owned(), id.to_owned());
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
 /// Parse the `Cargo.toml` at the root of the workspace.
 pub(super) fn read_workspace_manifest(workspace_root: &Path) -> Result<toml::Table> {
     let path = workspace_root.join("Cargo.toml");
@@ -313,15 +577,11 @@ pub(super) fn read_workspace_manifest(workspace_root: &Path) -> Result<toml::Tab
     toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-/// Render the link crate's manifest: its dependencies, any workspace-unified
-/// feature edges for this build kind, and the settings of the application's
-/// workspace manifest that decide how they resolve and compile. Cargo reads
-/// those only from the root manifest of the workspace it builds, which for the
-/// link crate is the link crate's own.
-fn render_manifest(
+/// Render the `[package]`, `[lib]`, `[dependencies]`, and
+/// `[build-dependencies]` sections of one application's synthetic link crate.
+fn render_package_manifest(
     project: &Project,
     package_name: &str,
-    workspace: &toml::Table,
     features: &TargetFeatures,
 ) -> Result<String> {
     use std::fmt::Write as _;
@@ -417,6 +677,23 @@ fn render_manifest(
             let _ = writeln!(manifest, "{alias} = {}", dep.manifest_table(key_mode));
         }
     }
+    Ok(manifest)
+}
+
+/// Render a standalone link crate's manifest: its dependencies, any
+/// workspace-unified feature edges for this build kind, and the settings of
+/// the application's workspace manifest that decide how they resolve and
+/// compile. Cargo reads those only from the root manifest of the workspace it
+/// builds, which for a standalone link crate is the link crate's own.
+fn render_manifest(
+    project: &Project,
+    package_name: &str,
+    workspace: &toml::Table,
+    features: &TargetFeatures,
+) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut manifest = render_package_manifest(project, package_name, features)?;
     let _ = writeln!(
         manifest,
         "\n[workspace]\nresolver = {}",
@@ -539,31 +816,26 @@ pub(super) fn link_crates_directory(target_directory: &Path, workspace_root: &Pa
         .join(format!("link-{key:016x}"))
 }
 
-/// Name every local directory that can reach an artifact portably, so the
-/// same commit builds the same bytes in any checkout on any machine.
-fn path_remaps(
-    project: &Project,
+/// Build the workspace-level `--remap-path-prefix` mappings shared by link
+/// crates, shared synthetic workspaces, and warmup builds.
+pub(super) fn workspace_remaps(
+    workspace_root: &Path,
+    target_directory: &Path,
+    local_packages: &[LocalPackage],
     cargo_home: Option<PathBuf>,
     toolchain: &Toolchain,
     link_crates: PathBuf,
-    key: u64,
 ) -> Result<PathRemaps> {
     // Every flag depends only on the workspace, so that its applications
     // share their dependencies' builds.
     let mut remaps = PathRemaps::default();
     // The workspace's files keep their paths relative to it, such as
     // `src/lib.rs`, which panic messages show.
-    remaps.insert(project.workspace_root.clone(), String::new());
-    // Cargo passes rustc the link crate's own sources relative to it, so
-    // they need a name that no file of the workspace has.
-    remaps.insert_alias(
-        PathBuf::from("src"),
-        format!("{LINK_CRATES_NAME}/{key:016x}/src"),
-    );
+    remaps.insert(workspace_root.to_path_buf(), String::new());
     if let Some(home) = cargo_home {
         remaps.insert(home, "/cargo".to_owned());
     }
-    remaps.insert(project.target_directory.clone(), "/target".to_owned());
+    remaps.insert(target_directory.to_path_buf(), "/target".to_owned());
     // With `rust-src` installed, code that the standard library inlines names
     // its local copy of the sources instead of the name it was built with.
     remaps.insert(
@@ -573,8 +845,8 @@ fn path_remaps(
     // Path dependencies outside the workspace, such as a Bimetal checkout, by
     // the path that Cargo passes to rustc.
     let mut names = BTreeSet::new();
-    for package in &project.local_packages {
-        if package.directory.starts_with(&project.workspace_root) {
+    for package in local_packages {
+        if package.directory.starts_with(workspace_root) {
             continue;
         }
         let mut name = package.name.clone();
@@ -586,6 +858,32 @@ fn path_remaps(
         remaps.insert(package.directory.clone(), format!("/source/{name}"));
     }
     remaps.insert(link_crates, LINK_CRATES_NAME.to_owned());
+    Ok(remaps)
+}
+
+/// Name every local directory that can reach an artifact portably, so the
+/// same commit builds the same bytes in any checkout on any machine.
+fn path_remaps(
+    project: &Project,
+    cargo_home: Option<PathBuf>,
+    toolchain: &Toolchain,
+    link_crates: PathBuf,
+    key: u64,
+) -> Result<PathRemaps> {
+    let mut remaps = workspace_remaps(
+        &project.workspace_root,
+        &project.target_directory,
+        &project.local_packages,
+        cargo_home,
+        toolchain,
+        link_crates,
+    )?;
+    // Cargo passes rustc the link crate's own sources relative to it, so
+    // they need a name that no file of the workspace has.
+    remaps.insert_alias(
+        PathBuf::from("src"),
+        format!("{LINK_CRATES_NAME}/{key:016x}/src"),
+    );
     Ok(remaps)
 }
 

@@ -81,6 +81,86 @@ pub fn type_def(
     }
 }
 
+/// Static metadata entry for an unconstrained model field without a default.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct SimpleFieldSpec {
+    /// Rust field identifier.
+    pub rust_name: &'static str,
+    /// Wire/JSON field name.
+    pub wire_name: &'static str,
+    /// Optional rustdoc text.
+    pub docs: Option<&'static str>,
+    /// Function pointer yielding the field's contract [`TypeRef`].
+    pub ty: fn() -> TypeRef,
+    /// Whether the field is required on the wire.
+    pub required: bool,
+}
+
+/// Static metadata entry for a unit enum variant.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct UnitVariantSpec {
+    /// Rust variant identifier.
+    pub rust_name: &'static str,
+    /// Wire/JSON variant name.
+    pub wire_name: &'static str,
+    /// Optional rustdoc text.
+    pub docs: Option<&'static str>,
+}
+
+/// Construct unconstrained [`FieldDef`]s from a static slice of field specs.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn simple_fields(specs: &[SimpleFieldSpec]) -> Vec<FieldDef> {
+    let mut fields = Vec::with_capacity(specs.len());
+    for spec in specs {
+        fields.push(FieldDef {
+            rust_name: spec.rust_name.to_owned(),
+            wire_name: spec.wire_name.to_owned(),
+            docs: spec.docs.map(str::to_owned),
+            ty: (spec.ty)(),
+            required: spec.required,
+            default: None,
+            constraints: FieldConstraints::default(),
+        });
+    }
+    fields
+}
+
+/// Construct a struct [`TypeShape`] whose fields are all unconstrained and
+/// default-free, keeping field metadata in a static table rather than per-field
+/// constructor calls.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn simple_struct(specs: &[SimpleFieldSpec]) -> TypeShape {
+    TypeShape::Struct {
+        fields: simple_fields(specs),
+    }
+}
+
+/// Construct a string-enum [`TypeShape`] from a static slice of unit variants.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn string_enum(specs: &[UnitVariantSpec]) -> TypeShape {
+    let mut variants = Vec::with_capacity(specs.len());
+    for spec in specs {
+        variants.push(EnumVariantDef {
+            rust_name: spec.rust_name.to_owned(),
+            wire_name: spec.wire_name.to_owned(),
+            docs: spec.docs.map(str::to_owned),
+            fields: Vec::new(),
+        });
+    }
+    TypeShape::StringEnum { variants }
+}
+
 /// Construct an unconstrained [`FieldDef`] without a default value.
 #[doc(hidden)]
 #[cold]

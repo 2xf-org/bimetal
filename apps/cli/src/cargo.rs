@@ -10,6 +10,7 @@
 
 mod config_files;
 pub(crate) mod dep_info;
+pub(crate) mod jobserver;
 pub(crate) mod messages;
 mod metadata;
 mod remap;
@@ -21,6 +22,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub(crate) use config_files::ConfigFiles;
+pub(crate) use jobserver::Jobserver;
 #[cfg(test)]
 pub(crate) use metadata::{Dependency, DependencyKind, Resolve, Target};
 pub(crate) use metadata::{Metadata, Node, Package, Resolution, metadata, tree};

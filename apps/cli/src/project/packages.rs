@@ -294,13 +294,23 @@ pub(crate) struct LockPackageKey {
 /// Resolve both the local source-root closure and the full non-dev lockfile
 /// package closure in one graph traversal.
 ///
+/// Dependency closures resolved for one application's selected packages.
+///
 /// Application packages pull in the runtime, macros, and IR crates when they
 /// are path dependencies. Unrelated workspace members, such as native
 /// application shells, stay out of the freshness checks.
+pub(super) struct PackageClosures {
+    pub(super) source_roots: Vec<SourceRoot>,
+    pub(super) resolved_packages: BTreeSet<LockPackageKey>,
+    pub(super) local_package_ids: BTreeSet<String>,
+}
+
+/// Return the local source roots, reachable lockfile keys, and local Cargo
+/// package IDs of `selected`, walking non-dev dependencies once.
 pub(super) fn resolve_closures(
     index: &MetadataIndex<'_>,
     selected: &[&CargoPackage],
-) -> Result<(Vec<SourceRoot>, BTreeSet<LockPackageKey>)> {
+) -> Result<PackageClosures> {
     // Walk local packages first to find `source_roots` (only through local
     // edges, matching the original local-dependency closure), and walk all
     // non-dev dependencies for `resolved_packages`.
@@ -313,6 +323,7 @@ pub(super) fn resolve_closures(
         selected.iter().map(|package| package.id.as_str()).collect();
     let mut visited_all: HashSet<&str> = HashSet::new();
     let mut keys = BTreeSet::new();
+    let mut local_package_ids = BTreeSet::new();
 
     while let Some(id) = pending_local.pop_front() {
         if !visited_local.insert(id) {
@@ -364,6 +375,9 @@ pub(super) fn resolve_closures(
             .get(id)
             .copied()
             .with_context(|| format!("Cargo metadata omitted resolved package `{id}`"))?;
+        if package.source.is_none() {
+            local_package_ids.insert(package.id.clone());
+        }
         keys.insert(LockPackageKey {
             name: package.name.clone(),
             version: package.version.clone(),
@@ -383,7 +397,11 @@ pub(super) fn resolve_closures(
 
     let mut roots: Vec<SourceRoot> = roots.into_values().collect();
     roots.sort_by(|left, right| left.identity.cmp(&right.identity));
-    Ok((roots, keys))
+    Ok(PackageClosures {
+        source_roots: roots,
+        resolved_packages: keys,
+        local_package_ids,
+    })
 }
 
 /// Return every local package of the workspace's dependency graph, sorted.
@@ -800,8 +818,10 @@ mod tests {
         };
 
         let index = MetadataIndex::new(&metadata);
-        let (roots, _) =
-            resolve_closures(&index, &[&metadata.packages[0]]).expect("resolve fingerprint roots");
+        let PackageClosures {
+            source_roots: roots,
+            ..
+        } = resolve_closures(&index, &[&metadata.packages[0]]).expect("resolve fingerprint roots");
         let identities: Vec<&str> = roots.iter().map(|root| root.identity.as_str()).collect();
 
         assert_eq!(identities, ["application", "bimetal"]);

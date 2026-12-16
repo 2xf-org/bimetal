@@ -14,6 +14,9 @@ use crate::types::type_ref;
 pub(crate) struct ModelField {
     /// The construction of the field's `bimetal::ir::FieldDef`.
     pub(crate) definition: TokenStream2,
+    /// Static `bimetal::registry::SimpleFieldSpec` initializer when this field
+    /// has neither defaults nor constraints.
+    pub(crate) simple_spec: Option<TokenStream2>,
     /// The Rust field.
     pub(crate) ident: Ident,
     /// The name that hosts write, which rule violations name.
@@ -195,14 +198,23 @@ pub(crate) fn field_tokens(
         || options.max_length.is_some()
         || options.ge.is_some()
         || options.le.is_some();
-    let definition = if !has_default && !has_constraints {
-        quote!(::bimetal::registry::simple_field(
+    let ty_tokens = field.ty.to_token_stream();
+    let (definition, simple_spec) = if !has_default && !has_constraints {
+        let spec = quote!(::bimetal::registry::SimpleFieldSpec {
+            rust_name: #rust_name,
+            wire_name: #wire_name,
+            docs: #docs,
+            ty: <#ty_tokens as ::bimetal::ContractType>::type_ref,
+            required: #required,
+        });
+        let definition = quote!(::bimetal::registry::simple_field(
             #rust_name,
             #wire_name,
             #docs,
             #ty,
             #required,
-        ))
+        ));
+        (definition, Some(spec))
     } else {
         let default = default_tokens(field, serde.default.as_ref(), &rules, variant, &rust_name)?;
         let literal = field_options::scalar_option_tokens(options.literal.as_ref());
@@ -210,7 +222,7 @@ pub(crate) fn field_tokens(
         let max_length = field_options::option_tokens(options.max_length);
         let ge = field_options::option_tokens(options.ge);
         let le = field_options::option_tokens(options.le);
-        quote!(::bimetal::registry::field_def(
+        let definition = quote!(::bimetal::registry::field_def(
             #rust_name,
             #wire_name,
             #docs,
@@ -224,13 +236,15 @@ pub(crate) fn field_tokens(
                 ge: #ge,
                 le: #le,
             },
-        ))
+        ));
+        (definition, None)
     };
     Ok(Some(ModelField {
         definition,
+        simple_spec,
         ident: ident.clone(),
         wire_name,
-        ty: field.ty.to_token_stream(),
+        ty: ty_tokens,
         inner_rule_free: type_ref::is_known_rule_free(&field.ty),
         rules,
     }))

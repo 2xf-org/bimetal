@@ -155,6 +155,28 @@ wasm = ["money", "invoices"]
 
 Each application's link crate receives unified features only for dependencies it already reaches, so crates that only another application uses stay out of its build. Editing another application's Rust code leaves this application's `source_fingerprint` unchanged, while changing a shared feature in another application's manifest invalidates the affected builds.
 
+## Building, checking, and warming up a workspace
+
+Run one command across the whole workspace, or across selected applications, so Cargo metadata resolves once and dependencies build before dependents:
+
+```bash
+bimetal build --workspace
+bimetal check --workspace
+bimetal build --config crates/core/bimetal.toml --config crates/app/bimetal.toml
+```
+
+When `features = "workspace"` is set, applications in the same dependency wave compile through one shared synthetic Cargo workspace per target (`cargo build --lib -p ...`), scheduling all link crates in parallel under one shared jobserver while keeping single-application WebAssembly output reproducible.
+
+During local iteration, pass `--only python` (or `wasm` / `node`) to compile only the host you are testing, or `--fast` to build WebAssembly without LTO into a separate cache. Both leave `[generated]` in `bimetal.toml` unchanged until you run a full `bimetal build`.
+
+In Docker images, pre-compile third-party crates in a dependency layer before copying application sources or `bimetal.toml` files:
+
+```bash
+bimetal warmup --locked --only python
+```
+
+When `[workspace.metadata.bimetal]` sets `features = "workspace"`, `bimetal warmup` reads `applications` and `wasm` from the root `Cargo.toml`, compiles only external dependencies with Bimetal's exact wrapper flags and unified features, and leaves every workspace crate unbuilt so later `bimetal build --locked` layers hit the cache.
+
 ## Moving things later
 
 To move a package, change its `project` and move your own files, such as `pyproject.toml`, there. The next build deletes the generated files from the old project and writes them in the new one.
