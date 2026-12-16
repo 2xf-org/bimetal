@@ -154,7 +154,7 @@ pub(crate) struct WorkspaceSettings {
     /// every Bimetal application's primary package and any `additional_packages`
     /// it links.
     pub(crate) applications: Vec<String>,
-    /// Subset of `applications` that build a WebAssembly module.
+    /// Subset of `applications` linked by at least one WebAssembly application.
     pub(crate) wasm: Vec<String>,
 }
 

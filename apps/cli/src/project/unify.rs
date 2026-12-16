@@ -778,8 +778,9 @@ fn resolve_workspace_apps(
     })
 }
 
-/// Verify that the active application's linked packages and WebAssembly target
-/// agree with `[workspace.metadata.bimetal]`.
+/// Verify that the active application's linked packages are declared in
+/// `[workspace.metadata.bimetal]` (and in `wasm` when this application builds
+/// WebAssembly).
 fn validate_application_membership(
     workspace_root: &Path,
     native_roots: &[RootPackage],
@@ -803,18 +804,9 @@ fn validate_application_membership(
                 manifest_path.display()
             );
         }
-        let in_wasm = wasm_roots.iter().any(|root| root.id == package.id);
-        if builds_wasm && !in_wasm {
+        if builds_wasm && !wasm_roots.iter().any(|root| root.id == package.id) {
             bail!(
                 "application `{}` builds WebAssembly, so package `{}` must also be listed in `[workspace.metadata.bimetal].wasm` in {}",
-                primary.name,
-                package.name,
-                manifest_path.display()
-            );
-        }
-        if !builds_wasm && in_wasm {
-            bail!(
-                "application `{}` does not build WebAssembly, so package `{}` must not be listed in `[workspace.metadata.bimetal].wasm` in {}",
                 primary.name,
                 package.name,
                 manifest_path.display()
@@ -1940,20 +1932,24 @@ bimetal-unify-native v0.0.0 (/work/target/unify)|
             "{missing_wasm}"
         );
 
-        // Native-only app listed in `wasm` is rejected.
-        let unexpected_wasm = validate_application_membership(
+        // A package in `wasm` may also be linked by a native-only app (via
+        // `additional_packages`) or built with a temporary Python-only config.
+        validate_application_membership(
+            &metadata.workspace_root,
+            &resolved.native_roots,
+            &resolved.wasm_roots,
+            &[app_native, app_a_extra],
+            &[CompileKind::Discovery, CompileKind::Python],
+        )
+        .expect("python-only app sharing an additional_packages crate in wasm passes");
+        validate_application_membership(
             &metadata.workspace_root,
             &resolved.native_roots,
             &resolved.wasm_roots,
             &[app_a],
             &[CompileKind::Discovery, CompileKind::Python],
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            unexpected_wasm.contains("must not be listed in `[workspace.metadata.bimetal].wasm`"),
-            "{unexpected_wasm}"
-        );
+        .expect("wasm package built with a temporary python-only config passes");
 
         // Unknown workspace package and binary-only crate are rejected.
         let unknown = resolve_workspace_apps(

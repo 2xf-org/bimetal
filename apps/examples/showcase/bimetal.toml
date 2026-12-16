@@ -12,7 +12,7 @@ additional_packages = ["showcase-geometry"]
 
 [generated]
 # Fingerprint of the Rust/Cargo sources and the tables above.
-source_fingerprint = "6d8ca843aab6fa34e58ac13e1bd84299"
+source_fingerprint = "e4a071df399c88bce526e0a99d4fd454"
 
 # Fingerprint of the published files; lets build and check no-op when current.
 output_fingerprint = "df32990303bfcb1663118dfc72d42219"

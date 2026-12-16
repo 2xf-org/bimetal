@@ -75,7 +75,7 @@ A Cargo workspace with several Bimetal applications can set workspace-wide optio
 | --- | --- | --- |
 | `features` | `"application"` | How Cargo features resolve across Bimetal applications in the workspace: `"application"` resolves each application on its own, and `"workspace"` unifies features on shared crates across the declared `applications` and `wasm` lists, as [Workspaces](../guides/workspaces.md#sharing-cargo-features-across-applications) shows |
 | `applications` | `[]` | Workspace Cargo packages participating in workspace feature unification (every application's primary package and any `additional_packages` it links). Required when `features = "workspace"` |
-| `wasm` | `[]` | Subset of `applications` whose applications build a WebAssembly module. Every package here must also appear in `applications` |
+| `wasm` | `[]` | Subset of `applications` linked by at least one WebAssembly application. Every package here must also appear in `applications`; a package in `wasm` can still be used by native-only applications |
 
 ## `[generated]`
 

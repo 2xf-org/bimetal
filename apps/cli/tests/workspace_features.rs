@@ -455,21 +455,6 @@ fn workspace_features_unify_shared_crates_and_isolate_wasm_from_native() {
     write_file(
         &root.join("Cargo.toml"),
         &format!(
-            "{members_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-a\", \"app-b\", \"app-native\"]\nwasm = [\"app-a\", \"app-b\", \"app-native\"]\n"
-        ),
-    );
-    let wrong_wasm = run_bimetal(root, &["check", "--config", "app-native"]);
-    assert!(!wrong_wasm.status.success());
-    let stderr = String::from_utf8_lossy(&wrong_wasm.stderr);
-    assert!(
-        stderr.contains("app-native")
-            && stderr.contains("must not be listed in `[workspace.metadata.bimetal].wasm`"),
-        "unexpected error for non-Wasm app listed in wasm:\n{stderr}"
-    );
-
-    write_file(
-        &root.join("Cargo.toml"),
-        &format!(
             "{members_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-b\", \"app-native\"]\nwasm = [\"app-b\"]\n"
         ),
     );
@@ -800,5 +785,131 @@ fn source_fingerprint_is_host_independent_and_wasm_cache_keys_include_host() {
     assert_ok(
         &recheck_fake,
         "bimetal check app-a on fake host after rebuild",
+    );
+}
+
+fn minimal_pyproject_toml(name: &str, package: &str) -> String {
+    format!(
+        "[build-system]\nrequires = [\"pdm-backend>=2.4.9,<3\"]\nbuild-backend = \"pdm.backend\"\n\n[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nrequires-python = \">=3.11\"\ndependencies = [\"pydantic>=2.7,<3\"]\n\n[tool.pdm.build]\nincludes = [\"{package}\"]\nis-purelib = false\n"
+    )
+}
+
+#[test]
+fn wasm_packages_can_also_be_used_by_native_only_applications() {
+    let repo = repo_root();
+    let runtime = serde_json::to_string(&repo.join("packages/runtime").to_string_lossy())
+        .expect("quote runtime path");
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let root = temp.path();
+
+    let workspace_header = "[workspace]\nresolver = \"3\"\nmembers = [\n    \"shared_api\",\n    \"app-wasm\",\n    \"app-py\",\n]\n";
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!(
+            "{workspace_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-wasm\", \"app-py\", \"shared_api\"]\nwasm = [\"app-wasm\", \"shared_api\"]\n"
+        ),
+    );
+    fs::copy(
+        repo.join("apps/examples/billing/Cargo.lock"),
+        root.join("Cargo.lock"),
+    )
+    .expect("seed Cargo.lock");
+
+    write_file(
+        &root.join("shared_api/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"shared_api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\n"
+        ),
+    );
+    write_file(
+        &root.join("shared_api/src/lib.rs"),
+        "#[bimetal::export]\npub fn ping() -> String {\n    \"pong\".to_owned()\n}\n",
+    );
+
+    write_file(
+        &root.join("app-wasm/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app-wasm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\n"
+        ),
+    );
+    write_file(
+        &root.join("app-wasm/bimetal.toml"),
+        "[application]\nadditional_packages = [\"shared_api\"]\n\n[typescript]\n",
+    );
+    write_file(
+        &root.join("app-wasm/typescript/package.json"),
+        &minimal_package_json("app-wasm"),
+    );
+    write_file(
+        &root.join("app-wasm/src/lib.rs"),
+        "#[bimetal::export]\npub fn name() -> String {\n    \"wasm\".to_owned()\n}\n",
+    );
+
+    write_file(
+        &root.join("app-py/Cargo.toml"),
+        &format!(
+            "[package]\nname = \"app-py\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nbimetal = {{ path = {runtime} }}\n"
+        ),
+    );
+    write_file(
+        &root.join("app-py/bimetal.toml"),
+        "[application]\nadditional_packages = [\"shared_api\"]\n\n[python]\n",
+    );
+    write_file(
+        &root.join("app-py/python/pyproject.toml"),
+        &minimal_pyproject_toml("app-py", "app_py"),
+    );
+    write_file(
+        &root.join("app-py/src/lib.rs"),
+        "#[bimetal::export]\npub fn name() -> String {\n    \"py\".to_owned()\n}\n",
+    );
+
+    // Both the Wasm app and the Python-only app share `shared_api` in
+    // `additional_packages` while `shared_api` is listed in `wasm`.
+    let build_wasm = run_bimetal(root, &["build", "--config", "app-wasm"]);
+    assert_ok(&build_wasm, "bimetal build app-wasm");
+    let build_py = run_bimetal(root, &["build", "--config", "app-py"]);
+    assert_ok(
+        &build_py,
+        "bimetal build app-py sharing wasm additional_packages",
+    );
+    for app in ["app-wasm", "app-py"] {
+        let recheck = run_bimetal(root, &["check", "--rebuild", "--config", app]);
+        assert_ok(&recheck, &format!("bimetal check --rebuild {app}"));
+    }
+
+    // Docker dependency warm-up: building a Wasm package with a temporary
+    // `[python]`-only `bimetal.toml` succeeds while it stays listed in `wasm`.
+    let saved_wasm_config =
+        fs::read_to_string(root.join("app-wasm/bimetal.toml")).expect("read app-wasm/bimetal.toml");
+    write_file(
+        &root.join("app-wasm/python/pyproject.toml"),
+        &minimal_pyproject_toml("app-wasm", "app_wasm"),
+    );
+    write_file(
+        &root.join("app-wasm/bimetal.toml"),
+        "[application]\nadditional_packages = [\"shared_api\"]\n\n[python]\n",
+    );
+    let warmup = run_bimetal(root, &["build", "--config", "app-wasm"]);
+    assert_ok(
+        &warmup,
+        "bimetal build app-wasm with temporary python-only bimetal.toml",
+    );
+
+    // Dropping a package linked by a Wasm app from `wasm` is still rejected.
+    write_file(&root.join("app-wasm/bimetal.toml"), &saved_wasm_config);
+    write_file(
+        &root.join("Cargo.toml"),
+        &format!(
+            "{workspace_header}\n[workspace.metadata.bimetal]\nfeatures = \"workspace\"\napplications = [\"app-wasm\", \"app-py\", \"shared_api\"]\nwasm = [\"app-wasm\"]\n"
+        ),
+    );
+    let missing_shared = run_bimetal(root, &["check", "--config", "app-wasm"]);
+    assert!(!missing_shared.status.success());
+    let stderr = String::from_utf8_lossy(&missing_shared.stderr);
+    assert!(
+        stderr.contains("shared_api")
+            && stderr.contains("must also be listed in `[workspace.metadata.bimetal].wasm`"),
+        "unexpected error for shared_api omitted from wasm:\n{stderr}"
     );
 }
