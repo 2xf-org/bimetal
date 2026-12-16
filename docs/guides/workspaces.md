@@ -138,6 +138,21 @@ The rules:
 - Each Cargo package belongs to one application. A package that a dependency links can't be linked into this one too, and two dependencies can't link the same package.
 - A resource can't cross between applications. It lives in one native library, and each application builds its own, which also holds the Rust code of its dependencies.
 
+## Sharing Cargo features across applications
+
+By default, each application builds through its own link crate, so Cargo resolves features for that application alone. When a workspace holds several applications and one depends on a crate that enables extra features on a shared dependency, Cargo compiles that dependency and `bimetal` again for that application.
+
+To resolve shared features once across the workspace, opt in from the workspace's root `Cargo.toml`:
+
+```toml
+[workspace.metadata.bimetal]
+features = "workspace"
+```
+
+Native builds (contract discovery, Python extensions, and Node.js addons) unify features across every Bimetal application in the workspace. WebAssembly builds unify only across applications that build a WebAssembly module, so a Python-only or Node.js-only application never pulls native features into WebAssembly.
+
+Each application's link crate receives unified features only for dependencies it already reaches, so crates that only another application uses stay out of its build. Editing another application's Rust code leaves this application's `source_fingerprint` unchanged, while changing a shared feature in another application's manifest invalidates the affected builds.
+
 ## Moving things later
 
 To move a package, change its `project` and move your own files, such as `pyproject.toml`, there. The next build deletes the generated files from the old project and writes them in the new one.

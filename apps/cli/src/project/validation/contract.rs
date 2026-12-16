@@ -395,6 +395,7 @@ mod tests {
             manifest_path: Path::new("/work").join(folder).join("Cargo.toml"),
             source: None,
             targets: Vec::new(),
+            features: std::collections::BTreeMap::new(),
         }
     }
 

@@ -37,7 +37,7 @@ struct LocalManifestCache {
 }
 
 impl WorkspaceCache {
-    fn workspace_manifest(&mut self, workspace_root: &Path) -> Result<&toml::Table> {
+    pub(super) fn workspace_manifest(&mut self, workspace_root: &Path) -> Result<&toml::Table> {
         if !self.workspace_manifests.contains_key(workspace_root) {
             let table = link::read_workspace_manifest(workspace_root)?;
             self.workspace_manifests
@@ -198,6 +198,15 @@ pub(super) fn source_fingerprint_cached(
     if let Some(folders) = &project.folders {
         fingerprint.add_bytes(b"namespaces:");
         fingerprint.add_bytes(folders.fingerprint_source().as_bytes());
+    }
+    if project.workspace_features == crate::config::WorkspaceFeatures::Workspace {
+        fingerprint.add_bytes(b"workspace-features:workspace\n");
+        fingerprint.add_bytes(
+            project
+                .unified_features
+                .portable_fingerprint_source()
+                .as_bytes(),
+        );
     }
     Ok(Sources {
         fingerprint: fingerprint.finish(),

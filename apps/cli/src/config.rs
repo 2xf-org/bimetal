@@ -143,6 +143,56 @@ pub(crate) enum Backend {
     Node,
 }
 
+/// Settings read from `[workspace.metadata.bimetal]` in the Cargo workspace's
+/// root `Cargo.toml`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WorkspaceSettings {
+    /// How Cargo features are resolved across the workspace's applications.
+    pub(crate) features: WorkspaceFeatures,
+}
+
+/// How Cargo features are resolved across a workspace's applications.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WorkspaceFeatures {
+    /// Each application resolves its own Cargo features independently.
+    #[default]
+    Application,
+    /// Unify Cargo features across the workspace's Bimetal applications:
+    /// all of them for native builds, and the ones with a WebAssembly module
+    /// for WebAssembly builds.
+    Workspace,
+}
+
+impl WorkspaceSettings {
+    /// Read `[workspace.metadata.bimetal]` from the parsed root `Cargo.toml`
+    /// of `workspace_root`, returning defaults when the table is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `[workspace.metadata.bimetal]` is not a table or
+    /// contains unknown keys or invalid values.
+    pub(crate) fn from_manifest(workspace_root: &Path, manifest: &toml::Table) -> Result<Self> {
+        let Some(metadata) = manifest
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .and_then(|workspace| workspace.get("metadata"))
+            .and_then(toml::Value::as_table)
+            .and_then(|metadata| metadata.get("bimetal"))
+        else {
+            return Ok(Self::default());
+        };
+        let path = workspace_root.join("Cargo.toml");
+        metadata.clone().try_into().with_context(|| {
+            format!(
+                "invalid [workspace.metadata.bimetal] table in {}",
+                path.display()
+            )
+        })
+    }
+}
+
 /// Complete Bimetal-owned state persisted after a successful publication.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -942,5 +992,48 @@ mod tests {
             rendered.contains("# keep this trailing comment"),
             "trailing comment was dropped:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn workspace_metadata_features_default_and_validate() {
+        let root = Path::new("/work");
+        let parse = |source: &str| {
+            let manifest: toml::Table = toml::from_str(source).unwrap();
+            WorkspaceSettings::from_manifest(root, &manifest)
+        };
+
+        assert_eq!(
+            parse("[workspace]\n").unwrap().features,
+            WorkspaceFeatures::Application
+        );
+        assert_eq!(
+            parse("[workspace.metadata.bimetal]\n").unwrap().features,
+            WorkspaceFeatures::Application
+        );
+        assert_eq!(
+            parse("[workspace.metadata.bimetal]\nfeatures = \"application\"\n")
+                .unwrap()
+                .features,
+            WorkspaceFeatures::Application
+        );
+        assert_eq!(
+            parse("[workspace.metadata.bimetal]\nfeatures = \"workspace\"\n")
+                .unwrap()
+                .features,
+            WorkspaceFeatures::Workspace
+        );
+
+        let error = format!(
+            "{:#}",
+            parse("[workspace.metadata.bimetal]\nfeatures = \"all\"\n").unwrap_err()
+        );
+        assert!(error.contains("Cargo.toml"), "{error}");
+        assert!(error.contains("unknown variant `all`"), "{error}");
+
+        let error = format!(
+            "{:#}",
+            parse("[workspace.metadata.bimetal]\nunknown = true\n").unwrap_err()
+        );
+        assert!(error.contains("unknown field `unknown`"), "{error}");
     }
 }

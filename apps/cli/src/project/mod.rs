@@ -31,6 +31,7 @@ mod packages;
 mod pipeline;
 mod reports;
 mod snapshot;
+mod unify;
 mod validation;
 
 pub(crate) use external::ExternalApplication;

@@ -1,9 +1,10 @@
 //! The synthetic link crate, which links every application package into one
 //! library for each build, outside the application's source tree.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use anyhow::{Context, Result};
 use bimetal_ir::hash;
@@ -14,20 +15,27 @@ use crate::output;
 use crate::paths;
 
 use super::Project;
+use super::compile::CompileKind;
+use super::unify::{PackageKey, TargetFeatures, UnifiedDependency};
 
 /// The portable name of the directory that holds an application's link
 /// crates.
 const LINK_CRATES_NAME: &str = "/bimetal-link";
 
+/// Resolved manifest and package ID for one build target of the link crate.
+pub(super) struct LinkTarget {
+    pub(super) manifest: PathBuf,
+    pub(super) package_id: String,
+}
+
 /// Synthetic Cargo package that links all selected application crates.
 pub(super) struct LinkCrate {
-    pub(super) manifest: PathBuf,
+    targets: BTreeMap<CompileKind, LinkTarget>,
     pub(super) target_directory: PathBuf,
     /// Per-workspace link-crate directory under `target_directory`, used to
     /// isolate uplifted cdylib and `.d` outputs across git worktrees sharing
     /// `CARGO_TARGET_DIR` while sharing compiled dependency caches.
     pub(super) link_crates: PathBuf,
-    pub(super) package_id: String,
     pub(super) package_name: String,
     /// The host's target triple, which the host builds name, so that a
     /// configured `build.target` applies to none of them.
@@ -41,14 +49,29 @@ pub(super) struct LinkCrate {
     pub(super) rustc_wrapper: Option<PathBuf>,
 }
 
-/// Materialize the stable synthetic link crate under Cargo's target tree.
-pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
+impl LinkCrate {
+    /// Return the resolved manifest and package ID for `kind`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `kind` was not included in the `kinds` passed to
+    /// [`prepare_link_crate`].
+    #[must_use]
+    pub(super) fn target(&self, kind: CompileKind) -> &LinkTarget {
+        self.targets
+            .get(&kind)
+            .expect("every compiled kind was prepared by prepare_link_crate")
+    }
+}
+
+/// Materialize the stable synthetic link crate under Cargo's target tree for
+/// every build in `kinds`.
+pub(super) fn prepare_link_crate(project: &Project, kinds: &[CompileKind]) -> Result<LinkCrate> {
     use std::fmt::Write as _;
 
     let link_crates = link_crates_directory(&project.target_directory, &project.workspace_root);
     let key = link_crate_key(&project.workspace_root, project.config_path())?;
-    let root = link_crates.join(format!("{key:016x}"));
-    let source_root = root.join("src");
+    let base_root = link_crates.join(format!("{key:016x}"));
     // The package name is part of the artifacts, so it depends only on where
     // bimetal.toml is inside its workspace, never on where the checkout is.
     let package_name = format!("bimetal-link-{key:016x}");
@@ -58,11 +81,129 @@ pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
         let _ = writeln!(source, "    bimetal_application_{index},");
     }
     source.push_str(");\n");
+
+    let workspace = read_workspace_manifest(&project.workspace_root)?;
+    let empty_features = TargetFeatures::default();
+
+    // Kinds with unified features get per-target manifests so features never
+    // leak across Discovery, Python, Node, and Wasm; others share the base crate.
+    let mut base_kinds = Vec::new();
+    let mut unified_kinds = Vec::new();
+    for &kind in kinds {
+        if project.unified_features.for_kind(kind).is_empty() {
+            base_kinds.push(kind);
+        } else {
+            unified_kinds.push(kind);
+        }
+    }
+
+    let mut tasks: Vec<(Option<CompileKind>, PathBuf, &TargetFeatures)> = Vec::new();
+    if !base_kinds.is_empty() {
+        tasks.push((None, base_root.clone(), &empty_features));
+    }
+    for &kind in &unified_kinds {
+        tasks.push((
+            Some(kind),
+            base_root.join(kind_subdir(kind)),
+            project.unified_features.for_kind(kind),
+        ));
+    }
+
+    let prepared: Vec<Result<(Option<CompileKind>, LinkTarget)>> = thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|(kind, root, features)| {
+                let package_name = &package_name;
+                let source = &source;
+                let workspace = &workspace;
+                scope.spawn(move || {
+                    let target = prepare_target_manifest(
+                        project,
+                        workspace,
+                        package_name,
+                        source,
+                        &root,
+                        features,
+                    )?;
+                    Ok((kind, target))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("prepare link crate thread panicked"))
+            .collect()
+    });
+
+    let mut targets = BTreeMap::new();
+    for result in prepared {
+        let (kind, target) = result?;
+        match kind {
+            Some(kind) => {
+                targets.insert(kind, target);
+            }
+            None => {
+                for &base_kind in &base_kinds {
+                    targets.insert(
+                        base_kind,
+                        LinkTarget {
+                            manifest: target.manifest.clone(),
+                            package_id: target.package_id.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let remaps = path_remaps(
+        project,
+        cargo::home(&project.root),
+        &project.toolchain,
+        link_crates.clone(),
+        key,
+    )?;
+    // An empty `RUSTC_WRAPPER` turns a configured one off, as in Cargo.
+    let rustc_wrapper = project
+        .configuration
+        .tool(&project.root, "rustc-wrapper")
+        .filter(|wrapper| !wrapper.as_os_str().is_empty());
+    Ok(LinkCrate {
+        targets,
+        target_directory: project.target_directory.clone(),
+        link_crates,
+        package_name,
+        host: project.toolchain.host().to_owned(),
+        remap_flags: remaps.flags()?,
+        remaps,
+        rustc_wrapper,
+    })
+}
+
+const fn kind_subdir(kind: CompileKind) -> &'static str {
+    match kind {
+        CompileKind::Discovery => "discovery",
+        CompileKind::Python => "python",
+        CompileKind::Native => "node",
+        CompileKind::Wasm => "wasm",
+    }
+}
+
+/// Write and resolve one link crate directory (`src/lib.rs`, `Cargo.toml`, and
+/// cached `Cargo.lock` + package ID).
+fn prepare_target_manifest(
+    project: &Project,
+    workspace: &toml::Table,
+    package_name: &str,
+    source: &str,
+    root: &Path,
+    features: &TargetFeatures,
+) -> Result<LinkTarget> {
+    let source_root = root.join("src");
     output::persist(&source_root.join("lib.rs"), source.as_bytes())?;
 
     let link_manifest = root.join("Cargo.toml");
-    let workspace = read_workspace_manifest(&project.workspace_root)?;
-    let rendered_manifest = render_manifest(project, &package_name, &workspace)?;
+    let rendered_manifest = render_manifest(project, package_name, workspace, features)?;
     output::persist(&link_manifest, rendered_manifest.as_bytes())?;
 
     // The application's lockfile pins every dependency of the link crate's
@@ -112,29 +253,9 @@ pub(super) fn prepare_link_crate(project: &Project) -> Result<LinkCrate> {
             package_id
         }
     };
-
-    let remaps = path_remaps(
-        project,
-        cargo::home(&project.root),
-        &project.toolchain,
-        link_crates.clone(),
-        key,
-    )?;
-    // An empty `RUSTC_WRAPPER` turns a configured one off, as in Cargo.
-    let rustc_wrapper = project
-        .configuration
-        .tool(&project.root, "rustc-wrapper")
-        .filter(|wrapper| !wrapper.as_os_str().is_empty());
-    Ok(LinkCrate {
+    Ok(LinkTarget {
         manifest: link_manifest,
-        target_directory: project.target_directory.clone(),
-        link_crates,
         package_id,
-        package_name,
-        host: project.toolchain.host().to_owned(),
-        remap_flags: remaps.flags()?,
-        remaps,
-        rustc_wrapper,
     })
 }
 
@@ -192,37 +313,109 @@ pub(super) fn read_workspace_manifest(workspace_root: &Path) -> Result<toml::Tab
     toml::from_str(&source).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-/// Render the link crate's manifest: its dependencies, and the settings of
-/// the application's workspace manifest that decide how they resolve and
-/// compile. Cargo reads those only from the root manifest of the workspace it
-/// builds, which for the link crate is the link crate's own.
+/// Render the link crate's manifest: its dependencies, any workspace-unified
+/// feature edges for this build kind, and the settings of the application's
+/// workspace manifest that decide how they resolve and compile. Cargo reads
+/// those only from the root manifest of the workspace it builds, which for the
+/// link crate is the link crate's own.
 fn render_manifest(
     project: &Project,
     package_name: &str,
     workspace: &toml::Table,
+    features: &TargetFeatures,
 ) -> Result<String> {
     use std::fmt::Write as _;
+
+    let normal_by_id: HashMap<&str, &UnifiedDependency> = features
+        .normal
+        .iter()
+        .map(|dep| (dep.package_id.as_str(), dep))
+        .collect();
+    // Cargo forbids declaring the same package ID under two different aliases
+    // in one manifest, so normal and build dependencies share one alias per ID.
+    let mut alias_by_id: HashMap<&str, String> = HashMap::new();
+    alias_by_id.insert(project.bimetal_id.as_str(), "bimetal".to_owned());
+    for (index, package) in project.linked_packages.iter().enumerate() {
+        alias_by_id.insert(package.id.as_str(), format!("bimetal_application_{index}"));
+    }
 
     let mut manifest = format!(
         "[package]\nname = {}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n",
         literal::quoted(package_name)
     );
-    let _ = writeln!(
-        manifest,
-        "bimetal = {}",
-        project.bimetal_dependency.manifest_value()
-    );
+    match normal_by_id.get(project.bimetal_id.as_str()) {
+        Some(unified) => {
+            let _ = writeln!(
+                manifest,
+                "bimetal = {}",
+                unified.manifest_table(PackageKey::Omit)
+            );
+        }
+        None => {
+            let _ = writeln!(
+                manifest,
+                "bimetal = {}",
+                project.bimetal_dependency.manifest_value()
+            );
+        }
+    }
     for (index, package) in project.linked_packages.iter().enumerate() {
-        let root = package
-            .manifest
-            .parent()
-            .context("linked Cargo manifest has no parent")?;
+        match normal_by_id.get(package.id.as_str()) {
+            Some(unified) => {
+                let _ = writeln!(
+                    manifest,
+                    "bimetal_application_{index} = {}",
+                    unified.manifest_table(PackageKey::Include)
+                );
+            }
+            None => {
+                let root = package
+                    .manifest
+                    .parent()
+                    .context("linked Cargo manifest has no parent")?;
+                let _ = writeln!(
+                    manifest,
+                    "bimetal_application_{index} = {{ package = {}, path = {} }}",
+                    literal::quoted(&package.name),
+                    literal::quoted(&root.to_string_lossy())
+                );
+            }
+        }
+    }
+    let mut unify_index = 0_usize;
+    for dep in &features.normal {
+        if alias_by_id.contains_key(dep.package_id.as_str()) {
+            continue;
+        }
+        let alias = format!("bimetal_unify_{unify_index}");
+        unify_index += 1;
         let _ = writeln!(
             manifest,
-            "bimetal_application_{index} = {{ package = {}, path = {} }}",
-            literal::quoted(&package.name),
-            literal::quoted(&root.to_string_lossy())
+            "{alias} = {}",
+            dep.manifest_table(PackageKey::Include)
         );
+        alias_by_id.insert(dep.package_id.as_str(), alias);
+    }
+    if !features.build.is_empty() {
+        manifest.push_str("\n[build-dependencies]\n");
+        let mut build_index = 0_usize;
+        for dep in &features.build {
+            let alias = match alias_by_id.get(dep.package_id.as_str()) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let alias = format!("bimetal_unify_build_{build_index}");
+                    build_index += 1;
+                    alias_by_id.insert(dep.package_id.as_str(), alias.clone());
+                    alias
+                }
+            };
+            let key_mode = if alias == dep.package {
+                PackageKey::Omit
+            } else {
+                PackageKey::Include
+            };
+            let _ = writeln!(manifest, "{alias} = {}", dep.manifest_table(key_mode));
+        }
     }
     let _ = writeln!(
         manifest,
@@ -274,7 +467,10 @@ pub(super) fn resolver(workspace: &toml::Table) -> String {
 /// Copy `[patch]`, `[replace]`, and `[profile]` from the application's
 /// workspace manifest. The link crate lives elsewhere, so the relative paths
 /// of patches and replacements become absolute.
-fn workspace_settings(workspace: &toml::Table, workspace_root: &Path) -> Result<toml::Table> {
+pub(super) fn workspace_settings(
+    workspace: &toml::Table,
+    workspace_root: &Path,
+) -> Result<toml::Table> {
     let mut settings = toml::Table::new();
     if let Some(toml::Value::Table(patches)) = workspace.get("patch") {
         let mut patches = patches.clone();
@@ -336,7 +532,7 @@ fn link_crate_key(workspace_root: &Path, config_path: &Path) -> Result<u64> {
 /// location never reaches an artifact, and every application of a workspace
 /// gives its dependencies the same flags.
 #[must_use]
-fn link_crates_directory(target_directory: &Path, workspace_root: &Path) -> PathBuf {
+pub(super) fn link_crates_directory(target_directory: &Path, workspace_root: &Path) -> PathBuf {
     let key = hash::fnv1a(workspace_root.as_os_str().as_encoded_bytes());
     target_directory
         .join("bimetal")
